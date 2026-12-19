@@ -213,6 +213,10 @@ def option_inputs(bars, quotes, slip, cutoffs):
         )
     if not frames:
         raise ValueError("unpriced contract")
+    return strategy_inputs(bars, frames, starts, expiries, cutoffs)
+
+
+def strategy_inputs(bars, frames, starts, expiries, cutoffs=None):
     requests = {}
     closes = {b.at + timedelta(minutes=1): i for i, b in enumerate(bars)}
 
@@ -222,8 +226,11 @@ def option_inputs(bars, quotes, slip, cutoffs):
             interval = "1m"
             symbols = tuple(frames)
 
+            def new_rule(self):
+                return replace(template, latch=0)
+
             def init(self):
-                self.rule = replace(template, latch=0)
+                self.rule = self.new_rule()
                 self.held = None
                 self.pending = None
                 self.session = None
@@ -243,7 +250,7 @@ def option_inputs(bars, quotes, slip, cutoffs):
                 if self.session != day:
                     self.held = self.pending = None
                     self.session = day
-                    self.rule = replace(template, latch=0)
+                    self.rule = self.new_rule()
                 cutoff = (cutoffs or {}).get(template.name, (cutoffs or {}).get("*"))
                 if cutoff and self.now.hour * 60 + self.now.minute >= cutoff:
                     if self.held:

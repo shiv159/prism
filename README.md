@@ -100,3 +100,13 @@ Open [Stress](http://127.0.0.1:8731/stress) and choose NIFTY or BANKNIFTY, inclu
 PRISM generates deterministic minute bars per session, with synthetic contract offsets and constant volume. OpenAlgo provides the calendar, expiry and lot records, rolling futures backtest, EMA signals, risk gates, costs, quick robustness checks and 1,000 session resamples. The lab validates traded sizes and expiry dates. Initial indicator warm-up can consume several weeks. Calendar hours and synthetic prices have no independent market validation.
 
 The same EMA 10/40 strategy runs on 15-minute bars with ₹1,000,000 starting equity. Friction raises flat brokerage from ₹20 to ₹40 and slippage from one to three ticks. Late start moves the first permitted entry from 09:30 to 10:30 IST. Combined applies both. Order latency remains excluded because delayed entries produced unexpected multi-lot trades in testing. Multi-year coverage is limited to this futures preset. Options continue to use the separate data manager. No API keys are needed.
+
+### Multi-year options and walk-forward testing
+
+Open [Options walk-forward](http://127.0.0.1:8731/walk). Choose two to five years in 2021–2025, a seed and the training window. Allow several minutes for five years. The study runs locally using synthetic NIFTY prices, VIX and ten option streams per expiry. Only complete SDK sessions from 09:15 to 15:30 IST are used. The report lists excluded dates. Calendar dates and hours have no independent verification.
+
+The existing opening-range strategy chooses CE or PE and a strike from closed spot bars. OpenAlgo supplies expiries, contract terms, execution, costs and the optimizer. Each expiry and year boundary starts a fresh ₹100,000 simulation with one lot, flat ₹20 brokerage and one tick of slippage. Net results are additive across windows. Cumulative losses can exceed a single window budget. These fixtures test mechanics only.
+
+OpenAlgo's native walk-forward runner rejected expired option symbols in subsequent windows during testing. PRISM therefore combines native expiry-level optimization tables into annual scores. It chooses the highest net result from the previous year (rolling) or all prior years (expanding), before running the next year. Ties prefer ATM then lower reward/risk within a strike. The six settings cover ATM and one strike OTM at 1R, 2R and 3R. Annual sensitivity includes training years. The fixed comparison and parameter effects use only test years.
+
+Saved studies are under the local data directory in `walks`. The ZIP includes a JSON report, sensitivity grid, annual selections and the selected out-of-sample trade ledger.

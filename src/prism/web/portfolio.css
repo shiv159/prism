@@ -35,3 +35,5 @@ nav{overflow:auto;gap:10px}nav button{white-space:nowrap}
 @media(max-width:800px){.layout{display:block}#comparison{min-height:135px}.twins div{padding-left:7px}.twins{gap:6px}.twins p{font-size:12px}.title .actions{margin:0;padding:0;border:0}
 .actions select{max-width:100%}}
 #detail details{padding:10px 16px;margin:0}#detail details details{margin-top:10px;padding-bottom:0}#detail details p{padding:6px 0}
+
+#sensitivity .selected-setting{background:#d4f4e9;color:#065641;font-weight:700;box-shadow:inset 0 -3px #08765a}#sensitivity+h2{margin-top:24px}

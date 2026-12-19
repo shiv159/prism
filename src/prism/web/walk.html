@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Options walk-forward</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/portfolio.css">
+<script defer src="/stress.js"></script></head>
+<body><header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/">Options</a><a href="/futures">Futures</a><a href="/stress">Stress</a><a href="/portfolio">Portfolio</a><small>●　MOCK DATA</small></div></header>
+<main><section class="title"><div><h1>Options walk-forward</h1><p>NIFTY · Dynamic weekly contracts · Synthetic minute bars</p></div>
+<div class="actions"><select id="history" aria-label="Saved studies"></select><a hidden id="export">↓ Export ZIP</a></div></section>
+<div class="layout"><aside><form id="allocation"><h2>Training window</h2>
+<label>Fit on<select id="mode"><option value="expanding">All prior years</option><option value="rolling">Previous year only</option></select></label>
+<div class="pair"><label>From<select id="first"></select></label><label>Through<select id="last"></select></label></div>
+<label>Dataset seed<input id="seed" type="number" min="0" max="999" value="42" required></label>
+<button id="run">Optimize and test</button><p id="status" role="status"></p></form>
+<section><h2>Simulation rules</h2><p>15-minute opening range, five-minute decisions. The spot breakout selects a call or put and locks the strike until exit.</p><p>OpenAlgo tests one lot with ₹1,00,000 reset each expiry window and year boundary, ₹20 flat brokerage and one tick of slippage. Results sum net P&amp;L without compounding.</p><p>Only full 09:15–15:30 IST sessions are included. SDK calendar dates and hours are unverified. Synthetic premiums and spot paths have no market interpretation.</p></section></aside>
+<article><section><h2 id="label">Out-of-sample performance</h2><div id="stats"></div><p id="info">Each year tests the settings with the highest cumulative net profit in the training window. The first year is reserved for training.</p><div id="folds" class="scroll"></div></section>
+<section><h2>Parameter sensitivity</h2><p>Annual net P&amp;L in ₹ by strike and reward/risk. The fixed benchmark is ATM at 2R. Highlighted cells show the settings chosen before that test year.</p><div id="sensitivity" class="scroll"></div>
+<h2>Parameter effects</h2><p>Fixed settings across test years only. Differences show how net P&amp;L changes when you vary one parameter.</p><div id="effects" class="scroll"></div><details><summary>Excluded sessions</summary><p id="excluded"></p></details></section>
+</article></div></main></body></html>

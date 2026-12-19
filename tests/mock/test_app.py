@@ -77,3 +77,68 @@ def test_multiyear_study(tmp_path):
     with ZipFile(BytesIO(call(app, ref + "/download")[1])) as z:
         assert z.read("result.json") == body
         assert z.read("Combined-trades.csv") and z.read("robustness.html")
+
+
+def test_option_walk_forward(tmp_path, monkeypatch):
+    from prism import walk
+
+    app = Workspace(tmp_path)
+    assert call(app, "/walk")[0] == 200
+    args = dict(first=2023, last=2025, seed=18, mode="expanding")
+    for patch in [
+        dict(first=2025),
+        dict(mode="future"),
+        dict(seed=True),
+        dict(last=2026),
+        dict(token="x"),
+    ]:
+        assert call(app, "/walks", args | patch)[0] == 400
+    original = walk.windows
+
+    def few_days(year):
+        groups, skipped = original(year)
+        return dict(list(groups.items())[:2]), skipped
+
+    monkeypatch.setattr(walk, "windows", few_days)
+    status, body = call(app, "/walks", args)
+    assert status == 201
+    result = json.loads(body)
+    assert len(result["grid"]) == 18
+    assert len(result["folds"]) == 2
+    for fold in result["folds"]:
+        assert fold["train_to"] < fold["test"]
+        scores = {
+            pair: sum(
+                x["net"]
+                for x in result["grid"]
+                if x["year"] < fold["test"] and (x["distance"], x["reward"]) == pair
+            )
+            for pair in walk.GRID
+        }
+        assert max(scores, key=scores.get) == (fold["distance"], fold["reward"])
+        assert fold["baseline"] == next(
+            x["net"]
+            for x in result["grid"]
+            if x["year"] == fold["test"] and x["distance"] == 0 and x["reward"] == 2
+        )
+    ref = "/walks/" + result["id"]
+    assert call(app, ref) == (200, body)
+    assert call(app, "/studies/" + result["id"])[0] == 404
+    with ZipFile(BytesIO(call(app, ref + "/download")[1])) as z:
+        import pandas as pd
+
+        trades = pd.read_csv(z.open("out-of-sample.csv"))
+        assert round(trades.net_pnl_rupees.sum(), 2) == result["oos"]
+        assert set(trades.entry_time.str[:4]) == {"2024", "2025"}
+        assert set(trades.symbol.str[-2:]) == {"CE", "PE"}
+
+
+def test_walk_training_windows():
+    from prism.walk import GRID, choose
+
+    old = dict.fromkeys(GRID, 0)
+    recent = old.copy()
+    old[0, 1] = 200
+    recent[1, 2] = 100
+    assert choose([old, recent], "rolling") == (1, 2)
+    assert choose([old, recent], "expanding") == (0, 1)

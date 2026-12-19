@@ -1,4 +1,7 @@
 const el = id => document.getElementById(id)
+const walk=Boolean(el('mode'))
+const endpoint=walk?'/walks':'/studies'
+const setting=walk?'mode':'market'
 const money = n => n.toLocaleString('en-IN',{maximumFractionDigits:2})
 const pct = n => (100*n).toFixed(2)+'%'
 for(const year of [2021,2022,2023,2024,2025]){
@@ -18,10 +21,42 @@ function table(id, headings, rows){
   }
   el(id).replaceChildren(t)
 }
+function showWalk(r){
+  const baseline=r.folds.reduce((n,f)=>n+f.baseline,0)
+  el('label').textContent='Held-out years · '+r.mode+' · Seed '+r.seed
+  el('stats').replaceChildren()
+  for(const [name,value] of [['Test net ₹',money(r.oos)],['Fixed net ₹',money(baseline)],['Difference ₹',money(r.oos-baseline)],['Test trades',r.folds.reduce((n,f)=>n+f.trades,0)]]){
+    const item=document.createElement('span')
+    item.textContent=name
+    const b=document.createElement('b')
+    b.textContent=value
+    item.append(b)
+    el('stats').append(item)
+  }
+  table('folds',['Training','Test','Strike','Reward','Trades','Net ₹','Fixed ₹'],r.folds.map(f=>[
+    f.train_from===f.train_to?f.train_to:f.train_from+'–'+f.train_to,f.test,f.distance?'OTM 1':'ATM',f.reward+'R',f.trades,money(f.net),money(f.baseline)]))
+  const years=[...new Set(r.grid.map(x=>x.year))]
+  table('sensitivity',['Year','Sessions','ATM 1R','ATM 2R','ATM 3R','OTM 1R','OTM 2R','OTM 3R'],years.map(year=>{
+    const group=r.grid.filter(x=>x.year===year)
+    return [year,group[0].sessions,...group.map(x=>money(x.net))]
+  }))
+  const rows=el('sensitivity').querySelectorAll('tr')
+  for(const [i,year] of years.entries()){
+    const group=r.grid.filter(x=>x.year===year)
+    const chosen=group.findIndex(x=>x.selected)
+    if(chosen>=0) rows[i+1].cells[chosen+2].classList.add('selected-setting')
+  }
+  const totals=r.grid.filter(x=>x.year>r.first)
+  const sum=(d,k)=>totals.filter(x=>x.distance===d && x.reward===k).reduce((n,x)=>n+x.net,0)
+  table('effects',['Reward / risk','ATM net ₹','OTM net ₹','OTM minus ATM ₹','ATM vs 2R ₹'],[1,2,3].map(k=>[
+    k+'R',money(sum(0,k)),money(sum(1,k)),money(sum(1,k)-sum(0,k)),money(sum(0,k)-sum(0,2))]))
+  el('excluded').textContent=r.skipped.join(', ')||'None'
+}
 function show(r){
-  for(const field of ['market','first','last','seed']) el(field).value=r[field]
-  el('export').href='/studies/'+r.id+'/download'
+  for(const field of [setting,'first','last','seed']) el(field).value=r[field]
+  el('export').href=endpoint+'/'+r.id+'/download'
   el('export').hidden=false
+  if(walk) return showWalk(r)
   const b=r.scenarios[0]
   el('label').textContent=r.market+' · '+r.first+'–'+r.last+' · Seed '+r.seed
   el('info').textContent=b.sessions+' sessions · '+b.contracts+' contracts traded · First entry '+b.first_trade.slice(0,16)+' IST'
@@ -42,17 +77,17 @@ function show(r){
   }
 }
 async function request(path,options){
-  const response=await fetch('/studies'+path,options)
+  const response=await fetch(endpoint+path,options)
   if(!response.ok) throw Error(response.status===409?'A study is already running.':'Study unavailable. Check the local server log.')
   return response.json()
 }
 async function load(id,body){
   el('history').disabled=el('run').disabled=true
-  el('status').textContent=body?'Running OpenAlgo. Five years may take over a minute…':'Loading studies…'
+  el('status').textContent=body?'Running OpenAlgo. Five years can take several minutes…':'Loading studies…'
   try{
     const result=body?await request('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}):null
     const saved=await request('')
-    el('history').replaceChildren(...saved.map(x=>new Option(x.market+' '+x.first+'–'+x.last+' · #'+x.seed+' · '+x.id.slice(0,6),x.id)))
+    el('history').replaceChildren(...saved.map(x=>new Option(x[setting]+' '+x.first+'–'+x.last+' · #'+x.seed+' · '+x.id.slice(0,6),x.id)))
     el('history').hidden=!saved.length
     if(saved.length){
       el('history').value=result?.id||id||saved[0].id
@@ -66,7 +101,8 @@ el('history').onchange=e=>load(e.target.value)
 el('allocation').onsubmit=e=>{
   e.preventDefault()
   const first=+el('first').value,last=+el('last').value
+  if(walk && first>=last){el('status').textContent='Select at least two years.';return}
   if(first>last){el('status').textContent='Start year must precede or equal the end year.';return}
-  load(null,{first,last,market:el('market').value,seed:+el('seed').value})
+  load(null,{first,last,[setting]:el(setting).value,seed:+el('seed').value})
 }
 load()

@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from . import longrun
+from . import longrun, walk
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 
@@ -62,6 +62,7 @@ class Workspace:
         self.catalog = Catalog(self.root.parent)
         self.lock = Lock()
         self.study_lock = Lock()
+        self.walks = self.root.parent / "walks"
         self.studies = self.root.parent / "studies"
         self.desk = terminal.Desk(self.root.parent, self.catalog, self.library)
 
@@ -137,6 +138,7 @@ class Workspace:
             "/profiles",
             "/profiles/run",
             "/comparisons",
+            "/walks",
             "/studies",
             "/simulation",
             "/datasets/csv",
@@ -150,7 +152,7 @@ class Workspace:
                 else "application/json"
             ):
                 return reply("403 Forbidden")
-            lock = self.study_lock if path == "/studies" else self.lock
+            lock = self.study_lock if path in ("/studies", "/walks") else self.lock
             if not lock.acquire(False):
                 return reply("409 Conflict")
             try:
@@ -170,6 +172,8 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/walks":
+                    return reply("201 Created", walk.study(self.walks, options))
                 if path == "/studies":
                     return reply("201 Created", longrun.study(self.studies, options))
                 if path == "/comparisons":
@@ -247,9 +251,14 @@ class Workspace:
         if path == "/simulation":
             with self.lock:
                 return reply("200 OK", json.dumps(self.desk.history()).encode())
-        study = path.startswith("/studies/") or path == "/studies"
-        reports = self.studies if study else self.comparisons
-        if path in ("/comparisons", "/studies"):
+        collections = {
+            "walks": self.walks,
+            "studies": self.studies,
+            "comparisons": self.comparisons,
+        }
+        collection = path.split("/")[1] if path.startswith("/") else ""
+        reports = collections.get(collection)
+        if reports and path == "/" + collection:
             saved = [
                 json.loads(p.read_text(encoding="utf8"))
                 for p in reports.glob("*/index.json")
@@ -261,7 +270,7 @@ class Workspace:
                 ).encode(),
             )
         report = re.fullmatch(
-            r"/(?:studies|comparisons)/([a-f0-9]{32})(/download)?", path
+            r"/(?:walks|studies|comparisons)/([a-f0-9]{32})(/download)?", path
         )
         if report:
             directory = reports / report[1]
@@ -275,7 +284,7 @@ class Workspace:
                     [
                         (
                             "Content-Disposition",
-                            f'attachment; filename="{"study" if study else "allocation"}-{report[1][:8]}.zip"',
+                            f'attachment; filename="{"study" if collection != "comparisons" else "allocation"}-{report[1][:8]}.zip"',
                         )
                     ],
                 )
@@ -296,6 +305,7 @@ class Workspace:
             "/playback.js",
             "/terminal",
             "/terminal.js",
+            "/walk",
             "/stress",
             "/stress.js",
             "/portfolio",
@@ -304,6 +314,7 @@ class Workspace:
             "/terminal.css",
         ):
             name, mime = {
+                "/walk": ("walk.html", "text/html"),
                 "/stress": ("stress.html", "text/html"),
                 "/stress.js": ("stress.js", "text/javascript"),
                 "/portfolio": ("portfolio.html", "text/html"),
