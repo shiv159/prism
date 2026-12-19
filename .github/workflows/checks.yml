@@ -18,4 +18,6 @@ jobs:
       - run: python -m uv sync --frozen --python 3.12
       - run: python -m uv run --frozen pytest -q
       - run: python -m uv run --frozen python scripts/probe_contracts.py --offline
+        env:
+          PRISM_DATA_DIR: ${{ runner.temp }}/prism-data
       - run: python -m uv run --frozen python scripts/probe_openalgo.py --offline

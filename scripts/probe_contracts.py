@@ -36,7 +36,7 @@ def main():
     content = json.dumps(result, indent=2, sort_keys=True)
     directory = Path(os.getenv("PRISM_DATA_DIR") or (
         "C:/trading/prism-data" if os.name == "nt" else Path.home() / ".prism-data"))
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / "offline.json").write_text(content)
     (directory / "offline.md").write_text("# Mock evidence\n\n```json\n" + content + "\n```\n")
     print(content)
