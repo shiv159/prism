@@ -38,6 +38,8 @@ function controls(){
   el("halt").disabled=ended||busy
   document.querySelectorAll("#ledger button").forEach(b=>b.disabled=busy||running)
   el("setup").disabled=el("create").disabled=el("recent").disabled=busy
+  el("sync").disabled=busy||running||!session
+  el("fault").disabled=busy||running||!session||Boolean(session?.paper?.pending)
   el("export").disabled=busy||!session
   el("state").textContent=!session?"Ready":session.halted?"Halted":ended?"Closed":running?"Running":"Paused"
   el("state").dataset.on=running
@@ -115,7 +117,27 @@ function renderLedger(){
     tab.classList.toggle("active",k===view)
   }
 }
+function renderPaper(){
+  const p=session.paper
+  el("sync").textContent=!p?"Enable paper trading":p.status==="Synced"?"Apply and sync":"Reconcile orders"
+  const ledger=el("paperOrders")
+  ledger.replaceChildren()
+  if(!p){
+    el("paperState").textContent="Off. Enable to mirror this session and follow future fills."
+    return
+  }
+  const open=p.confirmed.reduce((n,o)=>n+(o.action==="BUY"?1:-1),0)
+  const summary=p.status+" · "+p.confirmed.length+" confirmed · "+p.recovered+" recovered"
+  const detail=p.status==="Synced"?open+" open positions"+(p.armed!=="none"?" · Armed "+p.armed:""):"Paper routing paused. Reconcile before relying on positions."
+  el("paperState").textContent=summary+" · "+detail
+  el("paperState").className=p.status==="Synced"?"pos":"neg"
+  if(p.pending)ledger.append(node("p","Unresolved "+p.pending.action+" "+p.pending.symbol+" × "+p.pending.qty,"neg"))
+  for(const o of p.confirmed.slice().reverse()){
+    ledger.append(node("p",o.placed_at+" · "+o.broker_order_id+" · "+o.action+" "+o.filled_qty+" × "+o.symbol+" · "+money(o.avg_fill_price)))
+  }
+}
 function render(){
+  renderPaper()
   const {current:c,config,orders,alerts}=session, s=config.settings,net=c.equity-s.capital
   const profile=config.profile
   const label=profile?profile.name+" · v"+profile.revision:defaults.find(d=>d.kind===config.kind).name
@@ -186,13 +208,19 @@ async function send(action,step,owner,restoreId){
     const p=selected()
     const body=action==="start"?{action,source:p.id,revision:p.revision||0,day:el("date").value,limit:el("limit").valueAsNumber,loss:el("loss").valueAsNumber}
         :{action,id:restoreId||session?.id||localStorage.getItem(storageKey),cursor:session?.cursor,step,owner}
+    if(action==="paper"){
+      delete body.step
+      delete body.owner
+      body.fault=el("fault").value
+    }
     const response=await fetch("/simulation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
     if(!response.ok)throw Error(response.status===409?"Session changed or busy. Reload to confirm state.":"Command failed. Check your settings or load a new simulation.")
     session=await response.json()
     remember()
     localStorage.setItem(storageKey,session.id)
     if(action==="start"||action==="resume")el("settings").hidden=true
-    if(session.halted||session.cursor===374)stop()
+    if(action==="paper"||action==="start"||action==="resume")el("fault").value="none"
+    if(session.halted||session.cursor===374||(session.paper && session.paper.status!=="Synced"))stop()
     msg.textContent=""
     render()
   }catch(error){
@@ -218,6 +246,7 @@ el("settings").onsubmit=e=>{e.preventDefault();stop();send("start")}
 el("setup").onclick=()=>{stop();el("settings").hidden=!el("settings").hidden}
 el("source").onchange=configure
 el("play").onclick=()=>{if(running)return stop();running=true;controls();next()}
+el("sync").onclick=()=>send("paper")
 el("step").onclick=()=>send("advance",1)
 el("skip").onclick=()=>send("advance",15)
 el("speed").onchange=next

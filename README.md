@@ -110,3 +110,11 @@ The existing opening-range strategy chooses CE or PE and a strike from closed sp
 OpenAlgo's native walk-forward runner rejected expired option symbols in subsequent windows during testing. PRISM therefore combines native expiry-level optimization tables into annual scores. It chooses the highest net result from the previous year (rolling) or all prior years (expanding), before running the next year. Ties prefer ATM then lower reward/risk within a strike. The six settings cover ATM and one strike OTM at 1R, 2R and 3R. Annual sensitivity includes training years. The fixed comparison and parameter effects use only test years.
 
 Saved studies are under the local data directory in `walks`. The ZIP includes a JSON report, sensitivity grid, annual selections and the selected out-of-sample trade ledger.
+
+### Offline paper trading and order recovery
+
+Open [Terminal](http://127.0.0.1:8731/terminal), create a session and choose **Enable paper trading** while paused. This mirrors elapsed OpenAlgo backtest fills and follows subsequent ticks. Prices, positions, costs and risk exits still come from the simulation. The paper panel shows mock confirmations. Export simulation includes this state.
+
+The installed OpenAlgo SDK builds analyzer, sandbox strategy start, strategy stop and order-history requests. An in-process fixture handles them without HTTP, credentials or a broker route. Each visible round trip maps to one synthetic batch strategy and run. IDs, prices and responses are fixtures. Server RMS compatibility, account isolation, independent execution and broker recovery remain unverified.
+
+To rehearse a lost acknowledgement, choose that fault before enabling or apply it before the next fill. Advance to an order, reload and choose **Reconcile orders**. PRISM saves a pending request before calling the fixture. The fixture saves its order book separately under the local terminal/paper directory. Recovery requires an exact completed order and never resubmits an uncertain request. A missing receipt, rejection, partial fill or history mismatch holds the paper mirror. Static unresolved fixtures remain held. Use a new session for a fresh rehearsal. A simulation halt alone cannot confirm paper closure.

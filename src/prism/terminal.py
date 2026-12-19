@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pandas as pd
 
-from . import native
+from . import native, paper
 from .core import Orb
 from .data import store, load
 from .history import schedule
@@ -229,6 +229,7 @@ class Desk:
             halted=state["halted"],
             stopped=state.get("stopped", {}),
             current=rows[-1],
+            paper=state.get("paper"),
             equity=[r["equity"] for r in rows],
             orders=[o for r in rows for o in r["orders"]],
             alerts=[a for r in rows for a in r["alerts"]],
@@ -289,6 +290,16 @@ class Desk:
         if action == "resume":
             return self.visible(state)
         index = state["cursor"]
+        if action == "paper":
+            if (
+                set(body) != {"id", "cursor", "action", "fault"}
+                or not isinstance(body["fault"], str)
+                or type(body["cursor"]) is not int
+            ):
+                raise ValueError
+            if body["cursor"] != index:
+                raise Conflict
+            return paper.sync(self, state, body["fault"])
         if state["halted"] or index == 374 or body.get("cursor") != index:
             raise Conflict
         if action in ("halt", "close"):
@@ -324,4 +335,6 @@ class Desk:
             state["cursor"] = min(index + step, 374)
         else:
             raise ValueError
+        if state.get("paper", {}).get("status") == "Synced":
+            return paper.sync(self, state)
         return self.commit(state)

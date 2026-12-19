@@ -45,6 +45,11 @@
 <div id="meters"></div>
 <p>Loss checks use OpenAlgo’s daily risk P&amp;L. Net P&amp;L includes charges. A fill can cross the loss threshold.</p>
 </section>
+<section id="paperPanel"><h2>Paper trading · Mock sandbox</h2>
+<p>Mirror elapsed fills through OpenAlgo SDK calls to a local fixture. No server or broker connection.</p>
+<label>Next mock request<select id="fault"><option value="none">Normal</option><option value="timeout">Lose acknowledgement</option><option value="missing">Timeout before receipt</option><option value="partial">Partial fill</option><option value="reject">Order rejected</option><option value="live">Fail sandbox check</option></select></label>
+<button id="sync">Enable paper trading</button>
+<p id="paperState" role="status"></p><div id="paperOrders"></div></section>
 <section><h2>Session activity</h2><div id="feed"></div></section></aside>
 </div>
 <p class="foot">Offline simulation · Each tick reveals one completed minute of an OpenAlgo backtest. Pause to exit and lock one strategy for the rest of the session. Halt requests a simulated exit at the next open and locks the session.</p>

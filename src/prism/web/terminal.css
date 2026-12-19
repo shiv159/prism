@@ -36,3 +36,5 @@ button:hover:not(:disabled){filter:brightness(.93)}.foot{margin:0}
 .export{border-top:1px solid #e7ecf1;padding:10px 15px;justify-content:space-between;color:#647488;font-size:12px}
 .export button,#ledger button{color:#086653;padding:6px 10px;font-size:12px}
 @media(max-width:950px){.title{flex-wrap:wrap;gap:14px}.session-tools{flex-wrap:wrap;max-width:100%}#recent{max-width:100%}}
+
+#paperPanel select,#sync{width:100%;margin:6px 0;padding:8px}#sync{background:#086653;color:white}#paperOrders{max-height:175px;overflow:auto;overflow-wrap:anywhere}#paperOrders p{border-top:1px solid #e1e6ee;padding-top:7px}#paperState.neg{color:#a33232}

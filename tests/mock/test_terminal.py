@@ -127,3 +127,116 @@ def test_saved_strategy_caps(app):
 def test_refusal(app, overrides):
     assert call(app, "/simulation", START | overrides)[0] == 400
     assert call(app, "/simulation", START, origin="https://invalid.example")[0] == 403
+
+
+def sync_paper(app, state, fault="none"):
+    return request(
+        app, dict(action="paper", id=state["id"], cursor=state["cursor"], fault=fault)
+    )
+
+
+def test_paper_lost_ack_restart(app, tmp_path):
+    state = move(app, request(app, START), 20)
+    state = sync_paper(app, state, "timeout")
+    assert state["paper"]["status"] == "Unknown"
+    assert not state["paper"]["confirmed"]
+    assert state["paper"]["pending"]["action"] == "BUY"
+    restarted = Workspace(tmp_path)
+    state = request(restarted, dict(action="resume", id=state["id"]))
+    state = sync_paper(restarted, state)
+    assert state["paper"]["recovered"] == 1
+    assert state["paper"]["status"] == "Synced"
+    assert len(state["paper"]["confirmed"]) == 2
+    assert sync_paper(restarted, state) == state
+    state = request(restarted, dict(action="halt", id=state["id"], cursor=20))
+    assert state["paper"]["status"] == "Synced"
+    orders = state["paper"]["confirmed"]
+    assert [r["action"] for r in orders] == ["BUY", "BUY", "SELL", "SELL"]
+    assert len({r["broker_order_id"] for r in orders}) == 4
+    assert sync_paper(Workspace(tmp_path), state) == state
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [("missing", "Unknown"), ("reject", "Rejected"), ("partial", "Unconfirmed")],
+)
+def test_paper_unresolved(app, tmp_path, fault, expected):
+    state = move(app, request(app, START), 20)
+    state = sync_paper(app, state, fault)
+    assert state["paper"]["status"] == expected
+    assert sync_paper(Workspace(tmp_path), state) == state
+    assert not state["paper"]["confirmed"]
+    assert state["paper"]["pending"]
+
+
+def test_paper_mode_and_reconciliation(app, tmp_path):
+    state = move(app, request(app, START), 20)
+    blocked = sync_paper(app, state, "live")
+    assert blocked["paper"]["status"] == "Blocked mode"
+    path = app.desk.root / "paper" / (state["id"] + ".json")
+    assert not path.exists()
+    state = sync_paper(app, blocked)
+    path.write_text("[]")
+    assert (
+        sync_paper(Workspace(tmp_path), state)["paper"]["status"] == "History mismatch"
+    )
+    assert json.loads(path.read_text()) == []
+    assert (
+        call(
+            app,
+            "/simulation",
+            dict(action="paper", id=state["id"], cursor=20, fault="none", mode="live"),
+        )[0]
+        == 400
+    )
+    assert (
+        call(
+            app,
+            "/simulation",
+            dict(action="paper", id=state["id"], cursor=19, fault="none"),
+        )[0]
+        == 409
+    )
+
+
+def test_paper_exit_recovery_after_halt(app, tmp_path):
+    state = sync_paper(app, request(app, START))
+    assert state["paper"]["confirmed"] == []
+    state = move(app, state, 20)
+    assert len(state["paper"]["confirmed"]) == 2
+    state = sync_paper(app, state, "timeout")
+    assert state["paper"]["armed"] == "timeout"
+    state = request(app, dict(action="halt", id=state["id"], cursor=20))
+    assert state["paper"]["status"] == "Unknown"
+    assert state["paper"]["pending"]["action"] == "SELL"
+    state = sync_paper(Workspace(tmp_path), state)
+    assert state["paper"]["recovered"] == 1
+    assert len(state["paper"]["confirmed"]) == 4
+    assert state["paper"]["status"] == "Synced"
+
+
+def test_futures_paper_crash_after_acceptance(app, tmp_path, monkeypatch):
+    from prism.paper import Fixture
+
+    s = move(app, request(app, START | dict(source="futures", loss=5000, limit=3)), 20)
+    original = Fixture._post
+
+    def crash(self, endpoint, payload):
+        response = original(self, endpoint, payload)
+        if endpoint == "strategy/start":
+            raise InterruptedError
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Fixture, "_post", crash)
+        with pytest.raises(InterruptedError):
+            app.desk.command(dict(action="paper", id=s["id"], cursor=20, fault="none"))
+    restarted = Workspace(tmp_path)
+    s = sync_paper(restarted, s)
+    assert s["paper"]["recovered"] == 1
+    assert s["paper"]["status"] == "Synced"
+    assert len(s["paper"]["confirmed"]) == sum(bool(x["filled"]) for x in s["orders"])
+    path = app.desk.root / "paper" / (s["id"] + ".json")
+    path.write_text("{")
+    assert sync_paper(restarted, s)["paper"]["status"] == "History mismatch"
+    assert path.read_text() == "{"
