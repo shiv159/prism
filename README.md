@@ -27,9 +27,19 @@ uv run --frozen python -m src.prism.demo
 
 On Linux use an external virtual environment and set PRISM_DATA_DIR to a private folder. The default output directory is ~/.prism-data on Linux. Keep secrets out of the repository. The old C:\trading\prism directory is a backup. Edit this checkout only.
 
-## Inspect the demo
+## Native OpenAlgo research
 
-Open mock/report.html under PRISM_DATA_DIR. Repeated runs replace the generated mock files. The demo uses one synthetic IST session, two NIFTY opening-range strategies and a fixed expiry. It stores Spot and option fixtures in DuckDB, executes simulated decisions at the next open, applies slippage and SDK contract-note fees, and writes trades and equity to Parquet. Fees settle at session end. Equity is marked at minute opens. A ZIP restore drill verifies all six files and opens the restored database.
+Visit [Futures research](http://127.0.0.1:8731/futures) after starting the local application. NIFTY and BANKNIFTY use March 2026 futures fixtures with deterministic seeds, eight warm-up sessions and 16 measured sessions. This separate long-only EMA example uses futures prices for both signals and execution. It does not validate Spot-to-futures parity.
+
+- OpenAlgo provides the exchange calendar, EMA indicators, trade simulation, margin, per-day limits, fees, portfolio metrics and 1,000 session-resampling simulations. Both markets share account limits when selected together.
+- For one market, enable nearby periods to run the SDK optimizer at the selected fast length and two bars either side. The two SDK walk-forward folds select on in-sample net profit. The main results still use the submitted settings.
+- Export the OpenAlgo HTML tearsheet, trades and equity CSVs, and research JSON. History is separate from options runs. These very short synthetic series are for software tests only.
+
+## Inspect the options demo
+
+Open mock/report.html under PRISM_DATA_DIR. Repeated runs replace the generated mock files. The demo uses one synthetic IST session, two NIFTY opening-range strategies and a fixed expiry. It stores Spot and option fixtures in DuckDB, executes simulated decisions at the next open, applies slippage and SDK contract-note fees, and writes trades and equity to Parquet. OpenAlgo marks account equity at minute closes and settles contract notes per strategy. In the default mock run those charges sum to 234.36 versus 235.35 under the older combined note. Legacy results are retained. Slippage is entered in 0.05 increments for this option chain. A ZIP restore drill verifies all six files and opens the restored database.
+
+PRISM supplies synthetic data, the closed Spot/VIX decision and strike rule, and mappings to the UI. The SDK accepts a declared option universe, so the former custom execution loop has been removed. The ten contracts each have a single synthetic quote per minute, represented as flat OHLC. Missing prices abort the replay. This demonstrates selection among known symbols only. It does not establish a live resolver or RMS compatibility.
 
 The shadow JSON records hypothetical RMS actions against matching fixture contracts. This mapping has no order transport. A passing CI run establishes offline behavior only. The synthetic returns have no predictive value.
 

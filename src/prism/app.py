@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 from waitress import serve
 from .demo import run
+from . import native
 
 WEB = Path(__file__).with_name("web")
 DEFAULT = dict(strategy="both", capital=20000, lots=1, rr=2, slip=0.05)
@@ -41,25 +42,27 @@ class Workspace:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = Lock()
 
-    def history(self):
+    def history(self, futures=False):
         items = []
         for path in self.root.glob("*/result.json"):
             if re.fullmatch("[0-9a-f]{32}", path.parent.name):
                 row = json.loads(path.read_text(encoding="utf8"))
+                if ("market" in row["summary"]) != futures:
+                    continue
                 items.append({key: row[key] for key in ("id", "created", "summary")})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    def execute(self, options):
-        validate(options)
+    def execute(self, options, futures=False):
+        (native.validate if futures else validate)(options)
         key = uuid4().hex
         with TemporaryDirectory(dir=self.root) as tmp:
-            result = run(Path(tmp), **options)
             folder = Path(tmp) / "mock"
-            result.update(
-                id=key,
-                created=datetime.now(timezone.utc).isoformat(),
-                shadow=json.loads((folder / "shadow.json").read_text()),
-            )
+            if futures:
+                result = native.research(folder, options)
+            else:
+                result = run(Path(tmp), **options)
+                result["shadow"] = json.loads((folder / "shadow.json").read_text())
+            result.update(id=key, created=datetime.now(timezone.utc).isoformat())
             data = json.dumps(
                 result, default=datetime.isoformat, allow_nan=False
             ).encode()
@@ -88,7 +91,7 @@ class Workspace:
         host = env.get("HTTP_HOST", "")
         if not re.fullmatch(r"(localhost|127\.0\.0\.1)(:\d+)?", host):
             return reply("403 Forbidden")
-        if env["REQUEST_METHOD"] == "POST" and path == "/runs":
+        if env["REQUEST_METHOD"] == "POST" and path in ("/runs", "/research"):
             if (
                 env.get("HTTP_ORIGIN") != "http://" + host
                 or env.get("CONTENT_TYPE") != "application/json"
@@ -101,8 +104,7 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
-                validate(options)
-                return reply("201 Created", self.execute(options))
+                return reply("201 Created", self.execute(options, path == "/research"))
             except ValueError:
                 return reply("400 Bad Request")
             except Exception:
@@ -114,15 +116,19 @@ class Workspace:
             return reply("405 Method Not Allowed")
         if path == "/health":
             return reply("200 OK", b'{"mode":"mock","status":"ok"}')
-        if path in ("/", "/app.js", "/style.css"):
+        if path in ("/", "/app.js", "/style.css", "/futures", "/futures.js"):
             name, mime = {
+                "/futures": ("futures.html", "text/html"),
+                "/futures.js": ("futures.js", "text/javascript"),
                 "/": ("index.html", "text/html"),
                 "/app.js": ("app.js", "text/javascript"),
                 "/style.css": ("style.css", "text/css"),
             }[path]
             return reply("200 OK", (WEB / name).read_bytes(), mime + "; charset=utf-8")
-        if path == "/runs":
-            return reply("200 OK", json.dumps(self.history()).encode())
+        if path in ("/runs", "/research"):
+            return reply(
+                "200 OK", json.dumps(self.history(path == "/research")).encode()
+            )
         match = re.fullmatch(r"/runs/([a-f0-9]{32})(/download)?", path)
         if match:
             folder = self.root / match[1]

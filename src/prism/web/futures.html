@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Futures research</title><link rel="stylesheet" href="/style.css"><script defer src="/futures.js"></script></head>
+<body><header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#74edc3" d="M16 1 31 28H1Zm0 9-8 14h16Z" fill-rule="evenodd"/><path fill="#b0aafa" d="M16 15 21 24h-10Z"/></svg><strong>PRISM</strong><span>Strategy lab</span><a href="/">← Options</a><small>●　MOCK DATA</small></div></header>
+<main><section class="title"><div><h1>Futures research</h1><p>OpenAlgo 2.4.1　 /　 2–24 Mar 2026　 /　 16 synthetic sessions · IST</p></div><a id="download" hidden>↓　Export tearsheet &amp; CSV</a></section>
+<div class="layout"><aside><form id="config"><h2>EMA crossover</h2><p>1 min futures bars · Long only</p>
+<label>Portfolio<select name="market"><option>NIFTY</option><option>BANKNIFTY</option><option value="both">Both · Shared capital</option></select></label>
+<label>Capital (₹)<input name="capital" type="number" value="1000000" min="500000" max="10000000" required></label>
+<div class="pair"><label>Fast EMA<input name="fast" type="number" min="4" max="18" value="10" required></label>
+<label>Slow EMA<input name="slow" type="number" min="25" max="60" value="40" required></label>
+<label>Lots<input name="lots" type="number" min="1" max="3" value="1" required></label>
+<label>Trades / day<input name="limit" type="number" min="1" max="8" value="3" required></label></div>
+<label>Daily loss limit (₹)<input name="loss" type="number" min="1000" max="100000" value="5000" required></label>
+<label class="check"><input type="checkbox" name="study"> Test nearby EMA periods</label>
+<p id="hint">Three fast periods · Two walk-forward folds</p>
+<button id="run">▶　Run research</button><div id="status" role="status"></div></form>
+<section><label>Research history<select id="history"></select></label><p>Saved on this machine.</p></section></aside>
+<article><section class="results"><div id="stats"></div><div class="line"><h2 id="name">Closing equity</h2><small id="id"></small></div>
+<svg id="chart" viewBox="0 0 760 225" role="img" aria-label="Session closing equity"></svg>
+<p>Entry 09:30–14:45 · Square-off 15:05 · One tick slippage · ₹20 per order plus statutory charges</p></section>
+<section class="records"><nav><button data-tab="metrics" class="active">Performance</button><button data-tab="trades">Trades</button><button data-tab="mc">Monte Carlo</button><button data-tab="study">Walk-forward</button></nav>
+<div id="detail" class="scroll"></div></section>
+<p>Simulated futures prices drive both signals and fills. The short sample is for testing software, not estimating live returns.</p>
+</article></div></main></body></html>

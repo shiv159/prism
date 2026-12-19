@@ -21,7 +21,7 @@ function draw(){
     svg+='<path stroke="#e3eaf0" d="M95 '+y(v)+'H727"/><text x="85" text-anchor="end" y="'+(y(v)+4)+'">₹'+Math.round(v).toLocaleString("en-IN")+'</text><text text-anchor="middle" x="'+x(t)+'" y="216">'+clock(rows[t].at)+'</text>'
   }
   $("chart").innerHTML=svg+'<path d="'+path+'L727 190H95Z" fill="url(#fill)"/><path d="'+path+'" fill="none" stroke="#06886e" stroke-width="2.5"/>'
-  $("caption").textContent="Minute opens · Fees settle at session end. "+(rows.length<375?"Select Full session to see the final balance.":"")
+  $("caption").textContent="Minute marks · "+(rows.length<375?"Select Full session to see the final balance.":"")
 }
 function renderTable(){
   if(!result)return
@@ -46,7 +46,7 @@ function show(data){
   $("download").href="/runs/"+data.id+"/download"
   $("download").hidden=false
   $("history").value=data.id
-  $("status").textContent="Run "+data.id.slice(0,6)+" saved · 0 orders sent"
+  $("status").textContent=(s.engine||"Legacy")+" · "+data.id.slice(0,6)+" saved · 0 orders sent"
   draw()
   renderTable()
 }
