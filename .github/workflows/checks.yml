@@ -21,3 +21,13 @@ jobs:
         env:
           PRISM_DATA_DIR: ${{ runner.temp }}/prism-data
       - run: python -m uv run --frozen python scripts/probe_openalgo.py --offline
+      - name: Smoke test private Linux service
+        if: runner.os == 'Linux'
+        env:
+          PRISM_DATA_DIR: ${{ runner.temp }}/workspace
+        run: |
+          .venv/bin/python -m src.prism.app &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          curl --retry 15 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:8731/health | grep '"mode":"mock"'
+          curl -fsS http://127.0.0.1:8731/runs | grep '"MOCK"'

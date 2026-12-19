@@ -12,15 +12,25 @@ from .data import store, load
 from .replay import replay
 
 
-def run(directory):
+def run(directory, *, strategy="both", capital=20000, lots=1, rr=2, slip=0.05):
     folder = directory / "mock"
     folder.mkdir(parents=True, exist_ok=True)
     db = folder / "fixture.duckdb"
     store(db)
-    result = replay(*load(db), [Orb("atm"), Orb("otm", offset=1)])
+    strategies = [
+        Orb(name, offset=i, rr=rr)
+        for i, name in enumerate(("atm", "otm"))
+        if strategy in (name, "both")
+    ]
+    result = replay(*load(db), strategies, capital=capital, lots=lots, slip=slip)
+    result["summary"].update(strategy=strategy, lots=lots, rr=rr, slip=slip)
     with duckdb.connect() as con:
         for name in ("trades", "equity"):
             frame = pd.DataFrame(result[name])
+            if frame.empty:
+                frame = pd.DataFrame(
+                    columns="strategy entry exit side strike qty buy sell reason gross".split()
+                )
             con.from_df(frame).write_parquet(str(folder / (name + ".parquet")))
     summary = json.dumps(result["summary"], sort_keys=True, indent=2)
     (folder / "summary.json").write_text(summary, encoding="utf8")

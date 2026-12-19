@@ -4,7 +4,15 @@
 
 Offline research prototype for Spot-driven derivative strategies. **Gate 1 is on HOLD.** No Dhan credentials, order submission, cloud deployment or real market data are used.
 
-## Run locally
+## Start the local application
+
+With uv installed, open PowerShell at the repository root and run `./start.ps1`. Open http://127.0.0.1:8731 after the first synthetic session finishes. Stop the foreground server with Ctrl+C. For Linux run `uv run --frozen --python 3.12 python -m src.prism.app`.
+
+Select ATM, OTM 1 or both, set capital, lots, reward/risk and slippage, then run a backtest. Saved runs survive restarts in PRISM_DATA_DIR/sessions. Export ZIP downloads the six mock files for the selected run. The chart defaults to the opening 75 minutes. Select the full session to include fee settlement. This single-user app binds only to loopback. No broker credentials are required.
+
+For the same app on an OCI VM follow the [private installation guide](deploy/README.md). The workflow tests the app on ARM64 and does not provision OCI.
+
+## Run the CLI locally
 
 Install uv and use Python 3.12. From this repository in PowerShell run
 
