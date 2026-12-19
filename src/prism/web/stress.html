@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Stress lab</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/portfolio.css">
+<script defer src="/stress.js"></script></head>
+<body><header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/data">Data</a><a href="/">Options</a><a href="/futures">Futures</a><a href="/portfolio">Portfolio</a><small>●　MOCK DATA</small></div></header>
+<main><section class="title"><div><h1>Multi-year stress lab</h1><p>OpenAlgo · Rolling NFO futures · Synthetic minute bars</p></div>
+<div class="actions"><select id="history" aria-label="Saved studies"></select><a hidden id="export">↓ Export ZIP</a></div></section>
+<div class="layout"><aside><form id="allocation"><h2>Historical simulation</h2>
+<label>Underlying<select id="market"><option>NIFTY</option><option>BANKNIFTY</option></select></label>
+<div class="pair"><label>From<select id="first"></select></label><label>Through<select id="last"></select></label></div>
+<label>Dataset seed<input id="seed" type="number" min="0" max="999" value="42" required></label>
+<button id="run">Run four scenarios</button><p id="status" role="status"></p></form>
+<section><h2>Strategy assumptions</h2><p>₹10,00,000 starting equity · one lot · 15-minute EMA 10/40 crossover. Entries close at 14:45 IST. Square-off at 15:05.</p><p>Three trades per day, ₹5,000 daily loss gate. Indicator warm-up consumes early sessions. Calendar hours use SDK fixtures.</p><p>Generated prices test software behavior only. No broker connection.</p></section></aside>
+<article><section class="results"><h2 id="label">Execution stress</h2><p id="info">Compare the same contracts with higher brokerage and slippage, a later entry window, and both changes together.</p><div id="scenarios" class="scroll"></div></section>
+<section><h2>Baseline by year</h2><p>Equity carries forward across calendar years.</p><div id="years" class="scroll"></div></section>
+<section><h2>Session bootstrap</h2><p>1,000 baseline resamples. Each column shows its own distribution.</p><div id="bootstrap" class="scroll"></div></section>
+<section><h2>OpenAlgo robustness checks</h2><div id="checks" class="scroll"></div><details><summary>Engine warnings by scenario</summary><div id="notes"></div></details></section>
+</article></div></main></body></html>

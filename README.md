@@ -92,3 +92,11 @@ The shadow JSON records hypothetical RMS actions against matching fixture contra
 - M5–M6 cover offline mapping, fault fixtures, local restore and CI only. Server recovery, sandbox sessions, OCI services, backups and rollout remain unverified. No workflow deploys or trades.
 
 See the [implementation plan](docs/plans/2026-12-19-1611-feat-prism-contract-validation-plan.md).
+
+### Multi-year stress lab
+
+Open [Stress](http://127.0.0.1:8731/stress) and choose NIFTY or BANKNIFTY, inclusive years from 2021 through 2025 and a seed (0–999). A five-year study can take over a minute. One study runs at a time. Saved results live under `studies` in the local PRISM data directory. The ZIP includes daily equity and trades for each scenario, the native robustness report and JSON results.
+
+PRISM generates deterministic minute bars per session, with synthetic contract offsets and constant volume. OpenAlgo provides the calendar, expiry and lot records, rolling futures backtest, EMA signals, risk gates, costs, quick robustness checks and 1,000 session resamples. The lab validates traded sizes and expiry dates. Initial indicator warm-up can consume several weeks. Calendar hours and synthetic prices have no independent market validation.
+
+The same EMA 10/40 strategy runs on 15-minute bars with ₹1,000,000 starting equity. Friction raises flat brokerage from ₹20 to ₹40 and slippage from one to three ticks. Late start moves the first permitted entry from 09:30 to 10:30 IST. Combined applies both. Order latency remains excluded because delayed entries produced unexpected multi-lot trades in testing. Multi-year coverage is limited to this futures preset. Options continue to use the separate data manager. No API keys are needed.
