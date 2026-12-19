@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Simulation terminal</title>
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/terminal.css">
+<script defer src="/terminal.js"></script>
+</head>
+<body>
+<header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/">Options</a><a href="/futures">Futures</a><a href="/strategies">Strategies</a><a href="/data">Data</a><small>●　MOCK DATA</small></div></header>
+<main>
+<section class="title"><div><h1>Simulation terminal</h1><p id="subtitle">OpenAlgo · Synthetic one-minute session · No broker connection</p></div>
+<div class="session-tools"><select id="recent" aria-label="Saved sessions"></select><button id="setup">＋ New session</button></div></section>
+<form id="settings" hidden>
+<label>Strategy<select id="source"></select></label>
+<label>Session date<select id="date"></select></label>
+<label>Daily loss (₹)<input id="loss" type="number" required value="1000" min="1"></label>
+<label>Entries per day<input id="limit" type="number" required value="4" min="1"></label>
+<button class="primary" id="create">Load session</button>
+<p id="rules"></p>
+</form>
+<div id="message" role="status"></div>
+<section class="controls">
+<span id="state">Loading</span><strong id="time">--:-- IST</strong>
+<progress id="timeline" max="375" value="0" aria-label="Session progress"></progress>
+<div class="tools"><button id="play" class="primary">▶ Start</button><button id="step">+1 min</button><button id="skip">+15 min</button>
+<select id="speed" aria-label="Simulation speed"><option value="60000">1× real time</option><option value="5000">12×</option><option value="1000" selected>60×</option><option value="200">300×</option></select>
+<button id="halt">■ Halt &amp; flatten</button></div>
+</section>
+<div class="board">
+<article>
+<section class="results">
+<div id="stats"></div>
+<div class="line"><h2>Account equity</h2><span id="delta"></span></div>
+<svg id="curve" viewBox="0 0 740 165" role="img" aria-label="Equity through the selected minute"></svg>
+<div id="breakdown"></div></section>
+<section class="records"><nav>
+<button data-view="positions" class="active">Positions</button><button data-view="orders">Orders</button><button data-view="alerts">Risk events</button></nav>
+<div class="scroll"><table id="ledger"></table></div>
+<div class="export"><span>Elapsed minutes only</span><button id="export">↓ Export simulation</button></div>
+</section>
+</article>
+<aside><section>
+<div class="line"><h2>Risk monitor</h2><span id="badge">—</span></div>
+<div id="meters"></div>
+<p>Loss checks use OpenAlgo’s daily risk P&amp;L. Net P&amp;L includes charges. A fill can cross the loss threshold.</p>
+</section>
+<section><h2>Session activity</h2><div id="feed"></div></section></aside>
+</div>
+<p class="foot">Offline simulation · Each tick reveals one completed minute of an OpenAlgo backtest. Pause to exit and lock one strategy for the rest of the session. Halt requests a simulated exit at the next open and locks the session.</p>
+</main></body></html>

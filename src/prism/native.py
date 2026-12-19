@@ -22,6 +22,7 @@ class Trend(bt.Strategy):
     rsi_max = bt.param(100)
     atr_min = bt.param(0)
     trend = bt.param(0)
+    cutoff = bt.param(0)
 
     def init(self):
         if self.rsi_min or self.rsi_max < 100:
@@ -35,6 +36,10 @@ class Trend(bt.Strategy):
         self.base = self.I(ta.ema, self.close, self.slow)
 
     def on_bar(self, bar):
+        if self.cutoff and self.now.hour * 60 + self.now.minute >= self.cutoff:
+            if self.position:
+                self.exit(reason="manual")
+            return
         if self.quick.crossed_above(self.base):
             if (
                 self.rsi_min or self.rsi_max < 100
@@ -129,19 +134,28 @@ def metrics(result):
     return json.loads(pd.Series({k: result.metrics[k] for k in keys}).to_json())
 
 
-def research(folder, options, profile=None):
+def simulate(options, profile=None, day=None, cutoffs=None):
     f = profile["filters"] if profile else FUTURES
     validate(options)
-    folder.mkdir()
+
     market = options["market"]
     portfolio = market == "both"
     models = list(MODELS.values()) if portfolio else [MODELS[market]]
     data = {c.symbol: fixture(c.symbol, 16) for c in models}
     params = dict(fast=options["fast"], slow=options["slow"], contracts=options["lots"])
     params.update({k: f[k] for k in ("rsi_min", "rsi_max", "atr_min", "trend")})
+    if day:
+        portfolio = True
+        cutoffs = cutoffs or {}
+        by_model = {
+            c.__name__: params
+            | {"cutoff": cutoffs.get(c.__name__, cutoffs.get("*", 0))}
+            for c in models
+        }
     settings = dict(
         data=data if portfolio else data[models[0].symbol],
-        start="2026-03-02",
+        start=day or "2026-03-02",
+        end=day,
         capital=options["capital"],
         max_daily_loss=options["loss"],
         max_trades_per_day=options["limit"],
@@ -152,16 +166,25 @@ def research(folder, options, profile=None):
         slippage=bt.ticks(1),
     )
     if portfolio:
+        if not day:
+            by_model = {c.__name__: params for c in models}
         result = bt.backtest(
             models,
             **settings,
-            params={c.__name__: params for c in models},
+            params=by_model if len(models) > 1 else by_model[models[0].__name__],
             account_capital=options["capital"],
             account_max_daily_loss=options["loss"],
             account_max_trades_per_day=options["limit"],
         )
     else:
         result = bt.backtest(models[0], **settings, params=params)
+    return result, data, models, params, settings
+
+
+def research(folder, options, profile=None):
+    result, data, models, params, settings = simulate(options, profile)
+    folder.mkdir()
+    portfolio = options["market"] == "both"
     summary = dict(
         metrics(result), mode="MOCK", gate="HOLD", engine="OpenAlgo", **options
     )

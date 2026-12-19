@@ -27,6 +27,17 @@ uv run --frozen python -m src.prism.demo
 
 On Linux use an external virtual environment and set PRISM_DATA_DIR to a private folder. The default output directory is ~/.prism-data on Linux. Keep secrets out of the repository. The old C:\trading\prism directory is a backup. Edit this checkout only.
 
+## Simulation terminal
+
+Open [Terminal](http://127.0.0.1:8731/terminal). The first visit prepares a paused NIFTY options simulation. Use **New session** for a combined futures simulation or an enabled saved strategy. Choose an available date, daily loss threshold and entry count. A saved limit may be tightened. Each session starts with fresh capital. The terminal runs one date without any parameter sweep.
+
+- Start at 1× for one completed market minute per minute, or accelerate to 12×, 60× or 300×. Pause to step by one or fifteen minutes. Switching tabs pauses playback. Try March 10 with the default options session and advance to 09:36 IST to inspect the two opening positions.
+- Inspect the native account curve, realized and open P&L, fees, free cash, margin, positions, orders and risk events. OpenAlgo can produce a risk exit fill without a submitted order ID. These rows say **SDK exit**. Account loss triggers use SDK risk P&L and can differ from fee-inclusive net P&L.
+- Pause and choose **Exit & lock** to close one strategy and block it for the remainder of this session. **Halt & flatten** stops all strategies. Both ask OpenAlgo to execute at the next simulated open, verify the earlier records are unchanged and check the resulting positions. A halted session stays locked.
+- Restore saved sessions with the upper-right selector. Refresh resumes paused at the last completed minute. The terminal stores full precomputed mock ledgers under PRISM_DATA_DIR/terminal. The browser and JSON export receive only elapsed marks and events. Include the terminal directory in local backups.
+
+The simulated clock is browser-driven. The server uses OpenAlgo backtests on deterministic synthetic bars and reruns a session with exit instructions for manual interventions. This is a retrospective simulation with no live feed, network order path or broker credentials.
+
 ## Strategy manager and replay
 
 Open [Strategies](http://127.0.0.1:8731/strategies) to create a named options or futures configuration. Choose **Save & run** to record its exact revision, then use **Open** in the comparison table. Duplicate a strategy to vary a single parameter. Uncheck Enabled and save to prevent further managed runs. Old results remain accessible. Edits replace the saved configuration, while each completed run retains its own snapshot. The standalone forms run independently of the saved rules.

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from waitress import serve
 from .demo import run
-from . import native, strategies
+from . import native, strategies, terminal
 from .history import Catalog, encode
 
 WEB = Path(__file__).with_name("web")
@@ -59,6 +59,7 @@ class Workspace:
         self.library = strategies.Library(self.root.parent)
         self.catalog = Catalog(self.root.parent)
         self.lock = Lock()
+        self.desk = terminal.Desk(self.root.parent, self.catalog, self.library)
 
     def history(self, futures=False):
         items = []
@@ -131,6 +132,7 @@ class Workspace:
             "/research",
             "/profiles",
             "/profiles/run",
+            "/simulation",
             "/datasets/csv",
             "/datasets/parquet",
         ):
@@ -161,6 +163,12 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/simulation":
+                    try:
+                        state = self.desk.command(options)
+                    except terminal.Conflict:
+                        return reply("409 Conflict")
+                    return reply("200 OK", json.dumps(state, allow_nan=False).encode())
                 if path == "/profiles":
 
                     def check(settings, futures):
@@ -220,6 +228,9 @@ class Workspace:
                     )
                 ],
             )
+        if path == "/simulation":
+            with self.lock:
+                return reply("200 OK", json.dumps(self.desk.history()).encode())
         if path == "/health":
             return reply("200 OK", b'{"mode":"mock","status":"ok"}')
         if path in (
@@ -234,8 +245,14 @@ class Workspace:
             "/data.js",
             "/picker.js",
             "/playback.js",
+            "/terminal",
+            "/terminal.js",
+            "/terminal.css",
         ):
             name, mime = {
+                "/terminal": ("terminal.html", "text/html"),
+                "/terminal.js": ("terminal.js", "text/javascript"),
+                "/terminal.css": ("terminal.css", "text/css"),
                 "/data": ("data.html", "text/html"),
                 "/data.js": ("data.js", "text/javascript"),
                 "/picker.js": ("picker.js", "text/javascript"),

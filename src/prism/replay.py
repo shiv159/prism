@@ -41,7 +41,17 @@ def performance(result):
 
 
 def replay(
-    bars, quotes, strategies, *, capital=20000, lots=1, slip=0.05, loss=0, limit=0
+    bars,
+    quotes,
+    strategies,
+    *,
+    capital=20000,
+    lots=1,
+    slip=0.05,
+    loss=0,
+    limit=0,
+    terminal=False,
+    cutoffs=None,
 ):
     if not bars or bars[0].at.time() != time(9, 15):
         raise ValueError("missing session open")
@@ -121,6 +131,15 @@ def replay(
                     self.held = self.pending = None
                     self.session = day
                     self.rule = replace(template, latch=0)
+                cutoff = (cutoffs or {}).get(template.name, (cutoffs or {}).get("*"))
+                if cutoff and self.now.hour * 60 + self.now.minute >= cutoff:
+                    if self.held:
+                        symbol = reference.format_symbol(
+                            "NIFTY", expiries[day], self.held.strike, self.held.side
+                        )
+                        self.pending = (self.held, "manual")
+                        self.exit(symbol=symbol, reason="manual")
+                    return
                 proposal = self.rule.decide(bars[starts[day] : i + 1])
                 intent = self.held or proposal
                 if not intent:
@@ -153,6 +172,8 @@ def replay(
         slippage=bt.ticks(round(slip * 20)) if slip else 0,
         costs=costs.CostModel(brokerage=costs.flat(20)),
     )
+    if terminal:
+        return result, frames
     for row in result.orders.dropna(subset=["reject_code"]).itertuples():
         events.append((row.strategy, row.time, "rejected"))
     # Native risk exits can suspend callbacks. Reconcile from the settled SDK ledger.
