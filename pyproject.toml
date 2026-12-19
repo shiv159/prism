@@ -1,0 +1,19 @@
+[project]
+name = "prism"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "openalgo==2.4.1",
+    "dhanhq>=2.3.0",
+    "duckdb>=2.0.1",
+    "pandas",
+    "numpy",
+    "pyyaml",
+    "httpx>=0.29.0",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "scripts"]

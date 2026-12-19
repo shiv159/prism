@@ -1,0 +1,10 @@
+mode_expected: sandbox
+account: {capital: 100000}
+execution:
+  brokerage_per_order: 20
+  min_sl_buffer_opt_rs: 1.5
+  min_sl_buffer_fut_rs: 2
+  fut_points: {NIFTY: 1, BANKNIFTY: 2.5}
+strategies:
+  - {id: alpha, mode: shadow}
+  - {id: beta, mode: shadow}
