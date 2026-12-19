@@ -62,6 +62,12 @@ function show(r){
   el('info').textContent=b.sessions+' sessions · '+b.contracts+' contracts traded · First entry '+b.first_trade.slice(0,16)+' IST'
   table('scenarios',['Scenario','Start','Fee ₹','Ticks','Trades','Net ₹','Δ vs base ₹','Max DD','Sharpe'],
     r.scenarios.map(x=>[x.name,x.entry_from,x.fee,x.ticks,x.trades,money(x.net_profit),money(x.delta),pct(x.max_drawdown),x.sharpe?.toFixed(2)]))
+  el('latency').replaceChildren()
+  if(b.audit){
+    table('latency',['Scenario','Bars in / out','Entry min','Exit min','Peak lots','Fills','Rejected'],
+      r.scenarios.map(x=>[x.name,x.entry_bars+' / '+x.exit_bars,x.audit.entry_minutes,x.audit.exit_minutes,x.audit.peak_lots,x.audit.fills,x.audit.rejected]))
+  }
+  el('verification').textContent=b.audit?'All fills matched dated lot sizes and closed within the session. Export the ZIP for orders and fills.':'This saved study predates fill checks. Run again to include latency.'
   table('years',['Year','Sessions','Contracts traded','Trades','Net ₹','Closing equity ₹'],
     r.years.map(x=>[x.year,x.sessions,x.contracts,x.trades,money(x.net),money(x.end)]))
   table('bootstrap',['Percentile','Total return','Max drawdown'],

@@ -15,6 +15,7 @@ from .native import Trend, metrics, records
 
 
 class NiftySeries(Trend):
+    max_position = bt.size.lots(1)
     symbol = None
     underlying = "NIFTY"
     interval = "15m"
@@ -85,6 +86,52 @@ def settings(market, first, last, seed):
     )
 
 
+def audit(result, instruments):
+    """Reconcile actual fills independently of the SDK's aggregated trade sizes."""
+    held = None
+    entries = 0
+    for fill in result.fills.itertuples():
+        spec = instruments[fill.symbol]
+        day = fill.time.date()
+        if fill.quantity_units != spec.lot_size or day > spec.last_trading_day:
+            raise RuntimeError("Unexpected futures fill size or expiry")
+        if fill.side == "BUY" and held is None and fill.reason == "entry":
+            held = (fill.symbol, day)
+            entries += 1
+        elif fill.side == "SELL" and held == (fill.symbol, day):
+            held = None
+        else:
+            raise RuntimeError("Overlapping or unmatched futures fill")
+    if held or entries != len(result.trades):
+        raise RuntimeError("Unreconciled futures exposure")
+    for trade in result.trades.itertuples():
+        spec = instruments[trade.symbol]
+        if (
+            trade.entry_units != spec.lot_size
+            or trade.max_units != spec.lot_size
+            or trade.exit_time.date() > spec.last_trading_day
+        ):
+            raise RuntimeError("Unexpected futures contract terms")
+    # Scheduler and risk exits are engine actions, outside signal latency.
+    fills = result.fills[result.fills.reason.isin(["entry", "signal"])]
+    decisions = result.orders.set_index("order_id").decided_at
+    minutes = (fills.time - fills.order_id.map(decisions)).dt.total_seconds() / 60
+    if minutes.isna().any() or (minutes < 0).any():
+        raise RuntimeError("Missing or invalid decision time")
+
+    def median(reason):
+        sample = minutes[fills.reason == reason]
+        return None if sample.empty else float(sample.median())
+
+    return dict(
+        peak_lots=int(entries > 0),
+        entry_minutes=median("entry"),
+        exit_minutes=median("signal"),
+        fills=len(result.fills),
+        rejected=int(result.orders.reject_code.notna().sum()),
+    )
+
+
 def study(root, options):
     if not isinstance(options, dict) or set(options) != {
         "first",
@@ -131,33 +178,37 @@ def study(root, options):
         folder = Path(tmp) / key
         folder.mkdir()
         with ZipFile(folder / "report.zip", "w", ZIP_DEFLATED) as archive:
-            for name, fee, ticks, delay in [
-                ("Baseline", 20, 1, 0),
-                ("Friction", 40, 3, 0),
-                ("Late start", 20, 1, 1),
-                ("Combined", 40, 3, 1),
+            for name, fee, ticks, start, entry, exit_bars in [
+                ("Baseline", 20, 1, "09:30", 0, 0),
+                ("Friction", 40, 3, "09:30", 0, 0),
+                ("Late start", 20, 1, "10:30", 0, 0),
+                ("Combined", 40, 3, "10:30", 0, 0),
+                ("Entry lag", 20, 1, "09:30", 1, 0),
+                ("Exit lag", 20, 1, "09:30", 0, 1),
+                ("Both delayed", 20, 1, "09:30", 1, 1),
+                ("Two bars", 20, 1, "09:30", 2, 2),
             ]:
                 run = args | dict(
                     costs=costs.CostModel(brokerage=costs.flat(fee)),
                     slippage=bt.ticks(ticks),
-                    entry_from="10:30" if delay else "09:30",
+                    entry_from=start,
+                    delay_entries=entry,
+                    delay_exits=exit_bars,
                 )
                 result = bt.backtest(cls, **run)
                 trades = result.trades
-                for trade in trades.itertuples():
-                    spec = instruments[trade.symbol]
-                    if (
-                        trade.exit_time.date() > spec.last_trading_day
-                        or trade.entry_units != spec.lot_size
-                    ):
-                        raise RuntimeError("Unexpected futures contract terms")
+                verified = audit(result, instruments)
+                archive.writestr(
+                    name + "-orders.csv", result.orders.to_csv(index=False)
+                )
+                archive.writestr(name + "-fills.csv", result.fills.to_csv(index=False))
                 archive.writestr(name + "-trades.csv", trades.to_csv(index=False))
                 daily = result.equity.equity_rupees.groupby(
                     result.equity.index.normalize()
                 ).last()
                 archive.writestr(name + "-daily.csv", daily.to_csv())
                 stats = metrics(result)
-                if not delay and fee == 20:
+                if name == "Baseline":
                     baseline = stats["net_profit"]
                     report["years"] = []
                     opening = args["capital"]
@@ -184,6 +235,9 @@ def study(root, options):
                     dict(
                         stats,
                         name=name,
+                        audit=verified,
+                        entry_bars=entry,
+                        exit_bars=exit_bars,
                         fee=fee,
                         ticks=ticks,
                         entry_from=run["entry_from"],

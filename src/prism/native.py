@@ -11,6 +11,7 @@ from openalgo.backtest import calendar, costs
 
 
 class Trend(bt.Strategy):
+    max_adds = 0
     symbol = "NIFTY30MAR26FUT"
     exchange = "NFO"
     interval = "1m"
@@ -36,11 +37,13 @@ class Trend(bt.Strategy):
         self.base = self.I(ta.ema, self.close, self.slow)
 
     def on_bar(self, bar):
+        if self.orders:
+            return
         if self.cutoff and self.now.hour * 60 + self.now.minute >= self.cutoff:
-            if self.position:
+            if not self.position.is_flat:
                 self.exit(reason="manual")
             return
-        if self.quick.crossed_above(self.base):
+        if self.position.is_flat and self.quick.crossed_above(self.base):
             if (
                 self.rsi_min or self.rsi_max < 100
             ) and not self.rsi_min <= self.strength[-1] <= self.rsi_max:
@@ -50,7 +53,7 @@ class Trend(bt.Strategy):
             if self.trend and not self.close[-1] > self.bias[-1]:
                 return
             self.buy(lots=self.contracts)
-        elif self.quick.crossed_below(self.base):
+        elif self.position.is_long and self.quick.crossed_below(self.base):
             self.exit()
 
 

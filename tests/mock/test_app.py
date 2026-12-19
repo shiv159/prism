@@ -47,7 +47,7 @@ def test_workspace(tmp_path):
 
 def test_multiyear_study(tmp_path):
     app = Workspace(tmp_path)
-    args = dict(market="NIFTY", first=2022, last=2023, seed=7)
+    args = dict(market="NIFTY", first=2021, last=2022, seed=42)
     assert call(app, "/stress")[0] == 200
     for invalid in [
         dict(first=2024),
@@ -63,19 +63,33 @@ def test_multiyear_study(tmp_path):
     assert status == 201
     data = json.loads(body)
     base, *others = data["scenarios"]
-    assert len(others) == 3 and base["contracts"] >= 20
-    assert [x["year"] for x in data["years"]] == [2022, 2023]
+    assert len(others) == 7 and base["contracts"] >= 20
+    assert [x["year"] for x in data["years"]] == [2021, 2022]
     assert sum(x["sessions"] for x in data["years"]) == base["sessions"]
     assert round(sum(x["net"] for x in data["years"]), 2) == base["net_profit"]
     assert all(
         x["delta"] == round(x["net_profit"] - base["net_profit"], 2) for x in others
     )
+    for scenario in data["scenarios"]:
+        verified = scenario["audit"]
+        assert verified["peak_lots"] == 1
+        assert verified["fills"] == 2 * scenario["trades"]
+        assert verified["entry_minutes"] == 15 * scenario["entry_bars"]
+        assert verified["exit_minutes"] == 15 * scenario["exit_bars"]
     assert data["bootstrap"] and data["checks"]
     ref = "/studies/" + data["id"]
     assert call(app, ref) == (200, body)
     assert json.loads(call(app, "/studies")[1])[0]["id"] == data["id"]
     with ZipFile(BytesIO(call(app, ref + "/download")[1])) as z:
         assert z.read("result.json") == body
+        import pandas as pd
+
+        assert z.read("Both delayed-orders.csv")
+        fills = pd.read_csv(z.open("Both delayed-fills.csv"))
+        incident = fills[fills.time.str.startswith("2021-05-31")]
+        assert list(incident.side) == ["BUY", "SELL", "BUY", "SELL"]
+        assert set(incident.quantity_units) == {75}
+        assert "add" not in set(fills.reason)
         assert z.read("Combined-trades.csv") and z.read("robustness.html")
 
 
@@ -142,3 +156,32 @@ def test_walk_training_windows():
     recent[1, 2] = 100
     assert choose([old, recent], "rolling") == (1, 2)
     assert choose([old, recent], "expanding") == (0, 1)
+
+
+def test_stress_audit_rejects_extra_and_unclosed_fills():
+    from types import SimpleNamespace
+    import pandas as pd
+    import pytest
+    from prism.longrun import audit
+
+    instant = pd.Timestamp("2021-05-31 12:15", tz="Asia/Kolkata")
+    terms = {
+        "NIFTY24JUN21FUT": SimpleNamespace(lot_size=75, last_trading_day=instant.date())
+    }
+    entry = dict(
+        time=instant,
+        symbol="NIFTY24JUN21FUT",
+        side="BUY",
+        reason="entry",
+        quantity_units=75,
+    )
+    exit_fill = entry | dict(side="SELL", reason="scheduler")
+    for fills in [
+        [entry, entry | dict(reason="add"), exit_fill],
+        [entry | dict(quantity_units=150), exit_fill],
+        [entry],
+        [exit_fill],
+        [entry, exit_fill | dict(time=instant + pd.Timedelta(days=1))],
+    ]:
+        with pytest.raises(RuntimeError):
+            audit(SimpleNamespace(fills=pd.DataFrame(fills), trades=[]), terms)
