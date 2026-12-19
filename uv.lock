@@ -336,6 +336,8 @@ dependencies = [
     { name = "pandas" },
     { name = "pyyaml" },
     { name = "waitress" },
+    { name = "websocket-client" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -353,6 +355,8 @@ requires-dist = [
     { name = "pandas" },
     { name = "pyyaml" },
     { name = "waitress", specifier = ">=3.0.2" },
+    { name = "websocket-client", specifier = ">=1.9.2" },
+    { name = "websockets", specifier = ">=17.4,<18" },
 ]
 
 [package.metadata.requires-dev]

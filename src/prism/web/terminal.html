@@ -5,6 +5,7 @@
 <title>PRISM · Simulation terminal</title>
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/terminal.css">
 <script defer src="/terminal.js"></script>
+<script defer src="/market.js"></script>
 </head>
 <body>
 <header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/portfolio">Portfolio</a><a href="/">Options</a><a href="/futures">Futures</a><a href="/strategies">Strategies</a><a href="/data">Data</a><a href="/stress">Stress</a><small>●　MOCK DATA</small></div></header>
@@ -26,6 +27,13 @@
 <div class="tools"><button id="play" class="primary">▶ Start</button><button id="step">+1 min</button><button id="skip">+15 min</button>
 <select id="speed" aria-label="Simulation speed"><option value="60000">1× real time</option><option value="5000">12×</option><option value="1000" selected>60×</option><option value="200">300×</option></select>
 <button id="halt">■ Halt &amp; flatten</button></div>
+</section>
+<section id="market">
+<div class="line"><h2>OpenAlgo · Mock market feed</h2><span id="feedState" role="status">Stopped</span></div>
+<p>Loopback HTTP and WebSocket · Synthetic prices only · Independent of paper fills and the replay clock</p>
+<div id="quotes"></div>
+<div class="tools"><button id="connectMock" class="primary">Validate &amp; stream</button><button id="freezeMock" disabled>Pause ticks</button><button id="dropMock" disabled>Drop socket</button><button id="endMock" disabled>Disconnect</button></div>
+<details id="checkReport" hidden><summary id="checkSummary"></summary><ul id="checkList"></ul></details>
 </section>
 <div class="board">
 <article>

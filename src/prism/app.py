@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from . import longrun, walk
+from . import longrun, walk, wire
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 
@@ -64,6 +64,7 @@ class Workspace:
         self.study_lock = Lock()
         self.walks = self.root.parent / "walks"
         self.studies = self.root.parent / "studies"
+        self.market = wire.Market()
         self.desk = terminal.Desk(self.root.parent, self.catalog, self.library)
 
     def history(self, futures=False):
@@ -140,6 +141,7 @@ class Workspace:
             "/comparisons",
             "/walks",
             "/studies",
+            "/market",
             "/simulation",
             "/datasets/csv",
             "/datasets/parquet",
@@ -153,6 +155,8 @@ class Workspace:
             ):
                 return reply("403 Forbidden")
             lock = self.study_lock if path in ("/studies", "/walks") else self.lock
+            if path == "/market":
+                lock = self.market.control
             if not lock.acquire(False):
                 return reply("409 Conflict")
             try:
@@ -182,6 +186,13 @@ class Workspace:
                         allocation.compare(
                             self.comparisons, options, self.library, self.catalog
                         ),
+                    )
+                if path == "/market":
+                    return reply(
+                        "200 OK",
+                        json.dumps(
+                            self.market.command(options), allow_nan=False
+                        ).encode(),
                     )
                 if path == "/simulation":
                     try:
@@ -248,6 +259,10 @@ class Workspace:
                     )
                 ],
             )
+        if path == "/market":
+            return reply(
+                "200 OK", json.dumps(self.market.snapshot(), allow_nan=False).encode()
+            )
         if path == "/simulation":
             with self.lock:
                 return reply("200 OK", json.dumps(self.desk.history()).encode())
@@ -304,6 +319,7 @@ class Workspace:
             "/picker.js",
             "/playback.js",
             "/terminal",
+            "/market.js",
             "/terminal.js",
             "/walk",
             "/stress",
@@ -321,6 +337,7 @@ class Workspace:
                 "/portfolio.js": ("portfolio.js", "text/javascript"),
                 "/portfolio.css": ("portfolio.css", "text/css"),
                 "/terminal": ("terminal.html", "text/html"),
+                "/market.js": ("market.js", "text/javascript"),
                 "/terminal.js": ("terminal.js", "text/javascript"),
                 "/terminal.css": ("terminal.css", "text/css"),
                 "/data": ("data.html", "text/html"),
