@@ -27,6 +27,15 @@ uv run --frozen python -m src.prism.demo
 
 On Linux use an external virtual environment and set PRISM_DATA_DIR to a private folder. The default output directory is ~/.prism-data on Linux. Keep secrets out of the repository. The old C:\trading\prism directory is a backup. Edit this checkout only.
 
+## Strategy manager and replay
+
+Open [Strategies](http://127.0.0.1:8731/strategies) to create a named options or futures configuration. Choose **Save & run** to record its exact revision, then use **Open** in the comparison table. Duplicate a strategy to vary a single parameter. Uncheck Enabled and save to prevent further managed runs. Old results remain accessible. Edits replace the saved configuration, while each completed run retains its own snapshot. The standalone forms run independently of the saved rules.
+
+- All filters apply together on entry. The time window is in IST. The optional EMA trend test requires price above the EMA for longs or below it for puts. A period of zero disables it. RSI and ATR use 14 one-minute bars. ATR is in points.
+- Futures use OpenAlgo indicator registration and native entry times, including in parameter studies. Options use OpenAlgo indicators on the closed Spot prefix and the configured VIX range. Synthetic VIX is fixed at 16. No entry filter suppresses protective exits.
+- Session replay displays the SDK account marks, cumulative P&L and contracts held during each minute. Select the date, scrub or play at 1, 5 or 30 minutes per second. Older futures results without minute data need a new run.
+- The local library is in PRISM_DATA_DIR/strategies.json. Back up this file together with sessions. No strategy is scheduled or connected to a broker.
+
 ## Native OpenAlgo research
 
 Visit [Futures research](http://127.0.0.1:8731/futures) after starting the local application. NIFTY and BANKNIFTY use March 2026 futures fixtures with deterministic seeds, eight warm-up sessions and 16 measured sessions. This separate long-only EMA example uses futures prices for both signals and execution. It does not validate Spot-to-futures parity.

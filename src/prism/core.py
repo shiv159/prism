@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time
 from math import isfinite
+from .strategies import OPTIONS, spot_allows
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class Orb:
     offset: int = 0
     rr: float = 2
     latch: int = 0
+    filters: dict | None = None
 
     def decide(self, bars):
         if len(bars) < 20 or len(bars) % 5:
@@ -74,11 +76,13 @@ class Orb:
         if low <= bar.close <= high:
             self.latch = 0
             return None
+        f = self.filters or OPTIONS
         direction = 1 if bar.close > high else -1
         if (
             self.latch == direction
-            or not 10 <= bar.vix <= 30
-            or not time(9, 30) <= at.time() < time(14)
+            or not f["vix_min"] <= bar.vix <= f["vix_max"]
+            or not f["start"] <= at.strftime("%H:%M") < f["end"]
+            or not spot_allows(bars, direction, f)
             or direction * (bar.close - bars[-5].open) <= 0
         ):
             return None

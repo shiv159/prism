@@ -12,18 +12,22 @@ from .data import store, load
 from .replay import replay
 
 
-def run(directory, *, strategy="both", capital=20000, lots=1, rr=2, slip=0.05):
+def run(
+    directory, *, strategy="both", capital=20000, lots=1, rr=2, slip=0.05, profile=None
+):
     folder = directory / "mock"
     folder.mkdir(parents=True, exist_ok=True)
     db = folder / "fixture.duckdb"
     store(db)
     strategies = [
-        Orb(name, offset=i, rr=rr)
+        Orb(name, offset=i, rr=rr, filters=profile["filters"] if profile else None)
         for i, name in enumerate(("atm", "otm"))
         if strategy in (name, "both")
     ]
     result = replay(*load(db), strategies, capital=capital, lots=lots, slip=slip)
     result["summary"].update(strategy=strategy, lots=lots, rr=rr, slip=slip)
+    if profile:
+        result["summary"]["profile"] = profile
     with duckdb.connect() as con:
         for name in ("trades", "equity"):
             frame = pd.DataFrame(result[name])

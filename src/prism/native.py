@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import openalgo.backtest as bt
 from openalgo import ta
+from .strategies import FUTURES
 from openalgo.backtest import calendar, costs
 
 
@@ -17,12 +18,32 @@ class Trend(bt.Strategy):
     slow = bt.param(40)
     contracts = bt.param(1)
 
+    rsi_min = bt.param(0)
+    rsi_max = bt.param(100)
+    atr_min = bt.param(0)
+    trend = bt.param(0)
+
     def init(self):
+        if self.rsi_min or self.rsi_max < 100:
+            self.strength = self.I(ta.rsi, self.close, 14)
+        if self.atr_min:
+            self.volatility = self.I(ta.atr, self.high, self.low, self.close, 14)
+        if self.trend:
+            self.bias = self.I(ta.ema, self.close, self.trend)
+
         self.quick = self.I(ta.ema, self.close, self.fast)
         self.base = self.I(ta.ema, self.close, self.slow)
 
     def on_bar(self, bar):
         if self.quick.crossed_above(self.base):
+            if (
+                self.rsi_min or self.rsi_max < 100
+            ) and not self.rsi_min <= self.strength[-1] <= self.rsi_max:
+                return
+            if self.atr_min and not self.volatility[-1] >= self.atr_min:
+                return
+            if self.trend and not self.close[-1] > self.bias[-1]:
+                return
             self.buy(lots=self.contracts)
         elif self.quick.crossed_below(self.base):
             self.exit()
@@ -108,7 +129,8 @@ def metrics(result):
     return json.loads(pd.Series({k: result.metrics[k] for k in keys}).to_json())
 
 
-def research(folder, options):
+def research(folder, options, profile=None):
+    f = profile["filters"] if profile else FUTURES
     validate(options)
     folder.mkdir()
     market = options["market"]
@@ -116,14 +138,15 @@ def research(folder, options):
     models = list(MODELS.values()) if portfolio else [MODELS[market]]
     data = {c.symbol: fixture(c.symbol, 16) for c in models}
     params = dict(fast=options["fast"], slow=options["slow"], contracts=options["lots"])
+    params.update({k: f[k] for k in ("rsi_min", "rsi_max", "atr_min", "trend")})
     settings = dict(
         data=data if portfolio else data[models[0].symbol],
         start="2026-03-02",
         capital=options["capital"],
         max_daily_loss=options["loss"],
         max_trades_per_day=options["limit"],
-        entry_from="09:30",
-        entry_until="14:45",
+        entry_from=f["start"],
+        entry_until=f["end"],
         square_off="15:05",
         costs=costs.CostModel(brokerage=costs.flat(20)),
         slippage=bt.ticks(1),
@@ -142,8 +165,10 @@ def research(folder, options):
     summary = dict(
         metrics(result), mode="MOCK", gate="HOLD", engine="OpenAlgo", **options
     )
+    if profile:
+        summary["profile"] = profile
     trade_table = result.trades.copy()
-    for col in ["entry_time", "exit_time"]:
+    for col in ["entry_time", "exit_time"] if not trade_table.empty else []:
         trade_table[col] = (
             trade_table[col].dt.tz_convert("Asia/Kolkata").dt.strftime("%d %b %H:%M")
         )
@@ -153,6 +178,16 @@ def research(folder, options):
     ).last()
     output = dict(
         summary=summary,
+        playback=[
+            {
+                "day": str(day),
+                "times": values.index.strftime("%H:%M").tolist(),
+                "balances": values.round(2).tolist(),
+            }
+            for day, values in series.groupby(
+                series.index.tz_convert("Asia/Kolkata").strftime("%d %b")
+            )
+        ],
         equity=records(equity.rename("balance").rename_axis("day").reset_index()),
         trades=records(
             trade_table[
@@ -171,7 +206,7 @@ def research(folder, options):
         candidates = [params["fast"] + i for i in (-2, 0, 2)]
         search = dict(
             settings,
-            params=dict(slow=params["slow"], contracts=params["contracts"]),
+            params={k: v for k, v in params.items() if k != "fast"},
             fast=candidates,
             workers=1,
             objective="net_profit",

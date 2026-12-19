@@ -43,6 +43,20 @@ function show(data){
   const s=data.summary, net=s.ending_capital-s.starting_capital
   $("stats").innerHTML=[["Ending equity",money(s.ending_capital)],["Net P&L",money(net)],["Charges",money(s.fees)],["Trades",s.trades]].map(([title,value],i)=>'<div><span>'+title+'</span><b class="'+(i===1?(net>=0?"pos":"neg"):"")+'">'+value+'</b></div>').join("")
   for(const field of $("config").elements)if(field.name)field.value=field.name==="capital"?s.starting_capital:s[field.name]
+  window.loadPlayback(data)
+  const snapshot=$("snapshot")
+  snapshot.hidden=!s.profile
+  snapshot.replaceChildren()
+  $("run").textContent=s.profile?"Run without saved filters":"▶ Run backtest"
+  if(s.profile){
+    const link=document.createElement("a")
+    link.href="/strategies#"+s.profile.id
+    link.textContent=s.profile.name+" · v"+s.profile.revision+" →"
+    const f=s.profile.filters
+    const line=document.createElement("p")
+    line.textContent=f.start+"–"+f.end+" IST · RSI "+f.rsi_min+"–"+f.rsi_max+" · ATR ≥ "+f.atr_min+" · Trend EMA "+(f.trend||"off")+(f.vix_min!=null?" · VIX "+f.vix_min+"–"+f.vix_max:"")
+    snapshot.append(link,line)
+  }
   $("download").href="/runs/"+data.id+"/download"
   $("download").hidden=false
   $("history").value=data.id
@@ -53,7 +67,7 @@ function show(data){
 async function refresh(newRun){
   const all=await request("/runs")
   $("history").replaceChildren(...all.map(r=>new Option(labels[r.summary.strategy]+" · "+money(r.summary.ending_capital)+" · "+r.id.slice(0,6),r.id)))
-  if(newRun||all.length)show(newRun||await request("/runs/"+all[0].id))
+  if(newRun||all.length)show(newRun||await request("/runs/"+initial(all)))
 }
 async function busy(task){
   $("run").disabled=$("history").disabled=true
@@ -76,3 +90,8 @@ document.querySelectorAll("nav button").forEach(btn=>btn.onclick=()=>{
   renderTable()
 })
 busy(()=>refresh())
+
+function initial(items){
+  const requested=new URLSearchParams(location.search).get("run")
+  return items.find(r=>r.id===requested)?.id??items[0].id
+}

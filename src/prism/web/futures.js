@@ -66,6 +66,20 @@ function show(r){
     if(i%3===0)svg+='<text x="'+x(i)+'" text-anchor="middle" y="211">'+day.slice(-2)+' Mar</text>'
   })
   $("chart").innerHTML=svg
+  window.loadPlayback(r)
+  const snapshot=$("snapshot")
+  snapshot.hidden=!s.profile
+  snapshot.replaceChildren()
+  $("run").textContent=s.profile?"Run without saved filters":"▶ Run research"
+  if(s.profile){
+    const link=document.createElement("a")
+    link.href="/strategies#"+s.profile.id
+    link.textContent=s.profile.name+" · v"+s.profile.revision+" →"
+    const f=s.profile.filters
+    const line=document.createElement("p")
+    line.textContent=f.start+"–"+f.end+" IST · RSI "+f.rsi_min+"–"+f.rsi_max+" · ATR ≥ "+f.atr_min+" · Trend EMA "+(f.trend||"off")+(f.vix_min!=null?" · VIX "+f.vix_min+"–"+f.vix_max:"")
+    snapshot.append(link,line)
+  }
   $("download").href="/runs/"+r.id+"/download";$("download").hidden=false
   detail()
 }
@@ -86,7 +100,7 @@ async function load(options){
   const list=await get("/research")
   if(!list.length)return load(read())
   $("history").replaceChildren(...list.map(x=>new Option(title(x.summary.market)+" · "+x.summary.fast+"/"+x.summary.slow+" · "+x.id.slice(0,6),x.id)))
-  show(r||await get("/runs/"+list[0].id))
+  show(r||await get("/runs/"+initial(list)))
 }
 function read(){
   const data=Object.fromEntries(new FormData(form))
@@ -106,3 +120,8 @@ document.querySelectorAll("nav button").forEach(btn=>btn.onclick=()=>{
   btn.classList.add("active");tab=btn.dataset.tab;detail()
 })
 busy(()=>load())
+
+function initial(items){
+  const requested=new URLSearchParams(location.search).get("run")
+  return items.find(r=>r.id===requested)?.id??items[0].id
+}

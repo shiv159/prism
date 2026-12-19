@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Strategy manager</title><link rel="stylesheet" href="/style.css"><script defer src="/strategies.js"></script></head>
+<body><header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/">Options</a><a href="/futures">Futures</a><small>●　MOCK DATA</small></div></header>
+<main class="manager"><section class="title"><div><h1>Strategy manager</h1><p>Build and test entry rules on synthetic market data.</p></div><button id="new">＋ New strategy</button></section>
+<div class="layout"><aside><section><div class="line"><h2>Your strategies</h2><span id="count"></span></div><div id="list"></div></section></aside>
+<article><form id="editor">
+<div class="line"><h2 id="heading">New strategy</h2><label class="check"><input type="checkbox" id="enabled" checked> Enabled</label></div>
+<div class="grid"><label>Strategy name<input id="name" required maxlength="60" placeholder="Morning breakout"></label>
+<label>Template<select id="kind"><option value="options">NIFTY · Opening range breakout</option><option value="futures">Futures · EMA crossover</option></select></label></div>
+<div id="settings" class="grid"></div>
+<h2 class="section">Entry filters</h2><p id="guide"></p>
+<div id="filters" class="grid"></div>
+<p>RSI and ATR use 14 one-minute bars. Set RSI to 0–100 for all values. Set minimum ATR or trend EMA to 0 to turn it off.</p>
+<div class="actions"><button id="save">Save strategy</button><button type="button" id="copy">Duplicate</button><button id="test">Save &amp; run</button></div>
+<div role="status" id="message"></div></form>
+<section class="records"><nav><h2>Run comparison</h2></nav><div class="scroll"><table><thead><tr><th>Strategy</th><th>Market</th><th>Trades</th><th>Net P&amp;L</th><th>Return</th><th>Results</th></tr></thead><tbody id="rows"></tbody></table></div><p>Options use one session and futures use 16. Compare like periods and capital allocations.</p></section>
+</article></div></main></body></html>

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from waitress import serve
 from .demo import run
-from . import native
+from . import native, strategies
 
 WEB = Path(__file__).with_name("web")
 DEFAULT = dict(strategy="both", capital=20000, lots=1, rr=2, slip=0.05)
@@ -32,7 +32,10 @@ def validate(options):
         value = options[field]
         if type(value) not in (int, float) or not lo <= value <= hi:
             raise ValueError
-    if type(options["lots"]) is not int:
+    if (
+        type(options["lots"]) is not int
+        or abs(options["slip"] * 20 - round(options["slip"] * 20)) > 1e-8
+    ):
         raise ValueError
 
 
@@ -40,6 +43,7 @@ class Workspace:
     def __init__(self, root):
         self.root = Path(root) / "sessions"
         self.root.mkdir(parents=True, exist_ok=True)
+        self.library = strategies.Library(self.root.parent)
         self.lock = Lock()
 
     def history(self, futures=False):
@@ -52,15 +56,15 @@ class Workspace:
                 items.append({key: row[key] for key in ("id", "created", "summary")})
         return sorted(items, key=lambda r: r["created"], reverse=True)
 
-    def execute(self, options, futures=False):
+    def execute(self, options, futures=False, profile=None):
         (native.validate if futures else validate)(options)
         key = uuid4().hex
         with TemporaryDirectory(dir=self.root) as tmp:
             folder = Path(tmp) / "mock"
             if futures:
-                result = native.research(folder, options)
+                result = native.research(folder, options, profile)
             else:
-                result = run(Path(tmp), **options)
+                result = run(Path(tmp), profile=profile, **options)
                 result["shadow"] = json.loads((folder / "shadow.json").read_text())
             result.update(id=key, created=datetime.now(timezone.utc).isoformat())
             data = json.dumps(
@@ -91,7 +95,12 @@ class Workspace:
         host = env.get("HTTP_HOST", "")
         if not re.fullmatch(r"(localhost|127\.0\.0\.1)(:\d+)?", host):
             return reply("403 Forbidden")
-        if env["REQUEST_METHOD"] == "POST" and path in ("/runs", "/research"):
+        if env["REQUEST_METHOD"] == "POST" and path in (
+            "/runs",
+            "/research",
+            "/profiles",
+            "/profiles/run",
+        ):
             if (
                 env.get("HTTP_ORIGIN") != "http://" + host
                 or env.get("CONTENT_TYPE") != "application/json"
@@ -104,6 +113,30 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/profiles":
+
+                    def check(settings, futures):
+                        (native.validate if futures else validate)(settings)
+
+                    return reply(
+                        "201 Created",
+                        json.dumps(self.library.save(options, check)).encode(),
+                    )
+                if path == "/profiles/run":
+                    if not isinstance(options, dict) or set(options) != {
+                        "id",
+                        "revision",
+                    }:
+                        raise ValueError
+                    profile = self.library.resolve(options["id"], options["revision"])
+                    if not profile["enabled"]:
+                        return reply("409 Conflict")
+                    return reply(
+                        "201 Created",
+                        self.execute(
+                            profile["settings"], profile["kind"] == "futures", profile
+                        ),
+                    )
                 return reply("201 Created", self.execute(options, path == "/research"))
             except ValueError:
                 return reply("400 Bad Request")
@@ -114,10 +147,26 @@ class Workspace:
                 self.lock.release()
         if env["REQUEST_METHOD"] != "GET":
             return reply("405 Method Not Allowed")
+        if path == "/profiles":
+            return reply(
+                "200 OK", json.dumps(list(self.library.read().values())).encode()
+            )
         if path == "/health":
             return reply("200 OK", b'{"mode":"mock","status":"ok"}')
-        if path in ("/", "/app.js", "/style.css", "/futures", "/futures.js"):
+        if path in (
+            "/",
+            "/app.js",
+            "/style.css",
+            "/futures",
+            "/futures.js",
+            "/strategies",
+            "/strategies.js",
+            "/playback.js",
+        ):
             name, mime = {
+                "/strategies": ("strategies.html", "text/html"),
+                "/playback.js": ("playback.js", "text/javascript"),
+                "/strategies.js": ("strategies.js", "text/javascript"),
                 "/futures": ("futures.html", "text/html"),
                 "/futures.js": ("futures.js", "text/javascript"),
                 "/": ("index.html", "text/html"),

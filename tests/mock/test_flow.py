@@ -50,6 +50,9 @@ def test_end_to_end(tmp_path, monkeypatch):
     assert result["summary"]["ending_capital"] == pytest.approx(
         20000 + sum(t["gross"] for t in result["trades"]) - result["summary"]["fees"]
     )
+    assert result["equity"][-1]["equity"] == pytest.approx(
+        result["summary"]["ending_capital"]
+    )
     assert result["summary"]["gate"] == "HOLD"
     assert (
         duckdb.read_parquet(str(folder / "trades.parquet")).count("*").fetchall()[0][0]

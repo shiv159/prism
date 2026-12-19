@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PRISM · Strategy lab</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body><header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#74edc3" d="M16 1 31 28H1Zm0 9-8 14h16Z" fill-rule="evenodd"/><path fill="#b0aafa" d="M16 15 21 24h-10Z"/></svg><strong>PRISM</strong><span>Strategy lab</span><a href="/futures">Futures research →</a><small>●　MOCK DATA</small></div></header>
+<title>PRISM · Strategy lab</title><link rel="stylesheet" href="/style.css"><script defer src="/playback.js"></script><script defer src="/app.js"></script></head>
+<body><header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#74edc3" d="M16 1 31 28H1Zm0 9-8 14h16Z" fill-rule="evenodd"/><path fill="#b0aafa" d="M16 15 21 24h-10Z"/></svg><strong>PRISM</strong><span>Strategy lab</span><a href="/strategies">Strategies</a><a href="/futures">Futures research →</a><small>●　MOCK DATA</small></div></header>
 <main><section class="title"><div><h1>Backtest workspace</h1><p>NIFTY options　 /　 10 Mar 2026　 /　 Synthetic session · IST</p></div><a id="download" hidden>↓　Export ZIP</a></section>
 <div class="layout"><aside><form id="config"><h2>Opening range breakout</h2><p>15 min range · 5 min decisions</p>
 <label>Strike selection<select name="strategy"><option value="both">ATM + OTM 1</option><option value="atm">ATM only</option><option value="otm">OTM 1 only</option></select></label>
@@ -11,8 +11,12 @@
 <label>Slippage per unit (₹)<input name="slip" type="number" min="0" max="5" step="0.05" value="0.05" required></label>
 <button id="run">▶　Run backtest</button><div id="status" role="status">Loading results…</div></form>
 <section><label>Saved runs<select id="history"></select></label><p>Stored locally. No broker connection.</p></section></aside>
-<article><section class="results"><div id="stats"></div><div class="line"><h2>Account equity</h2><select aria-label="Chart duration" id="range"><option value="75">First 75 min</option><option value="375">Full session</option></select></div>
+<article><section id="snapshot" hidden></section><section class="results"><div id="stats"></div><div class="line"><h2>Account equity</h2><select aria-label="Chart duration" id="range"><option value="75">First 75 min</option><option value="375">Full session</option></select></div>
 <svg id="chart" viewBox="0 0 760 225" role="img" aria-label="Account equity in rupees"></svg>
 <p id="caption"></p></section>
+<section id="playback" hidden>
+<div class="line"><h2>Session replay</h2><select id="day" aria-label="Replay date"></select></div>
+<div class="player"><button id="play">▶ Play</button><input aria-label="Replay minute" type="range" min="0" value="0" id="minute"><select aria-label="Replay speed" id="speed"><option value="1">1 min/s</option><option selected value="5">5 min/s</option><option value="30">30 min/s</option></select></div>
+<div id="mark"></div><p id="positions"></p></section>
 <section class="records"><nav><button class="active" data-tab="trades">Trades</button><button data-tab="shadow">Shadow signals</button><button data-tab="events">Events</button></nav>
 <div class="scroll"><table id="table"></table></div></section></article></div></main></body></html>

@@ -36,6 +36,11 @@ def test_native(tmp_path, market, monkeypatch):
     )
     summary = result["summary"]
     assert summary["engine"] == "OpenAlgo" and summary["gate"] == "HOLD"
+    assert len(result["playback"]) == 16
+    for session, close in zip(result["playback"], result["equity"], strict=True):
+        assert len(session["times"]) == len(session["balances"]) == 375
+        assert session["times"][0] == "09:16" and session["times"][-1] == "15:30"
+        assert session["balances"][-1] == pytest.approx(close["balance"], abs=0.01)
     assert summary["sessions"] == len(result["equity"]) == 16
     assert result["equity"][-1]["balance"] == pytest.approx(summary["end_equity"])
     assert summary["end_equity"] - summary["capital"] == pytest.approx(
