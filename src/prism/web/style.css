@@ -20,3 +20,10 @@ header a{color:#aff1dd;background:transparent;border:1px solid #496278;padding:6
 
 .player{display:flex;align-items:center;gap:14px;margin:16px 0}.player input{margin:0;min-width:40px;accent-color:#08765a;padding:0}.player button{white-space:nowrap;color:#086653}.player select{padding:7px}
 #mark{font-weight:600}#playback select{font-size:13px}
+
+#settings #dates{display:contents}#dates select{min-width:0}#file{padding:6px}#csv,#parquet{padding:7px}#catalog{margin-bottom:8px}
+@media(max-width:850px){header div{flex-wrap:wrap;height:auto;min-height:66px;padding:8px 0}header span{display:none}}
+
+#candles{display:block;width:100%;margin-top:6px}#candles g:hover rect:last-child,#candles g:focus rect:last-child{fill:#367a9d20}#candles g{cursor:crosshair}
+#inspection{min-height:22px;font-variant-numeric:tabular-nums}.records nav{scrollbar-width:thin}
+#candles .up{fill:#08765a}#candles .down{fill:#b03a3a}

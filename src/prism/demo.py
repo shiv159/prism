@@ -13,19 +13,43 @@ from .replay import replay
 
 
 def run(
-    directory, *, strategy="both", capital=20000, lots=1, rr=2, slip=0.05, profile=None
+    directory,
+    *,
+    strategy="both",
+    capital=20000,
+    lots=1,
+    rr=2,
+    slip=0.05,
+    profile=None,
+    frame=None,
+    selection=None,
+    loss=0,
+    limit=0,
 ):
     folder = directory / "mock"
     folder.mkdir(parents=True, exist_ok=True)
     db = folder / "fixture.duckdb"
-    store(db)
+    store(db, frame)
     strategies = [
         Orb(name, offset=i, rr=rr, filters=profile["filters"] if profile else None)
         for i, name in enumerate(("atm", "otm"))
         if strategy in (name, "both")
     ]
-    result = replay(*load(db), strategies, capital=capital, lots=lots, slip=slip)
-    result["summary"].update(strategy=strategy, lots=lots, rr=rr, slip=slip)
+    result = replay(
+        *load(db),
+        strategies,
+        capital=capital,
+        lots=lots,
+        slip=slip,
+        loss=loss,
+        limit=limit,
+    )
+    result["summary"].update(
+        strategy=strategy, lots=lots, rr=rr, slip=slip, loss=loss, limit=limit
+    )
+    result["summary"]["sessions"] = len(result["daily"])
+    if selection:
+        result["summary"].update(selection)
     if profile:
         result["summary"]["profile"] = profile
     with duckdb.connect() as con:
@@ -43,12 +67,14 @@ def run(
         "<h1>PRISM mock session</h1><p>Synthetic prices. Gate 1 HOLD.</p><pre>"
         + summary
         + "</pre>"
+        + pd.DataFrame.from_dict(result["portfolio"], orient="index").to_html()
+        + pd.DataFrame(result["daily"]).to_html(index=False)
         + pd.DataFrame(result["trades"]).to_html(index=False),
         encoding="utf8",
     )
     trace = shadow_trace(result["decisions"])
     (folder / "shadow.json").write_text(json.dumps(trace, indent=2), encoding="utf8")
-    if drill(folder) != 375:
+    if drill(folder) != 375 * len(result["daily"]):
         raise ValueError("incomplete restored session")
     return result
 

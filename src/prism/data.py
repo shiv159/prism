@@ -28,22 +28,38 @@ def sample():
         previous = price
 
 
-def store(path: Path):
+def store(path: Path, frame=None):
+    import pandas as pd
+    from .history import LEGS, schedule, built_in
+
+    if frame is None:
+        frame = built_in().loc[lambda x: x.timestamp.str.startswith("2026-03-10")]
+    times = pd.to_datetime(frame.timestamp).dt.tz_localize(IST)
+    spot = frame.iloc[:, :6].copy()
+    spot.columns = ["ts", "o", "h", "l", "c", "vix"]
+    spot["ts"] = times
+    expiry = pd.to_datetime(frame.timestamp.str[:10].map(schedule())).dt.date
+    chain = pd.concat(
+        [
+            pd.DataFrame(
+                dict(
+                    ts=times,
+                    expiry=expiry,
+                    strike=k,
+                    side=side,
+                    price=frame[f"{k}{side}"],
+                )
+            )
+            for k, side in LEGS
+        ],
+        ignore_index=True,
+    )
     with duckdb.connect(str(path)) as db:
         db.execute("BEGIN")
-        db.execute("""CREATE TABLE IF NOT EXISTS mock_spot(
-            ts TIMESTAMPTZ PRIMARY KEY, o DOUBLE,h DOUBLE,l DOUBLE,c DOUBLE,vix DOUBLE)""")
-        db.execute("""CREATE TABLE IF NOT EXISTS mock_option(
-            ts TIMESTAMPTZ, expiry DATE, strike INTEGER, side VARCHAR, price DOUBLE,
-            PRIMARY KEY(ts,expiry,strike,side))""")
-        db.executemany(
-            "INSERT OR REPLACE INTO mock_spot VALUES (?,?,?,?,?,?)",
-            [(b.at, b.open, b.high, b.low, b.close, b.vix) for b in sample()],
-        )
-        db.execute("""INSERT OR REPLACE INTO mock_option
-            SELECT ts, DATE '2026-03-10', k, side, 100 + sign * (o-k)*0.5
-            FROM mock_spot CROSS JOIN range(21900,22150,50) AS strikes(k)
-            CROSS JOIN (VALUES ('CE',1),('PE',-1)) AS options(side,sign)""")
+        db.register("spot_frame", spot)
+        db.register("chain_frame", chain)
+        db.execute("CREATE OR REPLACE TABLE mock_spot AS SELECT * FROM spot_frame")
+        db.execute("CREATE OR REPLACE TABLE mock_option AS SELECT * FROM chain_frame")
         db.execute("COMMIT")
 
 

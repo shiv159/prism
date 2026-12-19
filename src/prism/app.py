@@ -13,14 +13,27 @@ from tempfile import TemporaryDirectory
 from waitress import serve
 from .demo import run
 from . import native, strategies
+from .history import Catalog, encode
 
 WEB = Path(__file__).with_name("web")
 DEFAULT = dict(strategy="both", capital=20000, lots=1, rr=2, slip=0.05)
 
 
+SELECTION = dict(dataset="sample", first="2026-03-10", last="2026-03-10")
+
+
 def validate(options):
-    if not isinstance(options, dict) or set(options) != set(DEFAULT):
+    if not isinstance(options, dict) or set(options) not in (
+        set(DEFAULT),
+        set(DEFAULT) | set(SELECTION),
+        set(DEFAULT) | {"loss", "limit"},
+        set(DEFAULT) | set(SELECTION) | {"loss", "limit"},
+    ):
         raise ValueError
+    for key, maximum in (("loss", 1000000), ("limit", 100)):
+        v = options.get(key, 0)
+        if type(v) is not int or not 0 <= v <= maximum:
+            raise ValueError
     if options["strategy"] not in ("atm", "otm", "both"):
         raise ValueError
     for field, lo, hi in [
@@ -44,13 +57,17 @@ class Workspace:
         self.root = Path(root) / "sessions"
         self.root.mkdir(parents=True, exist_ok=True)
         self.library = strategies.Library(self.root.parent)
+        self.catalog = Catalog(self.root.parent)
         self.lock = Lock()
 
     def history(self, futures=False):
         items = []
         for path in self.root.glob("*/result.json"):
             if re.fullmatch("[0-9a-f]{32}", path.parent.name):
-                row = json.loads(path.read_text(encoding="utf8"))
+                index = path.with_name("index.json")
+                row = json.loads(
+                    (index if index.exists() else path).read_text(encoding="utf8")
+                )
                 if ("market" in row["summary"]) != futures:
                     continue
                 items.append({key: row[key] for key in ("id", "created", "summary")})
@@ -64,13 +81,27 @@ class Workspace:
             if futures:
                 result = native.research(folder, options, profile)
             else:
-                result = run(Path(tmp), profile=profile, **options)
+                selection = {k: options.get(k, v) for k, v in SELECTION.items()}
+                frame = self.catalog.select(*selection.values())
+                result = run(
+                    Path(tmp),
+                    profile=profile,
+                    frame=frame,
+                    selection=selection,
+                    loss=options.get("loss", 0),
+                    limit=options.get("limit", 0),
+                    **{k: options[k] for k in DEFAULT},
+                )
                 result["shadow"] = json.loads((folder / "shadow.json").read_text())
             result.update(id=key, created=datetime.now(timezone.utc).isoformat())
             data = json.dumps(
                 result, default=datetime.isoformat, allow_nan=False
             ).encode()
             (folder / "result.json").write_bytes(data)
+            (folder / "index.json").write_text(
+                json.dumps({k: result[k] for k in ("id", "created", "summary")}),
+                encoding="utf8",
+            )
             folder.rename(self.root / key)
         return data
 
@@ -100,16 +131,33 @@ class Workspace:
             "/research",
             "/profiles",
             "/profiles/run",
+            "/datasets/csv",
+            "/datasets/parquet",
         ):
-            if (
-                env.get("HTTP_ORIGIN") != "http://" + host
-                or env.get("CONTENT_TYPE") != "application/json"
+            if env.get("HTTP_ORIGIN") != "http://" + host or env.get(
+                "CONTENT_TYPE"
+            ) != (
+                "application/octet-stream"
+                if path.startswith("/datasets/")
+                else "application/json"
             ):
                 return reply("403 Forbidden")
             if not self.lock.acquire(False):
                 return reply("409 Conflict")
             try:
                 length = int(env.get("CONTENT_LENGTH") or 0)
+                if path.startswith("/datasets/"):
+                    if not 0 < length <= 2097152:
+                        return reply("413 Payload Too Large")
+                    raw = env["wsgi.input"].read(length)
+                    try:
+                        key = self.catalog.add(raw, path.split("/")[-1])
+                    except ValueError as error:
+                        return reply(
+                            "400 Bad Request",
+                            json.dumps({"error": str(error)}).encode(),
+                        )
+                    return reply("201 Created", json.dumps({"id": key}).encode())
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
@@ -117,6 +165,8 @@ class Workspace:
 
                     def check(settings, futures):
                         (native.validate if futures else validate)(settings)
+                        if not futures and "dataset" in settings:
+                            self.catalog.select(*(settings[k] for k in SELECTION))
 
                     return reply(
                         "201 Created",
@@ -151,6 +201,25 @@ class Workspace:
             return reply(
                 "200 OK", json.dumps(list(self.library.read().values())).encode()
             )
+        if path == "/datasets":
+            return reply("200 OK", json.dumps(self.catalog.list()).encode())
+        export = re.fullmatch(r"/datasets/(sample|[0-9a-f]{16})[.](csv|parquet)", path)
+        if export:
+            try:
+                body = encode(self.catalog.read(export[1]), export[2])
+            except ValueError:
+                return reply("404 Not Found")
+            return reply(
+                "200 OK",
+                body,
+                "application/octet-stream",
+                [
+                    (
+                        "Content-Disposition",
+                        f'attachment; filename="mock-{export[1]}.{export[2]}"',
+                    )
+                ],
+            )
         if path == "/health":
             return reply("200 OK", b'{"mode":"mock","status":"ok"}')
         if path in (
@@ -161,9 +230,15 @@ class Workspace:
             "/futures.js",
             "/strategies",
             "/strategies.js",
+            "/data",
+            "/data.js",
+            "/picker.js",
             "/playback.js",
         ):
             name, mime = {
+                "/data": ("data.html", "text/html"),
+                "/data.js": ("data.js", "text/javascript"),
+                "/picker.js": ("picker.js", "text/javascript"),
                 "/strategies": ("strategies.html", "text/html"),
                 "/playback.js": ("playback.js", "text/javascript"),
                 "/strategies.js": ("strategies.js", "text/javascript"),
@@ -206,4 +281,4 @@ if __name__ == "__main__":
     if not app.history():
         app.execute(DEFAULT)
     print("PRISM mock workspace: http://127.0.0.1:8731", flush=True)
-    serve(app, host="127.0.0.1", port=8731, max_request_body_size=4096)
+    serve(app, host="127.0.0.1", port=8731, max_request_body_size=2097153)

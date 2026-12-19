@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id)
 const options = [
   ["strategy","Strike selection",{"both":"ATM + OTM 1",atm:"ATM only",otm:"OTM 1 only"}],
   ["capital","Capital (₹)",20000,1000,10000000],["lots","Lots",1,1,10],
-  ["rr","Reward / risk",2,0.5,5,0.1],["slip","Slippage (₹)",0.05,0,5,0.05]
+  ["rr","Reward / risk",2,0.5,5,0.1],["slip","Slippage (₹)",0.05,0,5,0.05],["loss","Daily loss (₹) · 0 off",0,0,1000000],["limit","Trades/day · 0 off",0,0,100]
 ]
 const futures = [
   ["market","Market",{NIFTY:"NIFTY",BANKNIFTY:"BANKNIFTY",both:"Shared capital"}],
@@ -14,7 +14,7 @@ const futures = [
 const common = [["start","From (IST)","09:30"],["rsi_min","RSI minimum",0,0,100],
   ["rsi_max","RSI maximum",100,0,100],["atr_min","Minimum ATR (points)",0,0,100,0.1],
   ["trend","Trend EMA period",0,0,100]]
-let selected=null, library=[], runs=[]
+let catalog, selected=null, library=[], runs=[]
 function controls(container,schema,values){
   const target=$(container)
   target.replaceChildren()
@@ -42,6 +42,16 @@ function controls(container,schema,values){
 function render(profile){
   const fut=$("kind").value==="futures"
   controls("settings",fut?futures:options,profile?.settings)
+  if(!fut){
+    const dates=document.createElement("div")
+    dates.id="dates"
+    $("settings").append(dates)
+    pickHistory(dates,catalog,profile?.settings||{})
+    if(profile&&!profile.settings.dataset){
+      $("settings").querySelector('[name=first]').value="2026-03-10"
+      $("settings").querySelector('[name=last]').value="2026-03-10"
+    }
+  }
   const filters=[...common]
   filters.splice(1,0,["end","Until (IST)",fut?"14:45":"14:00"])
   if(!fut)filters.push(["vix_min","VIX minimum",10,0,100],["vix_max","VIX maximum",30,0,100])
@@ -85,7 +95,7 @@ function compare(){
     const capital=s.capital??s.starting_capital
     const net=s.net_profit??(s.ending_capital-capital)
     const row=$("rows").insertRow()
-    for(const value of [p.name+" · v"+p.revision,s.market??"NIFTY · ORB",s.trades,
+    for(const value of [p.name+" · v"+p.revision,s.market??("NIFTY · "+(s.sessions||1)+"d"),s.trades,
         net.toLocaleString("en-IN",{style:"currency",currency:"INR"}),(net/capital*100).toFixed(2)+"%"]){
       row.insertCell().textContent=value
     }
@@ -132,6 +142,7 @@ $("editor").onsubmit=async e=>{
   finally{$("editor").inert=$("list").inert=$("new").disabled=false}
 }
 async function init(){
+  catalog=await datasetsReady
   library=await api("/profiles")
   select(library.find(s=>s.id===location.hash.slice(1))??library[0]??null)
   const lists=await Promise.all([api("/runs"),api("/research")])

@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PRISM · Historical data</title><link rel="stylesheet" href="/style.css"><script defer src="/data.js"></script></head>
+<body><header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/">Options</a><a href="/strategies">Strategies</a><a href="/futures">Futures</a><small>●　MOCK DATA</small></div></header>
+<main><section class="title"><div><h1>Historical data</h1><p>NIFTY · Synthetic one-minute bars · March 2026 · IST</p></div><a id="use" hidden>Backtest this dataset →</a></section>
+<div class="layout"><aside><section><label>Dataset<select id="catalog"></select></label>
+<p id="identity"></p><div class="actions"><a id="csv">CSV ↓</a><a id="parquet">Parquet ↓</a></div></section>
+<form id="upload"><h2>Import mock data</h2><p>Download a sample above. Keep all columns and consecutive complete sessions.</p>
+<label>CSV or Parquet · 2 MiB max<input id="file" required type="file" accept=".csv,.parquet"></label>
+<button id="run">Validate and import</button><div role="status" id="status"></div></form>
+<section><h2>File requirements</h2><p>Use local synthetic files only. Timestamps are minute starts, 09:15–15:29 IST. Include Spot OHLC, VIX and ten CE/PE opening quotes, strikes 21,900–22,100. The OpenAlgo calendar determines expiry.</p></section>
+</aside><article><section class="results"><div id="stats"></div><h2>Coverage by session</h2><p>Dates and nearest expiries follow OpenAlgo. Each session needs 375 unique minutes. Gaps and missing prices stop the import.</p></section>
+<section class="records"><div class="scroll"><table><thead><tr><th>Session</th><th>Expiry</th><th>Minutes</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>VIX</th></tr></thead><tbody id="rows"></tbody></table></div></section></article></div></main></body></html>
