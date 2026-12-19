@@ -4,6 +4,8 @@
 
 Offline research prototype for Spot-driven derivative strategies. **Gate 1 is on HOLD.** No Dhan credentials, order submission, cloud deployment or real market data are used.
 
+[Resume the project — completed work, pending items and verification steps](docs/plans/2026-12-19-1611-feat-prism-contract-validation-plan.md#resume-here)
+
 ## Start the local application
 
 With uv installed, open PowerShell at the repository root and run `./start.ps1`. Open http://127.0.0.1:8731 after the first synthetic session finishes. Stop the foreground server with Ctrl+C. For Linux run `uv run --frozen --python 3.12 python -m src.prism.app`.

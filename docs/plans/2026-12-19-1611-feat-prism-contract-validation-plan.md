@@ -10,11 +10,47 @@ execution: code
 
 # PRISM v1.5 Option 2 hybrid execution - Plan
 
+## Resume here
+
+**Checkpoint** — [77d5b5d](https://github.com/shiv159/prism/commit/77d5b5d) on `master`. The local suite passed 141 tests with 16 warnings. [GitHub Actions](https://github.com/shiv159/prism/actions/runs/50539017626) passed on Windows, Linux x64 and Linux ARM64 for that revision. **Gate 1 remains on HOLD.** Continue offline with synthetic data and unmodified OpenAlgo first. No API keys are needed for the next task.
+
+### Completed in mock mode
+
+| Milestone | Working now | Where to resume |
+|---|---|---|
+| M1 | Locked Python 3.12 environment, offline contract probes and cross-platform CI. | [Evidence and unverified assumptions](../evidence/gate-1.md) |
+| M2 | Versioned strategy profiles, configurable entry filters, spot ORB, dynamic CE/PE selection and futures EMA. | [Strategies](http://127.0.0.1:8731/strategies) · [rules](../../src/prism/strategies.py) |
+| M3 | CSV and Parquet catalog, multi-day options replay and mock Dhan SDK intraday and rolling-option imports. Reported strikes are aligned by minute. | [Data](http://127.0.0.1:8731/data) · [adapter](../../src/prism/dhan.py) |
+| M4 | Shared and fixed portfolio comparisons, exports, 2021–2025 synthetic futures and NIFTY options studies, annual walk-forward selection, parameter sensitivity, bootstrap and execution stress. Repeat entries are blocked and one-lot exposure is audited in futures stress runs. | [Portfolio](http://127.0.0.1:8731/portfolio) · [Walk-forward](http://127.0.0.1:8731/walk) · [Stress](http://127.0.0.1:8731/stress) |
+| M5 | Replay terminal, paper order history, lost-acknowledgement recovery, loopback HTTP checks, SDK WebSocket subscriptions, reconnect and stale-feed tests. Received quote batches now drive a separate ATM paper account. | [Terminal](http://127.0.0.1:8731/terminal) · [feed](../../src/prism/wire.py) · [execution](../../src/prism/streamtrade.py) · [paper fixture](../../src/prism/paper.py) |
+| M6 | Local startup, restore checks, private service templates and CI smoke checks. | [Installation guide](../../deploy/README.md) |
+
+### Next offline work in priority order
+
+1. [ ] **Connect saved strategies to Stream & trade.** Start in `streamtrade.py` and the terminal UI. Today the stream uses only the fixed 10 March 2026 NIFTY ATM preset, one lot, ₹20,000 capital, ₹1,000 loss gate and four entries. The replay profile selector does not configure it. Pin enabled profile revisions at start. Run ATM and OTM together on the same complete quote batches using OpenAlgo shared capital and per-strategy state. Test disabled and stale profiles, competing entries, replay parity, and flattening all legs. Keep the existing single-strategy preset working.
+2. [ ] **Recover streaming sessions after process restart.** WebSocket reconnect and paper acknowledgement recovery already work. Persist the last complete minute, input history and pinned revisions, reconcile paper ownership before resuming, and hold on ambiguity. Test interruptions immediately before and after a fill, duplicate batches and gaps. Require identical trades to uninterrupted replay with no repeated submission.
+3. [ ] **Expand historical coverage and research checks.** The mock Dhan import covers March 2026 NIFTY only. The five-year studies use separately generated data. Add resumable fixture batches, expiry-boundary and missing-strike cases, warm-up and prefix checks, and M4 runtime and memory measurements. Record actual results against the targets below.
+4. [ ] **Prepare operations offline.** Rehearse monitoring, alerts, backup restoration and rollback with fixtures. Keep OCI provisioning and service changes separate until authorized.
+
+### External validation still required
+
+- [ ] M1 U6 and reference checks require explicit historical access approval, a fresh local Dhan token, verified response conventions and independent exchange evidence. Keep secrets outside chat, Git and OneDrive.
+- [ ] M1 U12 and M5 require a separately authorized, isolated OpenAlgo server with no live route. Record its revision and run A1–A5, including expiry and quantity parity, protected exits, restart reconciliation and emergency cutoffs. Local mock HTTP checks cannot qualify RMS.
+- [ ] M6 still needs an approved OCI environment, operational drills, the sandbox and shadow sessions below, and operator sign-off. No live trading is authorized.
+
+### Restart and verify
+
+From the repository root run `git status -sb`, `uv sync --frozen --python 3.12`, then `./start.ps1` in PowerShell. Use the [README](../../README.md) for Linux and storage details.
+
+1. On Data, import 9–11 March 2026. Expect 1,125 minutes. Open the selected dataset in the options backtester.
+2. On Terminal, disconnect any quotes-only feed and choose **Stream & trade**. Check the first 65-unit call entry at 09:35 IST, then **Flatten stream**, verify zero open positions and disconnect. The separate replay halt button does not close the stream.
+3. Run `uv run --frozen pytest -q tests/mock/test_stream.py tests/mock/test_wire.py tests/mock/test_terminal.py` and then `uv run --frozen pytest -q`. Update this checkpoint after the next milestone.
+
 ## Goal Capsule
 
 **Decision: Option 2.** PRISM owns historical data preparation and Spot-driven strategy decisions. Unmodified OpenAlgo Strategy RMS is the proposed sole owner of sandbox and live orders. The trader must be able to trace each simulated and sandbox trade to the same decision bar, contract and exit rule.
 
-Implement Milestone 1 first. Establish whether the installed OpenAlgo version can execute those decisions safely before building the integration. This plan supersedes the original phased plan's custom order-management work in M5. Retain the v1.5 F&O behavior, OCI restrictions and [review findings](../reviews/prism-v1.5.md) as acceptance criteria. The implementer documents evidence. The operator controls credentials, sandbox access, freeze and promotion. No live orders or infrastructure changes are authorized.
+Milestone 1 is the first external qualification gate. Offline prototypes may proceed while it remains on HOLD. This plan supersedes the original phased plan's custom order-management work in M5. Retain the v1.5 F&O behavior, OCI restrictions and [review findings](../reviews/prism-v1.5.md) as acceptance criteria. The implementer documents evidence. The operator controls credentials, sandbox access, freeze and promotion. No live orders or infrastructure changes are authorized.
 
 ---
 
@@ -111,7 +147,7 @@ Each row is a standalone task prompt within the constraints above. Estimates ass
 
 ### Subsequent milestones
 
-These are conditional work packages. Break each into tasks after its predecessor passes.
+These are the original acceptance criteria. The checkpoint above tracks provisional implementation separately from formal acceptance.
 
 1. **M2, shared decision logic.** Build bars, strategy hooks, ORB, filters and deterministic contract selection under src/prism. Wrap qualified SDK functions. Validate 50 truncations, 3,750-bar warm-up and isolated state. Emit the KTD6 decision record for each action.
 2. **M3, historical data.** Add locked resumable Dhan downloads and causal reconstruction in src/prism/data. Resolve review item 3. Replay raw prefixes and verify identical fills, cross-platform contention and a three-month multi-regime sample. Do not silently fill unavailable contracts.

@@ -1,5 +1,7 @@
 # Gate 1 — HOLD
 
+**Current scope.** See the [implementation checkpoint](../plans/2026-12-19-1611-feat-prism-contract-validation-plan.md#resume-here) for the latest offline results. The probe counts below are historical. Mock Dhan responses and loopback OpenAlgo HTTP and WebSocket fixtures exercise client behavior only. Provider access, independent references and isolated RMS qualification remain outstanding.
+
 Windows x64, Python 3.12.16, OpenAlgo 2.4.1. Offline checkpoint only.
 From the implementation checkout run:
 
