@@ -21,7 +21,7 @@ def clock(at):
     return at.strftime("%H:%M")
 
 
-def ledger(result, frames):
+def ledger(result, frames, *, partial=False):
     """Index SDK events at the first completed minute containing the event."""
     changes = defaultdict(list)
     fills = defaultdict(list)
@@ -126,7 +126,7 @@ def ledger(result, frames):
                 alerts=alerts,
             )
         )
-    if len(timeline) != 375 or timeline[-1]["positions"]:
+    if not partial and (len(timeline) != 375 or timeline[-1]["positions"]):
         raise ValueError("Expected a complete flat-ending mock session")
     return timeline
 

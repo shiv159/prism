@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from . import longrun, walk, wire
+from . import longrun, walk, wire, dhan
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 
@@ -64,7 +64,7 @@ class Workspace:
         self.study_lock = Lock()
         self.walks = self.root.parent / "walks"
         self.studies = self.root.parent / "studies"
-        self.market = wire.Market()
+        self.market = wire.Market(self.root.parent)
         self.desk = terminal.Desk(self.root.parent, self.catalog, self.library)
 
     def history(self, futures=False):
@@ -141,6 +141,7 @@ class Workspace:
             "/comparisons",
             "/walks",
             "/studies",
+            "/dhan",
             "/market",
             "/simulation",
             "/datasets/csv",
@@ -176,6 +177,18 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/dhan":
+                    if not isinstance(options, dict) or set(options) != {
+                        "first",
+                        "last",
+                    }:
+                        raise ValueError
+                    frame = dhan.download(**options)
+                    key = self.catalog.add(encode(frame, "csv"), "csv")
+                    return reply(
+                        "201 Created",
+                        json.dumps(dict(id=key, rows=len(frame))).encode(),
+                    )
                 if path == "/walks":
                     return reply("201 Created", walk.study(self.walks, options))
                 if path == "/studies":

@@ -16,6 +16,8 @@ from websockets.sync.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from .paper import Fixture
+from . import streamtrade, dhan
+import logging
 
 LOCAL = "127.0.0.1"
 PRICES = {"NIFTY": 22000, "BANKNIFTY": 48000, "INDIAVIX": 15}
@@ -145,7 +147,10 @@ def probe(sdk):
 
 
 class Market:
-    def __init__(self):
+    def __init__(self, root=None):
+        self.root = root
+        self.strategy = None
+        self.source = []
         self.control = Lock()
         self.lock = Lock()
         self.client = None
@@ -164,10 +169,13 @@ class Market:
                 return
             ws.send(json.dumps(dict(type="auth", status="success", broker="mock")))
             req = json.loads(ws.recv(timeout=4))
+            strategy = self.strategy
+            universe = streamtrade.UNIVERSE if strategy else SYMBOLS
             if (
                 req.get("action") != "subscribe"
-                or req.get("mode") != 1
-                or sorted(req.get("symbols", []), key=str) != sorted(SYMBOLS, key=str)
+                or req.get("mode") != (2 if strategy else 1)
+                or sorted(req.get("symbols", []), key=lambda x: x["symbol"])
+                != sorted(universe, key=lambda x: x["symbol"])
             ):
                 return
             with self.lock:
@@ -181,6 +189,14 @@ class Market:
                 if self.paused.is_set():
                     continue
                 stamp = int(time.time() * 1000)
+                if strategy:
+                    if strategy.finished:
+                        continue
+                    for packet in streamtrade.packets(
+                        self.source[strategy.cursor], stamp
+                    ):
+                        ws.send(json.dumps(packet))
+                    continue
                 for i, (symbol, base) in enumerate(PRICES.items()):
                     price = round(base * (1 + 0.002 * math.sin(stamp / 5100 + i)), 2)
                     ws.send(
@@ -196,6 +212,17 @@ class Market:
                     )
         except (ConnectionClosed, TimeoutError, ValueError, TypeError):
             return
+
+    def streamed(self, msg):
+        if self.done.is_set() or self.paused.is_set() or self.drop.is_set():
+            return
+        self.tick(msg)
+        try:
+            self.strategy.accept(msg)
+        except Exception:
+            logging.exception("Paper stream held")
+            self.strategy.finished = True
+            self.strategy.report = self.strategy.report | dict(status="Held")
 
     def tick(self, msg):
         symbol = msg.get("symbol")
@@ -248,7 +275,10 @@ class Market:
                     if len(rows) != len(PRICES) or any(x["age"] >= 3 for x in rows)
                     else "Streaming"
                 )
+            if client and self.strategy and self.strategy.finished:
+                state = self.strategy.report["status"]
             return dict(
+                strategy=self.strategy.report if self.strategy else None,
                 mode="MOCK",
                 state=state,
                 checks=self.checks,
@@ -258,11 +288,17 @@ class Market:
                 paused=self.paused.is_set(),
             )
 
-    def start(self):
+    def start(self, trade=False):
         if get_proxy_info(LOCAL, False)[0]:
             raise ValueError("Loopback proxy is not allowed")
         self.checks = []
         self.checks = validate_server()
+        self.strategy = streamtrade.Stream(self.root) if trade else None
+        self.source = (
+            dhan.download(streamtrade.DAY, streamtrade.DAY).to_dict("records")
+            if trade
+            else []
+        )
         self.token = secrets.token_hex(16)
         self.done.clear()
         self.paused.clear()
@@ -279,8 +315,12 @@ class Market:
                 host=f"http://{LOCAL}",
                 ws_port=self.server.socket.getsockname()[1],
             )
-            if not self.client.connect() or not self.client.subscribe_ltp(
-                SYMBOLS, on_data_received=self.tick
+            subscribe = (
+                self.client.subscribe_quote if trade else self.client.subscribe_ltp
+            )
+            if not self.client.connect() or not subscribe(
+                streamtrade.UNIVERSE if trade else SYMBOLS,
+                on_data_received=self.streamed if trade else self.tick,
             ):
                 raise ValueError("Mock feed subscription failed")
         except Exception:
@@ -300,9 +340,19 @@ class Market:
         if not isinstance(body, dict) or set(body) != {"action"}:
             raise ValueError
         action = body["action"]
-        if action == "start" and not self.client:
-            self.start()
+        if action in ("start", "trade") and not self.client:
+            self.start(action == "trade")
+        elif (
+            action == "flatten"
+            and self.client
+            and self.strategy
+            and not self.strategy.finished
+        ):
+            self.strategy.halt = True
+            self.paused.clear()
         elif action == "stop" and self.client:
+            if self.strategy and not self.strategy.finished:
+                raise ValueError("Flatten the paper stream before disconnecting")
             self.stop()
         elif action == "pause" and self.client:
             self.paused.set()

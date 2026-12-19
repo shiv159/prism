@@ -30,10 +30,10 @@
 </section>
 <section id="market">
 <div class="line"><h2>OpenAlgo · Mock market feed</h2><span id="feedState" role="status">Stopped</span></div>
-<p>Loopback HTTP and WebSocket · Synthetic prices only · Independent of paper fills and the replay clock</p>
+<p>Choose quotes only or run a separate NIFTY ATM paper strategy on accelerated mock Dhan quotes for 10 March 2026. One lot, ₹20,000 capital, ₹1,000 daily loss limit and four entries maximum.</p>
 <div id="quotes"></div>
-<div class="tools"><button id="connectMock" class="primary">Validate &amp; stream</button><button id="freezeMock" disabled>Pause ticks</button><button id="dropMock" disabled>Drop socket</button><button id="endMock" disabled>Disconnect</button></div>
-<details id="checkReport" hidden><summary id="checkSummary"></summary><ul id="checkList"></ul></details>
+<div class="tools"><button id="connectMock" class="primary">Validate &amp; stream</button><button id="tradeMock">Stream &amp; trade</button><button id="flattenMock" disabled>Flatten stream</button><button id="freezeMock" disabled>Pause ticks</button><button id="dropMock" disabled>Drop socket</button><button id="endMock" disabled>Disconnect</button></div>
+<div id="streamReport" hidden><p id="streamState" role="status"></p><div class="scroll"><table id="streamOrders"></table></div></div><details id="checkReport" hidden><summary id="checkSummary"></summary><ul id="checkList"></ul></details>
 </section>
 <div class="board">
 <article>

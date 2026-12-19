@@ -6,8 +6,8 @@ from prism.wire import Market, PRICES, probe
 from test_app import call
 
 
-def wait_for(market, condition):
-    deadline = time.monotonic() + 12
+def wait_for(market, condition, timeout=12):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         state = market.snapshot()
         if condition(state):

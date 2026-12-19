@@ -24,6 +24,13 @@ async function load(id="sample"){
  catalog=await response.json()
  el("catalog").replaceChildren(...catalog.map(x=>new Option(x.id==="sample"?"March sample":"Import · "+x.id.slice(0,8),x.id)))
  el("catalog").value=id
+ if(!el("dhanFirst").length){
+   for(const {day} of catalog[0].sessions){
+     for(const field of ["dhanFirst","dhanLast"])el(field).add(new Option(day,day))
+   }
+   el("dhanFirst").value="2026-03-09"
+   el("dhanLast").value="2026-03-11"
+ }
  show()
 }
 el("catalog").onchange=show
@@ -46,3 +53,19 @@ el("upload").onsubmit=async e=>{
  finally{el("run").disabled=false}
 }
 load().catch(err=>el("status").textContent=err.message)
+
+el("dhan").onsubmit=async e=>{
+ e.preventDefault()
+ const first=el("dhanFirst").value,last=el("dhanLast").value,status=el("dhanResult")
+ if(first>last){status.textContent="Select a valid date range.";return}
+ el("importDhan").disabled=true
+ status.textContent="Rebuilding fixed strikes…"
+ try{
+   const r=await fetch("/dhan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({first,last})})
+   if(!r.ok)throw Error(r.status===409?"Workspace busy. Retry shortly.":"History validation failed.")
+   const data=await r.json()
+   await load(data.id)
+   status.textContent=data.rows.toLocaleString()+" minutes validated. Dataset selected."
+ }catch(error){status.textContent=error.message}
+ finally{el("importDhan").disabled=false}
+}

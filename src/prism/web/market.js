@@ -1,6 +1,7 @@
 (()=>{
   const get=id=>document.getElementById(id)
   const controls=['connectMock','freezeMock','dropMock','endMock'].map(get)
+  controls.push(get('tradeMock'),get('flattenMock'))
   let timer,paused=false,version=0
   function draw(q){
     const card=document.createElement('div')
@@ -24,7 +25,21 @@
     get('feedState').className=data.state==='Streaming'?'pos':active?'neg':''
     get('quotes').replaceChildren(...(active?data.quotes.map(draw):[]))
     get('freezeMock').textContent=paused?'Resume ticks':'Pause ticks'
-    controls.forEach((b,i)=>b.disabled=i===0?active:!active)
+    const s=data.strategy
+    const trading=active && s && ['Synced','Waiting'].includes(s.status)
+    controls.forEach((b,i)=>b.disabled=(i===0||i===4)?active:!active)
+    get('flattenMock').disabled=!trading
+    get('endMock').disabled=Boolean(trading)
+    get('streamReport').hidden=!s
+    if(s){
+      get('streamState').textContent='Stream paper · '+s.status+' · '+(s.time||'09:15')+' IST · '+s.minutes+' completed minutes · Equity ₹'+(s.equity??20000).toLocaleString('en-IN')+' · '+(s.positions||[]).length+' open'
+      const table=get('streamOrders')
+      table.replaceChildren()
+      for(const row of [['Time','Paper order','Side','Contract','Qty','Fill ₹'],...s.orders.map(o=>[o.placed_at,o.broker_order_id,o.action,o.symbol,o.filled_qty,o.avg_fill_price])]){
+        const tr=table.insertRow()
+        for(const value of row)tr.insertCell().textContent=value
+      }
+    }
     get('checkReport').hidden=!data.checks.length
     get('checkSummary').textContent=data.checks.length+' mock HTTP checks passed'
     get('checkList').replaceChildren(...data.checks.map(label=>{
@@ -43,7 +58,7 @@
     }
     try{
       const response=await fetch('/market',action?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}:{})
-      if(action==='start' && response.status===400){
+      if(['start','trade'].includes(action) && response.status===400){
         get('feedState').textContent='Validation failed. Check loopback access and proxy exclusions.'
         get('checkReport').hidden=true
         controls[0].disabled=false
@@ -59,6 +74,6 @@
       timer=setTimeout(()=>refresh(),2500)
     }
   }
-  controls.forEach((button,i)=>button.onclick=()=>refresh(['start',paused?'resume':'pause','drop','stop'][i]))
+  controls.forEach((button,i)=>button.onclick=()=>refresh(['start',paused?'resume':'pause','drop','stop','trade','flatten'][i]))
   refresh()
 })()

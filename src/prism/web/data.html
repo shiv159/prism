@@ -4,6 +4,9 @@
 <main><section class="title"><div><h1>Historical data</h1><p>NIFTY · Synthetic one-minute bars · March 2026 · IST</p></div><a id="use" hidden>Backtest this dataset →</a></section>
 <div class="layout"><aside><section><label>Dataset<select id="catalog"></select></label>
 <p id="identity"></p><div class="actions"><a id="csv">CSV ↓</a><a id="parquet">Parquet ↓</a></div></section>
+<form id="dhan"><h2>Dhan · Mock history</h2><p>NIFTY spot, VIX and rolling weekly options. Rebuild by strike using synthetic SDK responses.</p>
+<div class="pair"><label>From<select id="dhanFirst"></select></label><label>Through<select id="dhanLast"></select></label></div>
+<button id="importDhan">Import mock history</button><p id="dhanResult" role="status"></p></form>
 <form id="upload"><h2>Import mock data</h2><p>Download a sample above. Keep all columns and consecutive complete sessions.</p>
 <label>CSV or Parquet · 2 MiB max<input id="file" required type="file" accept=".csv,.parquet"></label>
 <button id="run">Validate and import</button><div role="status" id="status"></div></form>
