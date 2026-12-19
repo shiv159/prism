@@ -2,6 +2,31 @@
   const get=id=>document.getElementById(id)
   const controls=['connectMock','freezeMock','dropMock','endMock'].map(get)
   controls.push(get('tradeMock'),get('flattenMock'))
+  controls.push(get('suspendStream'),get('restoreStream'))
+  const choices=[]
+  const picks=()=>Array.from(get('streamLegs').querySelectorAll('select'))
+  function addLeg(){
+    const row=document.createElement('div'),sel=document.createElement('select'),remove=document.createElement('button')
+    sel.setAttribute('aria-label','Strategy leg')
+    choices.forEach((x,i)=>sel.add(new Option(x.label,i)))
+    sel.selectedIndex=Math.max(0,choices.findIndex((_,i)=>!picks().some(p=>p.selectedIndex===i)))
+    remove.textContent='Remove'
+    remove.onclick=()=>{if(picks().length>1)row.remove();get('addStream').disabled=false}
+    row.append(sel,remove)
+    get('streamLegs').append(row)
+    get('addStream').disabled=picks().length>=Math.min(4,choices.length)
+  }
+  function settings(){
+    const legs=picks().map(p=>choices[p.selectedIndex].leg)
+    return {legs,capital:+get('scapital').value,loss:+get('sloss').value,limit:+get('slimit').value}
+  }
+  async function sessions(){
+    const saved=await fetch('/streams').then(r=>r.json())
+    get('resumeList').replaceChildren(...saved.map(s=>new Option(s.time+' IST · '+s.legs+' legs · '+s.id.slice(0,8),s.id)))
+    get('restoreStream').disabled=!saved.length
+    get('resumeList').parentElement.hidden=!saved.length
+  }
+  get('addStream').onclick=addLeg
   let timer,paused=false,version=0
   function draw(q){
     const card=document.createElement('div')
@@ -30,12 +55,18 @@
     controls.forEach((b,i)=>b.disabled=(i===0||i===4)?active:!active)
     get('flattenMock').disabled=!trading
     get('endMock').disabled=Boolean(trading)
+    get('streamSetup').disabled=active
+    get('suspendStream').disabled=!trading||!s?.minutes
+    get('restoreStream').disabled=active||!get('resumeList').value
     get('streamReport').hidden=!s
     if(s){
-      get('streamState').textContent='Stream paper · '+s.status+' · '+(s.time||'09:15')+' IST · '+s.minutes+' completed minutes · Equity ₹'+(s.equity??20000).toLocaleString('en-IN')+' · '+(s.positions||[]).length+' open'
+      get('streamState').textContent='Stream paper · '+s.status+' · '+(s.time||'09:15')+' IST · '+s.minutes+' completed minutes · Equity ₹'+(s.equity??s.config.capital).toLocaleString('en-IN')+' · '+(s.positions||[]).length+' open'+(s.flatten_requested?' · Flatten queued':'')
+      const names=Object.entries(s.config.legs).map(([name,x])=>name+' · '+x.profile.name+' v'+x.revision+' '+x.leg.toUpperCase()+' × '+x.profile.settings.lots)
+      get('streamRoster').textContent=names.join('  |  ')+' · '+(s.recovered||0)+' recovered · '+(s.rejected||[]).length+' rejected'
+      get('streamHoldings').textContent=(s.positions||[]).map(x=>x.owner+' · '+x.qty+' × '+x.symbol+' · P&L ₹'+x.pnl.toFixed(2)).join('  |  ')
       const table=get('streamOrders')
       table.replaceChildren()
-      for(const row of [['Time','Paper order','Side','Contract','Qty','Fill ₹'],...s.orders.map(o=>[o.placed_at,o.broker_order_id,o.action,o.symbol,o.filled_qty,o.avg_fill_price])]){
+      for(const row of [['Time','Leg','Paper order','Side','Contract','Qty','Fill ₹'],...s.orders.map(o=>[o.placed_at,o.owner,o.broker_order_id,o.action,o.symbol,o.filled_qty,o.avg_fill_price])]){
         const tr=table.insertRow()
         for(const value of row)tr.insertCell().textContent=value
       }
@@ -57,16 +88,18 @@
       get('feedState').textContent=action==='start'?'Checking mock sandbox…':'Updating…'
     }
     try{
-      const response=await fetch('/market',action?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}:{})
-      if(['start','trade'].includes(action) && response.status===400){
-        get('feedState').textContent='Validation failed. Check loopback access and proxy exclusions.'
-        get('checkReport').hidden=true
-        controls[0].disabled=false
-        return
+      if(action)get('streamError').textContent=''
+      const body={action}
+      if(action==='trade')body.options=settings()
+      if(action==='restore')body.id=get('resumeList').value
+      const response=await fetch('/market',action?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
+      if(response.status===400){
+        get('streamError').textContent=action==='restore'?'Recovery held. Check the saved inputs and paper order history.':action==='trade'?'Check account limits and distinct, enabled strategy legs. Reload to refresh revisions.':'Request blocked. Check feed state and loopback access.'
+        return refresh()
       }
       if(!response.ok)throw Error()
       const data=await response.json()
-      if(current===version)display(data)
+      if(current===version){display(data);if(data.state==="Stopped")await sessions()}
     }catch{
       if(current!==version)return
       get('feedState').textContent='Feed unavailable · Checking status…'
@@ -74,6 +107,16 @@
       timer=setTimeout(()=>refresh(),2500)
     }
   }
-  controls.forEach((button,i)=>button.onclick=()=>refresh(['start',paused?'resume':'pause','drop','stop','trade','flatten'][i]))
-  refresh()
+  controls.forEach((button,i)=>button.onclick=()=>refresh(['start',paused?'resume':'pause','drop','stop','trade','flatten','suspend','restore'][i]))
+  fetch('/profiles').then(r=>r.json()).then(profiles=>{
+    profiles.unshift({id:'options',revision:0,enabled:true,name:'NIFTY ORB',kind:'options',settings:{strategy:'both'}})
+    for(const p of profiles.filter(p=>p.enabled&&p.kind==='options')){
+      for(const side of ['atm','otm']){
+        if(!['both',side].includes(p.settings.strategy))continue
+        choices.push({label:p.name+' · '+side.toUpperCase()+(p.revision?' v'+p.revision:''),leg:{source:p.id,revision:p.revision,leg:side}})
+      }
+    }
+    addLeg()
+    refresh()
+  }).catch(()=>get('streamError').textContent='Cannot load strategy profiles.')
 })()

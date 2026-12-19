@@ -152,6 +152,7 @@ class Market:
         self.strategy = None
         self.source = []
         self.control = Lock()
+        self.execution = Lock()
         self.lock = Lock()
         self.client = None
         self.checks = []
@@ -214,6 +215,10 @@ class Market:
             return
 
     def streamed(self, msg):
+        with self.execution:
+            self._process(msg)
+
+    def _process(self, msg):
         if self.done.is_set() or self.paused.is_set() or self.drop.is_set():
             return
         self.tick(msg)
@@ -288,12 +293,15 @@ class Market:
                 paused=self.paused.is_set(),
             )
 
-    def start(self, trade=False):
+    def start(self, trade=False, options=None, key=None):
         if get_proxy_info(LOCAL, False)[0]:
             raise ValueError("Loopback proxy is not allowed")
         self.checks = []
         self.checks = validate_server()
-        self.strategy = streamtrade.Stream(self.root) if trade else None
+        if key is not None:
+            self.strategy = streamtrade.Stream.recover(self.root, key)
+        else:
+            self.strategy = streamtrade.Stream(self.root, options) if trade else None
         self.source = (
             dhan.download(streamtrade.DAY, streamtrade.DAY).to_dict("records")
             if trade
@@ -302,6 +310,8 @@ class Market:
         self.token = secrets.token_hex(16)
         self.done.clear()
         self.paused.clear()
+        if key is not None:
+            self.paused.set()
         self.drop.clear()
         with self.lock:
             self.quotes = {}
@@ -337,18 +347,42 @@ class Market:
         self.thread.join()
 
     def command(self, body):
-        if not isinstance(body, dict) or set(body) != {"action"}:
+        if not isinstance(body, dict) or not isinstance(body.get("action"), str):
             raise ValueError
         action = body["action"]
-        if action in ("start", "trade") and not self.client:
+        if (
+            action == "restore"
+            and set(body) == {"action", "id"}
+            and isinstance(body["id"], str)
+            and not self.client
+        ):
+            self.start(True, key=body["id"])
+        elif (
+            action == "trade"
+            and set(body) == {"action", "options"}
+            and isinstance(body["options"], dict)
+            and not self.client
+        ):
+            self.start(True, options=body["options"])
+        elif set(body) != {"action"}:
+            raise ValueError
+        elif action in ("start", "trade") and not self.client:
             self.start(action == "trade")
+        elif action == "suspend" and self.client and self.strategy:
+            with self.execution:
+                if not self.strategy.cursor or self.strategy.finished:
+                    raise ValueError
+                self.paused.set()
+            self.stop()
+            self.strategy.report = self.strategy.report | dict(status="Suspended")
         elif (
             action == "flatten"
             and self.client
             and self.strategy
             and not self.strategy.finished
         ):
-            self.strategy.halt = True
+            with self.execution:
+                self.strategy.request_flatten()
             self.paused.clear()
         elif action == "stop" and self.client:
             if self.strategy and not self.strategy.finished:

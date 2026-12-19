@@ -36,6 +36,30 @@ BUILTINS = {
 }
 
 
+def resolve_leg(library, leg):
+    source, side = leg["source"], leg["leg"]
+    if (
+        not isinstance(source, str)
+        or not isinstance(side, str)
+        or type(leg["revision"]) is not int
+    ):
+        raise ValueError
+    profile = BUILTINS.get(source)
+    if profile is None:
+        profile = library.resolve(source, leg["revision"])
+        if not profile["enabled"]:
+            raise ValueError("Strategy is disabled.")
+    if profile["revision"] != leg["revision"]:
+        raise ValueError("Strategy version changed.")
+    s = profile["settings"]
+    if side not in LEGS[profile["kind"]] or s.get("strategy", s.get("market")) not in (
+        "both",
+        side,
+    ):
+        raise ValueError("Leg not available for this strategy.")
+    return profile
+
+
 def members(body, library):
     if not isinstance(body, dict) or set(body) != {
         "capital",
@@ -80,18 +104,7 @@ def members(body, library):
         if (source, side) in seen:
             raise ValueError("A strategy leg can appear only once.")
         seen.add((source, side))
-        profile = BUILTINS.get(source)
-        if profile is None:
-            profile = library.resolve(source, leg["revision"])
-            if not profile["enabled"]:
-                raise ValueError("Strategy is disabled.")
-        if profile["revision"] != leg["revision"]:
-            raise ValueError("Strategy version changed.")
-        s = profile["settings"]
-        if side not in LEGS[profile["kind"]] or s.get(
-            "strategy", s.get("market")
-        ) not in ("both", side):
-            raise ValueError("Leg not available for this strategy.")
+        profile = resolve_leg(library, leg)
         result[name] = dict(
             **leg, profile=profile, budget=body["capital"] * weight / 100
         )

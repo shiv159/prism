@@ -45,22 +45,25 @@ def ledger(result, frames, *, partial=False):
         for fill in fills[key]:
             executions[fill.strategy, fill.order_id] = fill
             if fill.side == "BUY":
-                entries[fill.symbol] = fill.price_rupees
+                entries[fill.symbol, fill.strategy] = fill.price_rupees
         for change in changes[key]:
-            if change.net_units:
-                positions[change.symbol] = change
-            else:
-                positions.pop(change.symbol, None)
+            # OpenAlgo's holders label can contain multiple owners. Its
+            # per-strategy units preserve attribution on a shared contract.
+            for owner in result.results:
+                units = getattr(change, owner + "_units")
+                if units:
+                    positions[change.symbol, owner] = units
+                else:
+                    positions.pop((change.symbol, owner), None)
         holdings = []
-        for symbol, p in positions.items():
-            # Both templates hold at most one contract per strategy.
-            part = result.results[p.holders].equity.loc[at]
+        for (symbol, owner), units in positions.items():
+            part = result.results[owner].equity.loc[at]
             holdings.append(
                 dict(
                     symbol=symbol,
-                    owner=p.holders,
-                    qty=int(p.net_units),
-                    entry=entries[symbol],
+                    owner=owner,
+                    qty=int(units),
+                    entry=entries[symbol, owner],
                     mark=float(frames[symbol].at[start, "close"]),
                     pnl=float(part.unrealized_rupees),
                 )

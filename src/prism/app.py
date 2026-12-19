@@ -276,6 +276,11 @@ class Workspace:
             return reply(
                 "200 OK", json.dumps(self.market.snapshot(), allow_nan=False).encode()
             )
+        if path == "/streams":
+            return reply(
+                "200 OK",
+                json.dumps(wire.streamtrade.history(self.root.parent)).encode(),
+            )
         if path == "/simulation":
             with self.lock:
                 return reply("200 OK", json.dumps(self.desk.history()).encode())
