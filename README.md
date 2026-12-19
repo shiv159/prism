@@ -27,6 +27,20 @@ uv run --frozen python -m src.prism.demo
 
 On Linux use an external virtual environment and set PRISM_DATA_DIR to a private folder. The default output directory is ~/.prism-data on Linux. Keep secrets out of the repository. The old C:\trading\prism directory is a backup. Edit this checkout only.
 
+## Portfolio lab
+
+Open [Portfolio](http://127.0.0.1:8731/portfolio) and select two to four distinct legs. Choose NIFTY ATM/OTM options, NIFTY/BANKNIFTY futures or enabled strategy revisions. A preset with two instruments exposes each as a separate choice. Choose positive whole percentages totaling 100%, at least two sessions, and a starting balance. The comparison uses one date range, one option dataset, and one slippage parameter in ticks. Futures use the built-in fixture. Template logic, filters, lots and individual risk limits remain in force. The experiment does not edit strategy settings.
+
+OpenAlgo runs three scenarios on the same synthetic inputs.
+
+- **Fixed** gives each leg its share of the starting account with separate capital pools. There is no daily rebalancing. Changing a percentage changes funding capacity, not order quantity.
+- **Shared** lets each leg draw up to the full budget, subject to account cash and margin constraints. Both fixed and shared runs use the same account-wide caps. A cap of zero turns that account cap off.
+- **Standalone** uses separate independent pools, each with the full initial balance and no account-wide caps. Compare the individual returns. Never add them together to represent one account.
+
+The SDK supplies the account and leg metrics, correlations, P&L attribution, fees, order outcomes, 1,000 session resamples per account and four quick robustness checks per standalone leg. Short or inactive samples can produce undefined metrics or checks marked not judged. A rejected order and a strategy refusal are different SDK records. The dashboard preserves both.
+
+Each comparison saves a settings snapshot and ZIP under PRISM_DATA_DIR/comparisons. Export includes JSON, order and trade CSVs, account curves, SDK tearsheets and robustness reports. Superseded or disabled revisions remain viewable. Select current enabled versions before running again. No capital is moved and no live orders are created.
+
 ## Simulation terminal
 
 Open [Terminal](http://127.0.0.1:8731/terminal). The first visit prepares a paused NIFTY options simulation. Use **New session** for a combined futures simulation or an enabled saved strategy. Choose an available date, daily loss threshold and entry count. A saved limit may be tightened. Each session starts with fresh capital. The terminal runs one date without any parameter sweep.

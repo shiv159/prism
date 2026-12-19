@@ -1,0 +1,37 @@
+.layout{grid-template-columns:340px minmax(0,1fr)}
+.actions,.leg,.twins{display:flex;align-items:center;gap:10px}
+.title .actions{margin:0;padding:0;border:0}
+.actions select{max-width:275px}
+#allocation .line{margin-top:16px}#allocation strong{font-size:14px;letter-spacing:0}
+#allocation button:not(#run){color:#076750;font-size:13px;padding:6px 9px}
+#allocation label{margin-top:12px}
+#allocation input,#allocation select{min-width:0;padding:8px}
+.leg{gap:7px;margin:10px 0 2px}.leg span{font-size:12px;font-weight:bold;color:#566a80}
+.leg select{width:100%;font-size:13px}.leg input{width:62px;flex-shrink:0;margin:0}
+#allocation .leg button{padding:4px;color:#546578}
+#legs p{margin:0 0 0 18px;font-size:12px}
+#dates{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+#dates label:first-child{grid-column:1/-1}#dates label{min-width:0}
+details{border-top:1px solid #e1e6ee;margin-top:18px;padding-top:14px}
+summary{cursor:pointer;font-weight:600}
+#run{margin-top:18px}
+#period,#ref{font-size:13px;color:#60748a}
+.twins{margin:18px 0;gap:16px}
+.twins div{flex:1;padding-left:14px;border-left:4px solid #08765a}
+.twins div+div{border-color:#6955be}
+.twins span{font-weight:600;font-size:13px}
+.twins b{margin:3px 0}
+#comparison{width:100%;display:block}
+#difference{padding-top:12px;border-top:1px solid #e1e6ee}
+.roster{padding:16px}#detail p,#roster p{padding:12px 16px;margin:0}
+#detail h3{font-size:14px;margin:14px 16px}
+#detail table td:not(:first-child),#detail th:not(:first-child){text-align:right}
+#detail td,#detail th{padding:10px 12px}
+#detail button{font-size:12px;padding:4px 7px}
+#detail td.pos{background:#f0faf7}#detail td.neg{background:#fff6f4}
+#roster td:nth-child(2){white-space:normal;min-width:145px;overflow-wrap:anywhere}
+nav{overflow:auto;gap:10px}nav button{white-space:nowrap}
+@media(max-width:1050px){.layout{grid-template-columns:310px minmax(0,1fr)}.title,.actions,.line{flex-wrap:wrap}.twins b{font-size:18px}}
+@media(max-width:800px){.layout{display:block}#comparison{min-height:135px}.twins div{padding-left:7px}.twins{gap:6px}.twins p{font-size:12px}.title .actions{margin:0;padding:0;border:0}
+.actions select{max-width:100%}}
+#detail details{padding:10px 16px;margin:0}#detail details details{margin-top:10px;padding-bottom:0}#detail details p{padding:6px 0}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM · Portfolio lab</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/portfolio.css">
+<script defer src="/picker.js"></script><script defer src="/portfolio.js"></script></head>
+<body><header><div><strong>PRISM</strong><span>Strategy lab</span><a href="/terminal">Terminal</a><a href="/strategies">Strategies</a><a href="/data">Data</a><a href="/">Options</a><a href="/futures">Futures</a><small>●　MOCK DATA</small></div></header>
+<main>
+<section class="title"><div><h1>Portfolio lab</h1><p>OpenAlgo · Matched sessions · Synthetic prices only</p></div>
+<div class="actions"><select id="history" aria-label="Previous comparisons"><option>New comparison</option></select><a hidden id="export">↓ Export ZIP</a></div></section>
+<div class="layout"><aside><form id="allocation">
+<h2>Capital allocation</h2>
+<label>Account capital (₹)<input type="number" id="capital" min="10000" max="10000000" value="20000" required></label>
+<div class="line"><strong>Strategy legs</strong><button id="equal" type="button">Equal split</button></div>
+<div id="legs"></div>
+<div class="line"><button type="button" id="add">＋ Add leg</button><span id="total"></span></div>
+<div id="dates"></div>
+<details><summary>Risk &amp; execution</summary>
+<div class="pair"><label>Daily loss (₹)<input id="loss" type="number" min="0" max="1000000" value="0" required></label>
+<label>Entries / day<input id="limit" type="number" min="0" max="100" value="0" required></label></div>
+<p>Zero disables the account limit. Each leg retains its own limits.</p>
+<label>Slippage in ticks<input type="number" id="ticks" min="0" max="10" value="1" required></label></details>
+<button id="run" disabled>Compare allocations</button>
+<p id="status" role="status">Loading strategies…</p>
+</form><section><h2>How to read this</h2><p>Each leg has its own budget under fixed allocation. Shared capital lets every leg draw on one account. Lots stay fixed. Changing weights affects which orders can be funded.</p><p>Comparison dates, option data and slippage override saved values for this run only. Select each leg of a multi-leg preset separately. Limits apply per leg, in addition to account caps.</p></section></aside>
+<article>
+<section class="results"><div class="line"><h2>Account equity</h2><span id="period"></span></div>
+<div class="twins" id="totals"></div>
+<svg id="comparison" viewBox="0 0 760 220" role="img" aria-label="Daily closing equity across both allocations"></svg>
+<p id="difference">Choose two to four strategies and compare them over the same sessions.</p></section>
+<section class="records"><nav><button class="active" data-tab="performance">Performance</button><button data-tab="standalone">Standalone</button><button data-tab="contributions">Attribution</button><button data-tab="correlation">Correlation</button><button data-tab="stress">Robustness</button></nav>
+<div id="detail" class="scroll"></div></section>
+<section class="records"><div class="line roster"><h2>Tested allocation</h2><span id="ref"></span></div><div class="scroll" id="roster"></div></section>
+<p>Short mock samples are for testing execution and account behavior. No orders leave this application.</p>
+</article></div></main></body></html>

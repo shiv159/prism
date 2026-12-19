@@ -53,25 +53,6 @@ def replay(
     terminal=False,
     cutoffs=None,
 ):
-    if not bars or bars[0].at.time() != time(9, 15):
-        raise ValueError("missing session open")
-    starts = {}
-    for idx, b in enumerate(bars):
-        day = b.at.date()
-        offset = starts.setdefault(day, idx)
-        if b.at.time() != (
-            bars[offset].at + timedelta(minutes=idx - offset)
-        ).time() or bars[offset].at.time() != time(9, 15):
-            raise ValueError("session gap")
-    if len(bars) != 375 * len(starts) or list(starts.values()) != list(
-        range(0, len(bars), 375)
-    ):
-        raise ValueError("incomplete session")
-    if [str(d) for d in starts] != [
-        d for d in schedule() if str(bars[0].at.date()) <= d <= str(bars[-1].at.date())
-    ]:
-        raise ValueError("session gap")
-    expiries = {day: date.fromisoformat(schedule()[str(day)]) for day in starts}
     if not strategies or len({s.name for s in strategies}) != len(strategies):
         raise ValueError("distinct strategies required")
     if (
@@ -84,86 +65,12 @@ def replay(
     ):
         raise ValueError("invalid sizing or tick increment")
 
-    frames = {}
-    for expiry, k, side in sorted({key[1:] for key in quotes}):
-        times = [b.at for b in bars if expiries[b.at.date()] == expiry]
-        if not times:
-            raise ValueError("unexpected expiry")
-        prices = [quotes.get((at, expiry, k, side)) for at in times]
-        if not all(p is not None and isfinite(p) and p > slip for p in prices):
-            raise ValueError("unpriced contract")
-        frames[reference.format_symbol("NIFTY", expiry, k, side)] = pd.DataFrame(
-            dict(open=prices, high=prices, low=prices, close=prices, volume=10000),
-            index=times,
-        )
-    if not frames:
-        raise ValueError("unpriced contract")
-    requests = {}
-    signals = []
-    events = []
-    closes = {b.at + timedelta(minutes=1): i for i, b in enumerate(bars)}
-
-    def adapter(template):
-        class Options(bt.Strategy):
-            exchange = "NFO"
-            interval = "1m"
-            symbols = tuple(frames)
-
-            def init(self):
-                self.rule = replace(template, latch=0)
-                self.held = None
-                self.pending = None
-                self.session = None
-
-            def on_fill(self, fill):
-                if self.pending and self.pending[1] == "enter":
-                    self.held = self.pending[0]
-                    self.rule.accepted(self.held)
-                else:
-                    self.held = None
-                self.pending = None
-
-            def on_bar(self, bar):
-                i = closes[self.now]
-                spot = bars[i]
-                day = spot.at.date()
-                if self.session != day:
-                    self.held = self.pending = None
-                    self.session = day
-                    self.rule = replace(template, latch=0)
-                cutoff = (cutoffs or {}).get(template.name, (cutoffs or {}).get("*"))
-                if cutoff and self.now.hour * 60 + self.now.minute >= cutoff:
-                    if self.held:
-                        symbol = reference.format_symbol(
-                            "NIFTY", expiries[day], self.held.strike, self.held.side
-                        )
-                        self.pending = (self.held, "manual")
-                        self.exit(symbol=symbol, reason="manual")
-                    return
-                proposal = self.rule.decide(bars[starts[day] : i + 1])
-                intent = self.held or proposal
-                if not intent:
-                    return
-                reason = exit_reason(intent, spot) if self.held else "enter"
-                if not reason:
-                    return
-                symbol = reference.format_symbol(
-                    "NIFTY", expiries[day], intent.strike, intent.side
-                )
-                if symbol not in frames:
-                    raise ValueError("unpriced contract")
-                self.pending = (intent, reason)
-                requests[template.name, self.now] = (intent, reason)
-                if self.held:
-                    self.exit(symbol=symbol)
-                else:
-                    self.buy(lots=lots, symbol=symbol)
-
-        Options.__name__ = template.name
-        return Options
-
+    adapter, frames, requests, closes, starts, expiries = option_inputs(
+        bars, quotes, slip, cutoffs
+    )
+    signals, events = [], []
     result = bt.backtest(
-        [adapter(s) for s in strategies],
+        [adapter(s, lots) for s in strategies],
         data=frames,
         capital=capital,
         account_capital=capital,
@@ -270,3 +177,102 @@ def replay(
             order_requests=0,
         ),
     )
+
+
+def option_inputs(bars, quotes, slip, cutoffs):
+    if not bars or bars[0].at.time() != time(9, 15):
+        raise ValueError("missing session open")
+    starts = {}
+    for idx, b in enumerate(bars):
+        day = b.at.date()
+        offset = starts.setdefault(day, idx)
+        if b.at.time() != (
+            bars[offset].at + timedelta(minutes=idx - offset)
+        ).time() or bars[offset].at.time() != time(9, 15):
+            raise ValueError("session gap")
+    if len(bars) != 375 * len(starts) or list(starts.values()) != list(
+        range(0, len(bars), 375)
+    ):
+        raise ValueError("incomplete session")
+    if [str(d) for d in starts] != [
+        d for d in schedule() if str(bars[0].at.date()) <= d <= str(bars[-1].at.date())
+    ]:
+        raise ValueError("session gap")
+    expiries = {day: date.fromisoformat(schedule()[str(day)]) for day in starts}
+    frames = {}
+    for expiry, k, side in sorted({key[1:] for key in quotes}):
+        times = [b.at for b in bars if expiries[b.at.date()] == expiry]
+        if not times:
+            raise ValueError("unexpected expiry")
+        prices = [quotes.get((at, expiry, k, side)) for at in times]
+        if not all(p is not None and isfinite(p) and p > slip for p in prices):
+            raise ValueError("unpriced contract")
+        frames[reference.format_symbol("NIFTY", expiry, k, side)] = pd.DataFrame(
+            dict(open=prices, high=prices, low=prices, close=prices, volume=10000),
+            index=times,
+        )
+    if not frames:
+        raise ValueError("unpriced contract")
+    requests = {}
+    closes = {b.at + timedelta(minutes=1): i for i, b in enumerate(bars)}
+
+    def adapter(template, lots):
+        class Options(bt.Strategy):
+            exchange = "NFO"
+            interval = "1m"
+            symbols = tuple(frames)
+
+            def init(self):
+                self.rule = replace(template, latch=0)
+                self.held = None
+                self.pending = None
+                self.session = None
+
+            def on_fill(self, fill):
+                if self.pending and self.pending[1] == "enter":
+                    self.held = self.pending[0]
+                    self.rule.accepted(self.held)
+                else:
+                    self.held = None
+                self.pending = None
+
+            def on_bar(self, bar):
+                i = closes[self.now]
+                spot = bars[i]
+                day = spot.at.date()
+                if self.session != day:
+                    self.held = self.pending = None
+                    self.session = day
+                    self.rule = replace(template, latch=0)
+                cutoff = (cutoffs or {}).get(template.name, (cutoffs or {}).get("*"))
+                if cutoff and self.now.hour * 60 + self.now.minute >= cutoff:
+                    if self.held:
+                        symbol = reference.format_symbol(
+                            "NIFTY", expiries[day], self.held.strike, self.held.side
+                        )
+                        self.pending = (self.held, "manual")
+                        self.exit(symbol=symbol, reason="manual")
+                    return
+                proposal = self.rule.decide(bars[starts[day] : i + 1])
+                intent = self.held or proposal
+                if not intent:
+                    return
+                reason = exit_reason(intent, spot) if self.held else "enter"
+                if not reason:
+                    return
+                symbol = reference.format_symbol(
+                    "NIFTY", expiries[day], intent.strike, intent.side
+                )
+                if symbol not in frames:
+                    raise ValueError("unpriced contract")
+                self.pending = (intent, reason)
+                requests[template.name, self.now] = (intent, reason)
+                if self.held:
+                    self.exit(symbol=symbol)
+                else:
+                    self.buy(lots=lots, symbol=symbol)
+
+        Options.__name__ = template.name
+        return Options
+
+    return adapter, frames, requests, closes, starts, expiries

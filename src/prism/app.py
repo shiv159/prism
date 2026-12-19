@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from waitress import serve
 from .demo import run
-from . import native, strategies, terminal
+from . import native, strategies, terminal, allocation
 from .history import Catalog, encode
 
 WEB = Path(__file__).with_name("web")
@@ -56,6 +56,7 @@ class Workspace:
     def __init__(self, root):
         self.root = Path(root) / "sessions"
         self.root.mkdir(parents=True, exist_ok=True)
+        self.comparisons = self.root.parent / "comparisons"
         self.library = strategies.Library(self.root.parent)
         self.catalog = Catalog(self.root.parent)
         self.lock = Lock()
@@ -132,6 +133,7 @@ class Workspace:
             "/research",
             "/profiles",
             "/profiles/run",
+            "/comparisons",
             "/simulation",
             "/datasets/csv",
             "/datasets/parquet",
@@ -163,6 +165,13 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/comparisons":
+                    return reply(
+                        "201 Created",
+                        allocation.compare(
+                            self.comparisons, options, self.library, self.catalog
+                        ),
+                    )
                 if path == "/simulation":
                     try:
                         state = self.desk.command(options)
@@ -231,6 +240,35 @@ class Workspace:
         if path == "/simulation":
             with self.lock:
                 return reply("200 OK", json.dumps(self.desk.history()).encode())
+        if path == "/comparisons":
+            saved = [
+                json.loads(p.read_text(encoding="utf8"))
+                for p in self.comparisons.glob("*/index.json")
+            ]
+            return reply(
+                "200 OK",
+                json.dumps(
+                    sorted(saved, key=lambda x: x["created"], reverse=True)
+                ).encode(),
+            )
+        report = re.fullmatch(r"/comparisons/([a-f0-9]{32})(/download)?", path)
+        if report:
+            directory = self.comparisons / report[1]
+            if not (directory / "result.json").exists():
+                return reply("404 Not Found")
+            if report[2]:
+                return reply(
+                    "200 OK",
+                    (directory / "report.zip").read_bytes(),
+                    "application/zip",
+                    [
+                        (
+                            "Content-Disposition",
+                            f'attachment; filename="allocation-{report[1][:8]}.zip"',
+                        )
+                    ],
+                )
+            return reply("200 OK", (directory / "result.json").read_bytes())
         if path == "/health":
             return reply("200 OK", b'{"mode":"mock","status":"ok"}')
         if path in (
@@ -247,9 +285,15 @@ class Workspace:
             "/playback.js",
             "/terminal",
             "/terminal.js",
+            "/portfolio",
+            "/portfolio.js",
+            "/portfolio.css",
             "/terminal.css",
         ):
             name, mime = {
+                "/portfolio": ("portfolio.html", "text/html"),
+                "/portfolio.js": ("portfolio.js", "text/javascript"),
+                "/portfolio.css": ("portfolio.css", "text/css"),
                 "/terminal": ("terminal.html", "text/html"),
                 "/terminal.js": ("terminal.js", "text/javascript"),
                 "/terminal.css": ("terminal.css", "text/css"),
