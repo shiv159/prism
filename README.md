@@ -32,4 +32,3 @@ The shadow JSON records hypothetical RMS actions against matching fixture contra
 - M5–M6 cover offline mapping, fault fixtures, local restore and CI only. Server recovery, sandbox sessions, OCI services, backups and rollout remain unverified. No workflow deploys or trades.
 
 See the [implementation plan](docs/plans/2026-12-19-1611-feat-prism-contract-validation-plan.md).
-

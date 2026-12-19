@@ -1,4 +1,5 @@
 """One session of closed, start-labelled minute bars in IST."""
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time
 from math import isfinite
@@ -14,11 +15,23 @@ class Bar:
     vix: float
 
     def __post_init__(self):
-        if self.at.utcoffset() != timedelta(hours=5, minutes=30) or self.at.second or self.at.microsecond:
+        if (
+            self.at.utcoffset() != timedelta(hours=5, minutes=30)
+            or self.at.second
+            or self.at.microsecond
+        ):
             raise ValueError("expected whole IST minute")
-        if not all(isfinite(x) and x > 0 for x in (self.open,self.high,self.low,self.close,self.vix)):
+        if not all(
+            isfinite(x) and x > 0
+            for x in (self.open, self.high, self.low, self.close, self.vix)
+        ):
             raise ValueError("invalid quote")
-        if not self.low <= min(self.open,self.close) <= max(self.open,self.close) <= self.high:
+        if (
+            not self.low
+            <= min(self.open, self.close)
+            <= max(self.open, self.close)
+            <= self.high
+        ):
             raise ValueError("invalid OHLC")
 
 
@@ -35,6 +48,7 @@ class Signal:
 
 def option_strike(close, step, direction, offset):
     from decimal import Decimal, ROUND_HALF_UP, ROUND_HALF_DOWN
+
     if direction not in (-1, 1) or step <= 0:
         raise ValueError("invalid contract")
     rounding = ROUND_HALF_UP if direction == 1 else ROUND_HALF_DOWN
@@ -61,22 +75,30 @@ class Orb:
             self.latch = 0
             return None
         direction = 1 if bar.close > high else -1
-        if (self.latch == direction or not 10 <= bar.vix <= 30
-                or not time(9,30) <= at.time() < time(14)
-                or direction * (bar.close - bars[-5].open) <= 0):
+        if (
+            self.latch == direction
+            or not 10 <= bar.vix <= 30
+            or not time(9, 30) <= at.time() < time(14)
+            or direction * (bar.close - bars[-5].open) <= 0
+        ):
             return None
         stop = low if direction == 1 else high
-        return Signal(self.name, at, direction, stop,
-                      bar.close + self.rr * (bar.close - stop),
-                      option_strike(bar.close,self.step,direction,self.offset),
-                      "CE" if direction == 1 else "PE")
+        return Signal(
+            self.name,
+            at,
+            direction,
+            stop,
+            bar.close + self.rr * (bar.close - stop),
+            option_strike(bar.close, self.step, direction, self.offset),
+            "CE" if direction == 1 else "PE",
+        )
 
     def accepted(self, signal):
         self.latch = signal.direction
 
 
 def exit_reason(signal, bar):
-    if bar.at.time() >= time(15,4):
+    if bar.at.time() >= time(15, 4):
         return "scheduled"
     adverse = bar.low if signal.direction == 1 else bar.high
     if signal.direction * (adverse - signal.stop) <= 0:
@@ -84,4 +106,3 @@ def exit_reason(signal, bar):
     if signal.direction * (bar.close - signal.target) >= 0:
         return "target"
     return None
-
