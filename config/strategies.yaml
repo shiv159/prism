@@ -1,10 +1,26 @@
+# PRISM Option 2 configuration (Gate 1: HOLD — sandbox only)
 mode_expected: sandbox
-account: {capital: 100000}
+account:
+  capital: 100000
 execution:
   brokerage_per_order: 20
-  min_sl_buffer_opt_rs: 1.5
-  min_sl_buffer_fut_rs: 2
-  fut_points: {NIFTY: 1, BANKNIFTY: 2.5}
+  slippage_ticks: 2
+  exit_at: "15:05"
+  square_off_cutoff: "15:10"
+  rest_timeout_seconds: 5.0
 strategies:
-  - {id: alpha, mode: shadow}
-  - {id: beta, mode: shadow}
+  - id: orb_signal_test
+    kind: signal
+    mode: shadow
+    live_enabled: false
+    underlying: NIFTY
+    exchange: NFO
+    strike_step: 50
+    strike_offset: 0
+    lot_size: 65
+  - id: orb_batch_test
+    kind: batch
+    mode: shadow
+    live_enabled: false
+    underlying: NIFTY
+    exchange: NFO

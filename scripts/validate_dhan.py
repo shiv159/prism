@@ -17,8 +17,8 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
 import httpx
 
 from prism.credentials import CredentialError, DhanCreds, credentials_status, load_dhan
+from prism.data import dhan_manifest
 from prism.data.downloader import MAX_GATE1_REQUESTS, run_probe, store_raw_duckdb
-import probe_dhan
 
 
 def _data_dir() -> Path:
@@ -100,14 +100,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"external_dir_valid": status["external_dir_valid"], "dhan": status["dhan"]}, indent=2))
         return 0 if status["dhan"]["configured"] else 1
 
-    cases = probe_dhan.manifest()[:MAX_GATE1_REQUESTS]
+    cases = dhan_manifest.manifest()[:MAX_GATE1_REQUESTS]
 
     if args.dry_run:
         out_dir = _run_dir("dry-run")
         out_dir.mkdir(parents=True, exist_ok=True)
         planned = []
         for idx, case in enumerate(cases, 1):
-            endpoint, body = probe_dhan.request(case)
+            endpoint, body = dhan_manifest.request(case)
             planned.append({"attempt": idx, "endpoint": endpoint, "params": body})
         report = {"mode": "dry-run", "planned": len(planned), "requests": planned}
         (out_dir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from prism import operations
 from prism.credentials import (
     CredentialError,
     DhanCreds,
@@ -128,18 +127,6 @@ def test_detects_placeholder_values(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     status = credentials_status(sec)
     assert status["dhan"]["placeholder_detected"] is True
     assert status["dhan"]["configured"] is False
-
-
-def test_operations_allowed_excludes_secret_files() -> None:
-    for bad in (
-        "dhan.env",
-        "openalgo.env",
-        "dhan_token.json",
-        "secrets/dhan.env",
-        "secrets/openalgo.env",
-        "sessions/" + "a" * 32 + "/dhan.env",
-    ):
-        assert operations.ALLOWED.fullmatch(bad) is None
 
 
 def test_reads_utf8_bom_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

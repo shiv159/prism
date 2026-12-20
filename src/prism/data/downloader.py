@@ -13,8 +13,8 @@ import duckdb
 import httpx
 
 from prism.credentials import DhanCreds
+from prism.data import dhan_manifest
 from prism.lock import FileLock
-import probe_dhan
 
 ALLOWED_ENDPOINTS = frozenset(
     {
@@ -150,7 +150,7 @@ def run_probe(
     # Validate every route and URL BEFORE opening the ledger or sending any request.
     planned_requests: list[tuple[dict, str, dict]] = []
     for case in cases:
-        endpoint, body = probe_dhan.request(case)
+        endpoint, body = dhan_manifest.request(case)
         if endpoint not in ALLOWED_ENDPOINTS:
             raise ValueError(f"Blocked non-historical endpoint: {endpoint}")
         planned_requests.append((case, endpoint, body))
@@ -237,7 +237,7 @@ def run_probe(
                         raise ValueError("rollingoption side payload is null")
                 else:
                     row = payload
-                probe_dhan.validate(row, is_rolling)
+                dhan_manifest.validate(row, is_rolling)
                 times = _normalize_ts_list(row["timestamp"])
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 stopped_reason = f"schema mismatch: {type(exc).__name__}"
