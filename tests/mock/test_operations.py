@@ -59,3 +59,22 @@ def test_rehearse_paper_and_restore(tmp_path):
     assert row["minutes"] == 375 and row["recovered"] == 1 and row["flat"]
     assert row["paper"] == row["shadow"] > 0
     assert result["real_sandbox_sessions"] == 0 and result["gate"] == "HOLD"
+
+
+def test_ops_missing_paper_book_and_damaged_optimization(tmp_path):
+    from prism.archive import Archive
+    from contextlib import closing
+
+    app = Workspace(tmp_path)
+    session = app.desk.root / ("f" * 32 + ".json")
+    session.write_text(
+        json.dumps({"paper": {"status": "Synced", "confirmed": [{"id": "mock"}]}})
+    )
+    assert app.monitor.status(app)["pending"] == 1
+    store = Archive(tmp_path / "archive")
+    with closing(store.connect()) as db, db:
+        db.execute("CREATE TABLE studies (key TEXT, digest TEXT, payload TEXT)")
+        db.execute("INSERT INTO studies VALUES ('example','bad','{}')")
+    with pytest.raises(ValueError, match="optimization"):
+        app.monitor.backup(app)
+    assert not list((tmp_path / "backups").glob("*.zip"))

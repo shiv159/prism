@@ -119,6 +119,21 @@ def planned(orders):
     return events
 
 
+def sandbox(client):
+    try:
+        reply = client.analyzerstatus()
+    except (TimeoutError, ConnectionError):
+        return False
+    if not isinstance(reply, dict) or reply.get("status") != "success":
+        return False
+    data = reply.get("data")
+    return (
+        isinstance(data, dict)
+        and data.get("analyze_mode") is True
+        and data.get("mode") == "sandbox"
+    )
+
+
 def sync(desk, state, fault=None):
     if fault is None:
         fault = state["paper"].get("armed", "none")
@@ -147,12 +162,7 @@ def sync(desk, state, fault=None):
     ):
         return finish("History mismatch")
     paper["armed"] = "none"
-    check = client.analyzerstatus()
-    if (
-        check.get("status") != "success"
-        or check.get("data", {}).get("analyze_mode") is not True
-        or check["data"].get("mode") != "sandbox"
-    ):
+    if not sandbox(client):
         return finish("Blocked mode")
     events = planned(desk.visible(state)["orders"])
     confirmed = paper["confirmed"]
@@ -187,6 +197,8 @@ def sync(desk, state, fault=None):
             if event != paper["pending"]:
                 return finish("History mismatch")
         else:
+            if not sandbox(client):
+                return finish("Blocked mode")
             paper["pending"] = event
             finish("Unknown")  # persist before the mock request
             client.event = event
@@ -200,7 +212,11 @@ def sync(desk, state, fault=None):
             if (
                 reply.get("status") != "success"
                 or reply.get("run_id") != sid
-                or reply.get("mode", "sandbox") != "sandbox"
+                or (event["action"] == "BUY" and reply.get("mode") != "sandbox")
+                or (
+                    event["action"] == "SELL"
+                    and reply.get("mode", "sandbox") != "sandbox"
+                )
             ):
                 return finish("Unknown")
         snapshot = client.strategyorders(strategy_id=sid, run_id=sid)

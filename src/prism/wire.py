@@ -15,7 +15,7 @@ from websocket._url import get_proxy_info
 from websockets.sync.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from .paper import Fixture
+from .paper import Fixture, sandbox
 from . import streamtrade
 import logging
 
@@ -92,14 +92,7 @@ def probe(sdk):
             raise ValueError(name)
         checks.append(name)
 
-    status = sdk.analyzerstatus()
-    data = status.get("data", {})
-    require(
-        status.get("status") == "success"
-        and data.get("analyze_mode") is True
-        and data.get("mode") == "sandbox",
-        "Analyzer in sandbox",
-    )
+    require(sandbox(sdk), "Analyzer in sandbox")
     start = sdk.strategystart(strategy_id=1, mode="sandbox")
     legs = start.get("legs", [])
     require(
@@ -133,6 +126,8 @@ def probe(sdk):
 
     entry = read(["BUY"])
     require(entry == legs[0].get("broker_order_id"), "Order ID matched")
+    if not sandbox(sdk):
+        raise ValueError("Analyzer changed before stop")
     stop = sdk.strategystop(strategy_id=1)
     require(
         stop.get("status") == "success"

@@ -85,6 +85,14 @@ def restore(backup, destination):
                     ):
                         if sha256(key.encode() + blob).hexdigest() != digest:
                             raise ValueError("Corrupt history batch")
+                    if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='studies'"
+                    ).fetchone():
+                        for key, digest, raw in db.execute(
+                            "SELECT key,digest,payload FROM studies"
+                        ):
+                            if sha256((key + raw).encode()).hexdigest() != digest:
+                                raise ValueError("Corrupt optimization result")
         stage.rename(destination)
         return len(manifest)
 
@@ -187,11 +195,18 @@ class Monitor:
                 try:
                     record = json.loads(path.read_bytes())
                     state = record.get("paper") or {}
-                    pending += int(
-                        bool(state.get("pending"))
-                        or state.get("status") not in (None, "Synced")
-                    )
-                except (ValueError, AttributeError):
+                    mismatch = bool(state.get("pending")) or state.get(
+                        "status"
+                    ) not in (None, "Synced")
+                    if directory == "stream/terminal" and "digest" in record:
+                        mismatch |= record["digest"] != streamtrade.digest(record)
+                    book = path.parent / "paper" / path.name
+                    if book.exists() or state.get("confirmed"):
+                        mismatch |= json.loads(book.read_bytes()) != state.get(
+                            "confirmed", []
+                        )
+                    pending += int(mismatch)
+                except (OSError, ValueError, AttributeError, TypeError):
                     pending += 1
         alert(pending > 0, "Unresolved or unreadable local paper records.")
         backups = sorted(

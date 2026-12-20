@@ -1,4 +1,4 @@
-"""Run pinned options strategies from complete OpenAlgo quote batches."""
+"""Run pinned options and futures strategies from complete OpenAlgo quote batches."""
 
 from datetime import date, datetime, timedelta
 import math
@@ -140,6 +140,68 @@ def digest(state):
     return hashlib.sha256(
         json.dumps(content, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
+
+
+def decision_records(state, requests):
+    """Correlate the last closed spot bar with SDK orders and sandbox receipts."""
+    book = iter(state["paper"]["confirmed"])
+    for i, row in enumerate(state["timeline"]):
+        for order in row["orders"]:
+            owner = order["strategy"]
+            leg = state["config"]["legs"][owner]
+            market = leg.get("market", "NIFTY")
+            symbol = order["symbol"]
+            underlying = state["inputs"][i - 1] if i else {}
+            if isinstance(underlying, list):
+                spot = underlying[4]
+            else:
+                spot = underlying.get("index_close", {}).get(market)
+                if spot is None and market in underlying.get("spots", {}):
+                    spot = underlying["spots"][market][3]
+            option = CHAINS[market].get(symbol)
+            expiry = (
+                EXPIRIES[market]
+                if option
+                else reference.default_tables()
+                .instrument(symbol, "NFO", OPEN.date(), calendar=calendar.Calendar())
+                .expiry
+            )
+            decision_at = OPEN + timedelta(minutes=i)
+            signal = requests.get(market, {}).get((owner, decision_at))
+            reason = order["reason"]
+            if signal and order["filled"] and reason in ("signal", "entry"):
+                reason = signal[1]
+            fields = dict(
+                strategy=leg["profile"]["name"],
+                source=leg["source"],
+                revision=leg["revision"],
+                owner=owner,
+                mode="MOCK",
+                bar_close=decision_at.isoformat(),
+                spot_close=spot,
+                symbol=symbol,
+                underlying=market,
+                expiry=str(expiry),
+                strike=int(option[:-2]) if option else None,
+                side=option[-2:] if option else "FUT",
+                quantity=order["qty"],
+                action=order["side"],
+                reason=reason,
+                status=order["status"],
+                sdk_order_id=order["id"],
+            )
+            confirmed = next(book, None) if order["filled"] else None
+            if confirmed and any(
+                confirmed[k] != fields[k] for k in ("owner", "action", "symbol")
+            ):
+                raise ValueError("Receipt attribution changed")
+            yield dict(
+                fields,
+                decision_id=digest(fields),
+                fill_price=order["price"],
+                filled=order["filled"],
+                paper_order_id=confirmed["broker_order_id"] if confirmed else None,
+            )
 
 
 class Checkpoints(terminal.Desk):
@@ -311,6 +373,7 @@ class Stream:
             return
         record = dict(
             stamp=int(at.timestamp()),
+            index_close={m: self.batch[m]["close"] for m in EXPIRIES},
             spots={m: [self.batch[m][k] for k in FIELDS] for m in self.indices},
             vix=self.batch["INDIAVIX"]["ltp"],
             options={s: self.batch[s]["open"] for s in self.prices},
@@ -365,15 +428,16 @@ class Stream:
         halting = self.halt
         cutoff = {"*": at.hour * 60 + at.minute} if halting else None
         adapters = {}
+        requests = {}
         for m in self.indices:
-            adapters[m] = strategy_inputs(
+            adapters[m], _, requests[m], *_ = strategy_inputs(
                 self.spots[m],
                 {s: frames[s] for s in CHAINS[m]},
                 {OPEN.date(): 0},
                 {OPEN.date(): EXPIRIES[m]},
                 cutoff,
                 market=m,
-            )[0]
+            )
         for symbol in self.futures:
             frame = pd.DataFrame(self.futbars[symbol], index=times, columns=FIELDS)
             frame["volume"] = 10000
@@ -467,6 +531,7 @@ class Stream:
         self.report = dict(
             config=config,
             recovered=info["recovered"],
+            decisions=list(decision_records(self.state, requests)),
             alerts=visible["alerts"],
             risk=dict(
                 exposure=round(

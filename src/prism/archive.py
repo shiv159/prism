@@ -114,7 +114,7 @@ class Archive:
     def connect(self):
         return sqlite3.connect(self.path, timeout=30)
 
-    def fetch(self, market, expiry, days, seed):
+    def fetch(self, market, expiry, days, seed, *, metadata_only=False):
         sessions = [str(d.date()) for d in days]
         key = json.dumps([market, seed, str(expiry), sessions])
         # Serialize check + creation between processes. Roll back only the interrupted batch.
@@ -127,10 +127,15 @@ class Archive:
                 digest, blob = row
                 if sha256(key.encode() + blob).hexdigest() != digest:
                     raise ValueError("Invalid archive digest")
-                frame = pd.read_csv(BytesIO(zlib.decompress(blob)))
-                frame = validate_frame(
-                    frame, sessions=sessions, scale=1 if market == "NIFTY" else 2
+                frame = (
+                    None
+                    if metadata_only
+                    else pd.read_csv(BytesIO(zlib.decompress(blob)))
                 )
+                if frame is not None:
+                    frame = validate_frame(
+                        frame, sessions=sessions, scale=1 if market == "NIFTY" else 2
+                    )
             else:
                 frame = generate(market, days, seed, expiry)
                 blob = zlib.compress(frame.to_csv(index=False).encode(), 1)
@@ -141,7 +146,7 @@ class Archive:
             first=sessions[0],
             last=sessions[-1],
             sessions=len(days),
-            minutes=len(frame),
+            minutes=375 * len(days),
             digest=digest,
             cached=bool(row),
         )

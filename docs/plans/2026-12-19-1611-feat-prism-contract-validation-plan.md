@@ -12,7 +12,7 @@ execution: code
 
 ## Resume here
 
-**Previous verified baseline** — [77d5b5d](https://github.com/shiv159/prism/commit/77d5b5d) on `master`. The local suite passed 141 tests with 16 warnings. [GitHub Actions](https://github.com/shiv159/prism/actions/runs/50539017626) passed on Windows, Linux x64 and Linux ARM64 for that revision. **Gate 1 remains on HOLD.** Continue offline with synthetic data and unmodified OpenAlgo first. No API keys are needed for the next task.
+**Offline checkpoint, 20 December 2026** — [f98cdac](https://github.com/shiv159/prism/commit/f98cdac) passed [GitHub Actions](https://github.com/shiv159/prism/actions/runs/50575626152) on Windows and both Linux architectures. The current tree adds decision exports, mode rechecks and resumable optimizer results. See [measured results](../evidence/offline-operations.md). **Gate 1 remains on HOLD.** Continue with mock data and unmodified OpenAlgo. No credentials are needed for offline work.
 
 ### Completed in mock mode
 
@@ -21,19 +21,22 @@ execution: code
 | M1 | Locked Python 3.12 environment, offline contract probes and cross-platform CI. | [Evidence and unverified assumptions](../evidence/gate-1.md) |
 | M2 | Versioned strategy profiles, configurable entry filters, spot ORB, dynamic CE/PE selection and futures EMA. | [Strategies](http://127.0.0.1:8731/strategies) · [rules](../../src/prism/strategies.py) |
 | M3 | CSV and Parquet catalog, multi-day options replay and mock Dhan SDK intraday and rolling-option imports. Reported strikes are aligned by minute. | [Data](http://127.0.0.1:8731/data) · [adapter](../../src/prism/dhan.py) |
-| M4 | Shared and fixed portfolio comparisons, exports, 2021–2025 synthetic futures and NIFTY options studies, annual walk-forward selection, parameter sensitivity, bootstrap and execution stress. Repeat entries are blocked and one-lot exposure is audited in futures stress runs. | [Portfolio](http://127.0.0.1:8731/portfolio) · [Walk-forward](http://127.0.0.1:8731/walk) · [Stress](http://127.0.0.1:8731/stress) |
-| M5 | Replay terminal, paper order history, lost-acknowledgement recovery, loopback HTTP checks, SDK WebSocket subscriptions, reconnect and stale-feed tests. Received quote batches drive one to four pinned NIFTY options legs in a shared paper account. | [Terminal](http://127.0.0.1:8731/terminal) · [feed](../../src/prism/wire.py) · [execution](../../src/prism/streamtrade.py) · [paper fixture](../../src/prism/paper.py) |
-| M6 | Local startup, restore checks, private service templates and CI smoke checks. | [Installation guide](../../deploy/README.md) |
+| M4 | Shared and fixed portfolio comparisons, exports, 2021–2025 synthetic futures and options studies for NIFTY and BANKNIFTY, annual walk-forward selection, parameter sensitivity, bootstrap and execution stress. Repeat entries are blocked and one-lot exposure is audited in futures stress runs. | [Portfolio](http://127.0.0.1:8731/portfolio) · [Walk-forward](http://127.0.0.1:8731/walk) · [Stress](http://127.0.0.1:8731/stress) |
+| M5 | Replay terminal, paper order history, lost-acknowledgement recovery, loopback HTTP checks, SDK WebSocket subscriptions, reconnect and stale-feed tests. Received quotes drive up to four pinned NIFTY and BANKNIFTY options or futures strategies in a shared paper account. Export the decision log to inspect each order. | [Terminal](http://127.0.0.1:8731/terminal) · [feed](../../src/prism/wire.py) · [execution](../../src/prism/streamtrade.py) · [paper fixture](../../src/prism/paper.py) |
+| M6 | Local monitoring, scheduled checks, verified backup, mock upgrade and rollback rehearsals. | [Operations](http://127.0.0.1:8731/ops) · [Installation guide](../../deploy/README.md) |
 
 ### Streaming checkpoint
 
 - [x] Connect enabled ATM and OTM legs to the same complete quote batches with OpenAlgo shared capital, entry and loss gates. Pin strategy revisions and preserve per-owner quantities, including shared contracts.
 - [x] Save input history and paper state on completed minutes. Restore paused after validating the ledger and reconciling mock orders. Ambiguous orders remain on hold. Legacy sessions cannot resume. See [recovery tests](../../tests/mock/test_stream_recovery.py).
 
-### Next offline work in priority order
+### Offline results and remaining performance work
 
-1. [ ] **Expand historical coverage and research checks.** The mock Dhan import covers March 2026 NIFTY only. The five-year studies use separately generated data. Add resumable fixture batches, expiry-boundary and missing-strike cases, warm-up and prefix checks, and M4 runtime and memory measurements. Record actual results against the targets below.
-2. [ ] **Prepare operations offline.** Rehearse monitoring, alerts, backup restoration and rollback with fixtures. Keep OCI provisioning and service changes separate until authorized.
+- [x] Import 2021–2025 synthetic Dhan data for both indices. Verify expiry transitions, incomplete strikes, interruption recovery and contention. Materialize the four research relations in DuckDB. Walk-forward studies use the same validated batches.
+- [x] Validate 50 shortened replays and a 3,750-bar warm-up on the fixture. Rehearse shared exposure and restart across options and futures.
+- [x] Rehearse alerts, holiday checks, backups, temporary restore, failed canary and rollback. Compare ten shadow sessions and five paper sessions in isolation.
+- [x] Measure M4 on Windows with a five-year run and a time-limited 200-setting sweep. Peak memory passed for the measured workload.
+- [ ] **Next — fresh execution speed.** The five-year replay took 63.214 s against 5 s. The sweep exhausted the 45 s budget after two of 266 batches. Do not count cached reports as fresh execution. Profile the native event path, preserve the dated instruments and identical fills, then rerun the benchmark. The full 200-setting sweep and its total peak memory are unverified.
 
 ### External validation still required
 
@@ -46,7 +49,7 @@ execution: code
 From the repository root run `git status -sb`, `uv sync --frozen --python 3.12`, then `./start.ps1` in PowerShell. Use the [README](../../README.md) for Linux and storage details.
 
 1. On Data, import 9–11 March 2026. Expect 1,125 minutes. Open the selected dataset in the options backtester.
-2. On Terminal, disconnect any quotes-only feed and choose **Stream & trade**. Use the default ATM leg and add OTM. Check the two 65-unit calls at 09:35 IST. Select **Save & suspend**, restart the app, **Restore paused**, verify both order IDs and **Flatten stream**, verify zero open positions and disconnect. The separate replay halt button does not close the stream.
+2. On Terminal, disconnect any quotes-only feed, add OTM to the default ATM leg and choose **Stream & trade**. Check the two 65-unit calls at 09:35 IST. Select **Save & suspend**, restart the app, **Restore paused**, verify both order IDs and **Flatten stream**, verify zero open positions and disconnect. The separate replay halt button does not close the stream.
 3. Run `uv run --frozen pytest -q tests/mock/test_stream.py tests/mock/test_stream_recovery.py tests/mock/test_wire.py tests/mock/test_terminal.py` and then `uv run --frozen pytest -q`. Update this checkpoint after the next milestone.
 
 ## Goal Capsule

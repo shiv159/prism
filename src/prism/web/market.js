@@ -72,6 +72,14 @@
       const risk=s.risk
       get('streamRisk').textContent=risk?'Gross exposure ₹'+risk.exposure.toLocaleString('en-IN')+' · Margin ₹'+risk.margin.toLocaleString('en-IN')+' · Available ₹'+risk.cash.toLocaleString('en-IN')+' · Risk P&L ₹'+risk.pnl.toLocaleString('en-IN')+' · Entries '+risk.entries+'/'+s.config.limit:''
       get('streamAlert').textContent=[...(s.alerts||[]).map(a=>a.at+' '+a.name),...(s.rejected||[]).map(o=>o.at+' '+o.strategy+' '+o.reason)].slice(-4).join(' · ')
+      get('auditStream').disabled=!s.decisions?.length
+      get('auditStream').onclick=()=>{
+        const a=document.createElement('a')
+        a.href=URL.createObjectURL(new Blob([JSON.stringify({id:s.id,config:s.config,decisions:s.decisions},null,2)],{type:'application/json'}))
+        a.download='mock-decisions-'+s.id+'.json'
+        a.click()
+        setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+      }
       const table=get('streamOrders')
       table.replaceChildren()
       for(const row of [['Time','Leg','Paper order','Side','Contract','Qty','Fill ₹'],...s.orders.map(o=>[o.placed_at,o.owner,o.broker_order_id,o.action,o.symbol,o.filled_qty,o.avg_fill_price])]){

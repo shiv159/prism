@@ -224,11 +224,16 @@ class Workspace:
                         ),
                     )
                 if path == "/market":
+                    try:
+                        snapshot = self.market.command(options)
+                    except ValueError:
+                        self.monitor.event("feed command blocked")
+                        raise
+                    self.monitor.event(
+                        "feed " + options["action"], state=snapshot["state"]
+                    )
                     return reply(
-                        "200 OK",
-                        json.dumps(
-                            self.market.command(options), allow_nan=False
-                        ).encode(),
+                        "200 OK", json.dumps(snapshot, allow_nan=False).encode()
                     )
                 if path == "/simulation":
                     try:

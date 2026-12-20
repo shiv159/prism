@@ -79,3 +79,23 @@ def test_mode_guard():
 
     with pytest.raises(ValueError, match="Analyzer"):
         probe(WrongMode())
+
+
+def test_analyzer_drift_blocks_stop(tmp_path):
+    from prism.paper import Fixture
+
+    class ChangedMode(Fixture):
+        def analyzerstatus(self):
+            if self.book:
+                return {"status": "success", "data": None}
+            return super().analyzerstatus()
+
+        def strategystop(self, **kwargs):
+            pytest.fail("Do not dispatch after analyzer drift")
+
+    client = ChangedMode(tmp_path / "orders.json", "none")
+    client.event = dict(
+        run_id=1, action="BUY", symbol="NIFTY10MAR2622000CE", qty=65, avg_fill_price=105
+    )
+    with pytest.raises(ValueError, match="changed before stop"):
+        probe(client)

@@ -23,6 +23,7 @@ function table(id, headings, rows){
 }
 function showWalk(r){
   el('market').value=r.market||'NIFTY'
+  if(r.batches)el('info').textContent='Training ends before each test year. '+r.batches.filter(x=>x.reused_result).length+' of '+r.batches.length+' expiry results reused from verified inputs.'
   const baseline=r.folds.reduce((n,f)=>n+f.baseline,0)
   el('label').textContent=el('market').value+' · Held-out years · '+r.mode+' · Seed '+r.seed
   el('stats').replaceChildren()

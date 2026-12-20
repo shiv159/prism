@@ -126,6 +126,7 @@ def test_recovery_parity(tmp_path, quotes, monkeypatch):
 
     assert fills(elapsed["orders"]) == fills(run.desk.visible(run.state)["orders"])
     assert run.report["orders"] == expected.report["orders"]
+    assert run.report["decisions"] == expected.report["decisions"]
     path = run.desk.root / "paper" / (key + ".json")
     path.write_text("[]")
     with pytest.raises(ValueError):
@@ -203,5 +204,10 @@ def test_mixed_index_futures_recovery(tmp_path):
     for msg in st.packets(source[21], int(time.time() * 1000), resumed.universe):
         resumed.accept(msg)
     assert resumed.report["status"] == "Closed"
+    audit = resumed.report["decisions"]
+    assert len(audit) == len({row["decision_id"] for row in audit}) == 6
+    assert all(
+        row["paper_order_id"] and row["spot_close"] and row["expiry"] for row in audit
+    )
     assert resumed.report["risk"]["exposure"] == 0
     assert not resumed.report["positions"]

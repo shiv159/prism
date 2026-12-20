@@ -90,8 +90,8 @@ The shadow JSON records hypothetical RMS actions against matching fixture contra
 ## Remaining validation
 
 - M1 requires provider observations, independent exchange evidence and isolated server qualification. See [Gate 1](docs/evidence/gate-1.md).
-- M2–M4 are provisional. Full filters, real futures and margin behavior, historical reconstruction, risk controls, performance benchmarks and strategy promotion remain open. Missing quotes stop the demo.
-- M5–M6 cover offline mapping, fault fixtures, local restore and CI only. Server recovery, sandbox sessions, OCI services, backups and rollout remain unverified. No workflow deploys or trades.
+- M2–M4 are provisional. Provider data, real margin behavior, independent calendar checks, speed targets and promotion remain open. Missing quotes stop the demo.
+- M5–M6 include simulated order recovery, local backup verification and an isolated rollback rehearsal. Actual RMS recovery, provider sessions and OCI rollout remain unverified. No workflow deploys or trades.
 
 See the [implementation plan](docs/plans/2026-12-19-1611-feat-prism-contract-validation-plan.md).
 
@@ -105,7 +105,7 @@ The same EMA 10/40 strategy runs on 15-minute bars with ₹1,000,000 starting eq
 
 ### Multi-year options and walk-forward testing
 
-Open [Options walk-forward](http://127.0.0.1:8731/walk). Choose two to five years in 2021–2025, a seed and the training window. Allow several minutes for five years. The study runs locally using synthetic NIFTY prices, VIX and ten option streams per expiry. Only complete SDK sessions from 09:15 to 15:30 IST are used. The report lists excluded dates. Calendar dates and hours have no independent verification.
+Open [Options walk-forward](http://127.0.0.1:8731/walk). Choose two to five years in 2021–2025, a seed and the training window. Allow several minutes for five years. The study runs locally using synthetic NIFTY or BANKNIFTY prices, VIX and ten option streams per expiry. Only complete SDK sessions from 09:15 to 15:30 IST are used. The report lists excluded dates. Calendar dates and hours have no independent verification.
 
 The existing opening-range strategy chooses CE or PE and a strike from closed spot bars. OpenAlgo supplies expiries, contract terms, execution, costs and the optimizer. Each expiry and year boundary starts a fresh ₹100,000 simulation with one lot, flat ₹20 brokerage and one tick of slippage. Net results are additive across windows. Cumulative losses can exceed a single window budget. These fixtures test mechanics only.
 
@@ -131,14 +131,35 @@ No user credentials, remote hosts or broker routes are accepted. The HTTP probe 
 
 ### Streaming paper execution and mock Dhan history
 
-Open the [Terminal](http://127.0.0.1:8731/terminal) while disconnected. Choose one to four distinct NIFTY options legs using the built-in ATM and OTM choices or enabled [saved strategies](http://127.0.0.1:8731/strategies). Set shared capital, daily loss and entry limits. Select **Stream & trade**. The default remains one ATM lot with ₹20,000 capital, a ₹1,000 loss gate and four entries. The stream uses the accelerated 10 March 2026 mock session and one tick of slippage. Saved lots, reward/risk, filters and leg limits apply. Profile edits after launch affect new sessions only. The replay controls are independent.
+Open the [Terminal](http://127.0.0.1:8731/terminal) while disconnected. Choose one to four distinct NIFTY or BANKNIFTY legs using the built-in ATM, OTM and futures choices or enabled [saved strategies](http://127.0.0.1:8731/strategies). Set shared capital, daily loss and entry limits. Select **Stream & trade**. The default remains one ATM lot with ₹20,000 capital, a ₹1,000 loss gate and four entries. The stream uses the accelerated 10 March 2026 mock session and one tick of slippage. Saved lots, reward/risk, filters and leg limits apply. Profile edits after launch affect new sessions only. The replay controls are independent.
 
 **Save & suspend** disconnects the feed while preserving paper exposure. Closing the browser alone leaves the server running. After suspension or an app restart, choose an unfinished stream and **Restore paused**. Verify the pinned profiles, holdings and order IDs before selecting **Resume ticks**. **Flatten stream** requests a simulated exit on the next complete batch. Confirm zero open positions and disconnect. The stream also ends when flat after its entry cap or the last supported entry window.
 
 Each completed minute is saved locally with its input bars, profile revisions and ledger. Recovery checks the snapshot checksum, contiguous input times, replayed orders and positions, then reconciles paper ownership against the separate fixture book. An unresolved pending order holds recovery. Do not edit the files or start another run to repair a held order. Legacy streams without these checkpoints cannot resume.
 
-The OpenAlgo quote callback needs three indices and ten dated option contracts for the same synthetic minute and delivery timestamp. Incomplete, duplicate, out-of-sequence and stale batches cannot advance the strategy. Each step uses OpenAlgo backtesting on the received prefix, including costs, one-tick slippage and risk gates. This repeats computation as the prefix grows. Prior fills must remain unchanged. The SDK can revise fee estimates after closing a trade. The local paper fixture reconciles visible fills under the stream/terminal data directory. Recovery always starts paused.
+The OpenAlgo quote callback needs three indices, ten dated option contracts per selected options market, and each selected futures contract for the same synthetic minute and delivery timestamp. Incomplete, duplicate, out-of-sequence and stale batches cannot advance the strategy. Each step uses OpenAlgo backtesting on the received prefix, including costs, one-tick slippage and risk gates. This repeats computation as the prefix grows. Prior fills must remain unchanged. The SDK can revise fee estimates after closing a trade. The local paper fixture reconciles visible fills under the stream/terminal data directory. Recovery always starts paused.
 
-On the [Data page](http://127.0.0.1:8731/data), choose a March 2026 date range and **Import mock history**. Dhan SDK intraday and expired-options request builders call a local synthetic transport. NIFTY, a placeholder VIX identifier and rolling ATM offsets from −3 through +3 supply spot, VIX and option opens. The importer aligns timestamps, pivots by reported strike, validates complete sessions, and saves the ten fixed option series for backtesting. OpenAlgo supplies the session and expiry calendar. The stream producer uses the same mock adapter with its own fixed date. Imported files do not change the stream.
+On the [Data page](http://127.0.0.1:8731/data), choose a March 2026 date range and **Import mock history**. Dhan SDK intraday and expired-options request builders call a local synthetic transport. NIFTY, a placeholder VIX identifier and rolling ATM offsets from −3 through +3 supply spot, VIX and option opens. The importer aligns timestamps, pivots by reported strike, validates complete sessions, and saves the ten fixed option series for backtesting. OpenAlgo supplies the session and expiry calendar. The stream uses the same mock adapter for options on its fixed session date. Futures add a separate 3,750-minute warm-up before the session. Imported files do not change the stream.
 
 No provider access, real response schema, exchange entitlement, broker fills or live execution are validated here.
+
+
+### Resumable archive, decision records and operations
+
+On [Data](http://127.0.0.1:8731/data), select an index, year range within 2021–2025 and seed. **Build or verify archive** saves each expiry window in a separate transaction. Repeat the request after interruption. The March replay catalog remains separate. [Walk-forward](http://127.0.0.1:8731/walk) reads the same archive and reuses validated per-window OpenAlgo results when the input digest, selected parameters, model code and dependency versions match. Cache hits are reported separately. The benchmark always executes the SDK.
+
+[Terminal](http://127.0.0.1:8731/terminal) reports per-owner exposure, shared margin, available cash, rejections and risk events. **Export decision log** saves the visible paper account configuration and decision records, including the previous spot close, order reason, SDK and paper references. A rejection does not have a filled paper receipt. The simulated futures and options price processes are independent.
+
+[Operations](http://127.0.0.1:8731/ops) shows local alerts, unresolved paper sessions, mock rehearsal results and the latest benchmark. **Back up and verify** requires a disconnected feed and an idle workspace. The application copies known session, catalog, strategy, study and cache files into a local ZIP and checks a temporary restore. It excludes credentials, virtual environments, event logs and regenerable analytics databases. Treat the archive as private. See [operations and recovery](deploy/README.md).
+
+Run from the repo root with the same PRISM_DATA_DIR as your app.
+
+```powershell
+uv run --frozen python -m src.prism.warehouse --market NIFTY
+uv run --frozen python -m src.prism.warehouse --market BANKNIFTY
+uv run --frozen python -m src.prism.rehearsal
+uv run --frozen python -m src.prism.benchmark
+uv run --frozen python scripts/rehearse_release.py
+```
+
+The warehouse writes DuckDB spot, rolling, per-strike and request-hash relations in the archive directory. The rehearsal compares ten synthetic shadow sessions with five local paper sessions and performs restore checks. The benchmark records peak process memory, a five-year single replay and a 200-setting sweep. By default it stops the sweep after the first completed batch over the time budget. Use `--full-grid` to continue the entire grid regardless of elapsed time. Release rehearsal needs the current Git commit and its parent. It uses a temporary directory and an ephemeral local port. None of these steps qualifies an external sandbox.

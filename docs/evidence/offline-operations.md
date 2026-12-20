@@ -1,0 +1,18 @@
+# Offline acceptance evidence · 20 December 2026
+
+**HOLD.** No Dhan service, external OpenAlgo server, broker account or OCI host was used. Counts below describe synthetic fixtures. OpenAlgo 2.4.1, Python 3.12.16, Windows 11 x64, AMD Ryzen 7 7435HS, 8 cores and 16 logical processors.
+
+| Check | Expected | Observation | Verdict and follow-up |
+|---|---|---|---|
+| M2 · shortened inputs | Same fills before each cutoff | 50 seeded intraday cuts matched order time, contract, side, units and price. A BANKNIFTY fixture compared the final day after 3,750 prior minutes with its longer expiry window. | Passed on the fixture. Independent historical indicator parity remains open. |
+| M3 · archive | Complete minutes and distinct expiry partitions | Seed 42, 2021–2025. Each index has 462,375 minutes over 1,233 regular sessions. Seven irregular sessions were excluded. NIFTY has 266 batches and BANKNIFTY has 221. Each DuckDB archive contains 6,473,250 synthetic rolling quotes. | Passed. Source dates remain unverified. A dated fixture contract is pinned to prevent SDK prefix-dependent symbol changes. Real as-of expiry handling still needs evidence. |
+| M3 · interruption | Preserve prior batches, reject missing strikes and damaged records | Interrupted imports resume. Concurrent requests for the same batch cause one creation. Missing ATM or changed bytes raise errors. | Passed on local fixtures. SDK request builders only contact the in-process mock. |
+| M4 · one strategy | ≤5 s | NIFTY ATM ORB, 1 lot, 2R, seed 42, 266 cached **input** batches, 2,955 SDK trades in 63.214 s. | Failed. Actual order processing was rerun. |
+| M4 · sweep | All 200 settings over five years within 45 s | One worker, two offsets and 100 reward levels. At 45.312 s only 2 batches covering 3,750 minutes had completed. | Failed and incomplete. Use the full-grid switch to measure total elapsed time. |
+| M4 · peak RSS | ≤4 GB on Windows | 129,687,552 bytes for the measured process including the truncated sweep. | Passed for that workload. Full sweep and OCI memory are unmeasured. |
+| M5 · local feed | Independent owners, exact quantities, flat after exit | The browser restored a BANKNIFTY monthly call and future, each 30 units. The two exits matched their original paper entries, with zero residual exposure and margin. | Passed locally. This does not establish native RMS behavior. |
+| M5 · order audit | Unique decision IDs with prior spot and correlation references | Browser export contained four IDs for two NIFTY entries and two manual exits. Rechecking mode before each action blocks a changed analyzer. | Passed in mock mode. |
+| M6 · desk rehearsal | Ten complete shadow sessions, five isolated mock paper comparisons | 72 shadow actions, 36 matched paper fills, five recovered acknowledgements, all five paper sessions flat. Restored 20 fixture files. | Passed in mock mode. Zero external sandbox sessions. |
+| M6 · operations | Recover files and prior revision after a failed check | Browser snapshot verified 163 local files. The isolated canary failed as designed and the prior revision reopened the same run. Ubuntu under WSL verified the user units and schedules. | Local drills passed. OCI access controls, reboot, delivery and off-host backups remain unverified. |
+
+The [implementation plan](../plans/2026-12-19-1611-feat-prism-contract-validation-plan.md#resume-here) tracks unfinished work. Reproduction commands are in the [README](../../README.md). Private output files include `benchmark.json`, `rehearsal.json`, `operations.jsonl` and the archive directory under PRISM_DATA_DIR. Raw account data and credentials must stay outside Git.

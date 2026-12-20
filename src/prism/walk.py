@@ -1,6 +1,9 @@
 """Expiry-local OpenAlgo grids for synthetic dynamic NIFTY options."""
 
 from .archive import Archive, windows
+from contextlib import closing
+from hashlib import sha256
+from importlib.metadata import version
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -74,6 +77,79 @@ def choose(history, mode):
     return max(GRID, key=lambda pair: sum(row[pair] for row in training))
 
 
+def engine_key():
+    key = sha256()
+    for name in ("openalgo", "numpy", "pandas"):
+        key.update(version(name).encode())
+    for name in ("walk", "replay", "core", "strategies", "archive", "dhan", "history"):
+        key.update(Path(__file__).with_name(name + ".py").read_bytes())
+    return key.hexdigest()
+
+
+def evaluate(archive, market, expiry, days, seed, winner, engine):
+    # Check the original compressed bytes before trusting cached SDK results.
+    frame, batch = archive.fetch(market, expiry, days, seed, metadata_only=True)
+    key = json.dumps([engine, batch["digest"], winner])
+    with closing(archive.connect()) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS studies (key TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT NOT NULL)"
+        )
+        row = db.execute(
+            "SELECT digest,payload FROM studies WHERE key=?", (key,)
+        ).fetchone()
+        batch["reused_result"] = bool(row)
+        if row:
+            checksum, raw = row
+            if sha256((key + raw).encode()).hexdigest() != checksum:
+                raise ValueError("Study checksum mismatch")
+            return batch, json.loads(raw)
+    if frame is None:
+        frame, loaded = archive.fetch(market, expiry, days, seed)
+        if loaded["digest"] != batch["digest"]:
+            raise ValueError("Batch changed")
+    model, args = inputs(market, expiry, days, frame)
+    grid = bt.optimize(
+        model,
+        **args,
+        workers=1,
+        objective="net_profit",
+        distance=[0, 1],
+        reward=[1, 2, 3],
+    )
+    scores = []
+    ledger = None
+    for row in grid.table.itertuples():
+        pair = (row.distance, row.reward)
+        scores.append([*pair, round(row.net_profit * 100), row.trades])
+        if pair == winner:
+            trades = grid.select(distance=pair[0], reward=pair[1]).trades
+            if (
+                len(trades) != row.trades
+                or abs(trades.net_pnl_rupees.sum() - row.net_profit) > 0.01
+            ):
+                raise RuntimeError("Optimizer and selected ledger disagree")
+            for t in trades.itertuples():
+                if (
+                    t.entry_time.date() != t.exit_time.date()
+                    or t.exit_time.date() > expiry
+                    or t.entry_time.year != days[0].year
+                ):
+                    raise RuntimeError("Unexpected holding period")
+            ledger = trades.assign(
+                distance=pair[0], reward=pair[1], expiry=str(expiry)
+            ).to_csv(index=False, lineterminator="\n")
+    if sorted((s[0], s[1]) for s in scores) != GRID or winner and ledger is None:
+        raise RuntimeError("Incomplete optimization grid")
+    result = dict(scores=scores, ledger=ledger)
+    raw = json.dumps(result, allow_nan=False)
+    with closing(archive.connect()) as db, db:
+        db.execute(
+            "INSERT OR IGNORE INTO studies VALUES(?,?,?)",
+            (key, sha256((key + raw).encode()).hexdigest(), raw),
+        )
+    return batch, result
+
+
 def study(root, options):
     if not isinstance(options, dict):
         raise ValueError
@@ -99,6 +175,7 @@ def study(root, options):
     index = dict(options, id=key, created=datetime.now(timezone.utc).isoformat())
     archive = Archive(root.parent / "archive")
     batches = []
+    engine = engine_key()
     history = []
     rows = []
     ledgers = []
@@ -111,41 +188,16 @@ def study(root, options):
         total = dict.fromkeys(GRID, 0)
         counts = dict.fromkeys(GRID, 0)
         for expiry, days in groups.items():
-            frame, batch = archive.fetch(market, expiry, days, seed)
-            batches.append(batch)
-            model, args = inputs(market, expiry, days, frame)
-            grid = bt.optimize(
-                model,
-                **args,
-                workers=1,
-                objective="net_profit",
-                distance=[0, 1],
-                reward=[1, 2, 3],
+            batch, outcome = evaluate(
+                archive, market, expiry, days, seed, winner, engine
             )
-            for row in grid.table.itertuples():
-                pair = (row.distance, row.reward)
-                total[pair] += round(row.net_profit * 100)
-                counts[pair] += row.trades
-                if pair == winner:
-                    result = grid.select(distance=pair[0], reward=pair[1])
-                    trades = result.trades
-                    if (
-                        len(trades) != row.trades
-                        or abs(trades.net_pnl_rupees.sum() - row.net_profit) > 0.01
-                    ):
-                        raise RuntimeError("Optimizer and selected ledger disagree")
-                    for t in trades.itertuples():
-                        if (
-                            t.entry_time.date() != t.exit_time.date()
-                            or t.exit_time.date() > expiry
-                            or t.entry_time.year != year
-                        ):
-                            raise RuntimeError("Unexpected holding period")
-                    ledgers.append(
-                        trades.assign(
-                            distance=pair[0], reward=pair[1], expiry=str(expiry)
-                        )
-                    )
+            batches.append(batch)
+            for distance, reward, net, trades in outcome["scores"]:
+                total[distance, reward] += net
+                counts[distance, reward] += trades
+            if winner:
+                ledger = outcome["ledger"]
+                ledgers.append(ledger.partition("\n")[2] if ledgers else ledger)
         history.append(total)
         for pair in GRID:
             rows.append(
@@ -178,6 +230,7 @@ def study(root, options):
         grid=rows,
         skipped=skipped,
         oos=round(sum(f["net"] for f in folds), 2),
+        engine_digest=engine,
         batches=batches,
         source=f"Mock Dhan {market} ORB · one lot · INR 100000 per expiry window",
     )
@@ -190,9 +243,7 @@ def study(root, options):
             archive.writestr("result.json", raw)
             archive.writestr("sensitivity.csv", pd.DataFrame(rows).to_csv(index=False))
             archive.writestr("folds.csv", pd.DataFrame(folds).to_csv(index=False))
-            archive.writestr(
-                "out-of-sample.csv", pd.concat(ledgers).to_csv(index=False)
-            )
+            archive.writestr("out-of-sample.csv", "".join(ledgers))
         (folder / "index.json").write_text(json.dumps(index), encoding="utf8")
         (folder / "result.json").write_bytes(raw)
         folder.rename(root / key)

@@ -119,6 +119,15 @@ def test_option_walk_forward(tmp_path, monkeypatch):
     result = json.loads(body)
     assert len(result["grid"]) == 18
     assert len(result["folds"]) == 2
+
+    def unexpected(*a, **kw):
+        raise AssertionError("Repeated an already verified SDK run")
+
+    monkeypatch.setattr(walk.bt, "optimize", unexpected)
+    repeated = json.loads(call(app, "/walks", args)[1])
+    assert all(x["reused_result"] for x in repeated["batches"])
+    assert repeated["folds"] == result["folds"]
+    assert repeated["grid"] == result["grid"]
     for fold in result["folds"]:
         assert fold["train_to"] < fold["test"]
         scores = {
