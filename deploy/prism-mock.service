@@ -6,7 +6,7 @@ After=local-fs.target
 Type=simple
 WorkingDirectory=%h/prism
 Environment=PRISM_DATA_DIR=%h/.local/share/prism
-ExecStart=%h/prism/.venv/bin/python -m src.prism.app
+ExecStart=/usr/bin/env %h/prism/.venv/bin/python -m src.prism.app
 Restart=on-failure
 RestartSec=10
 UMask=0077

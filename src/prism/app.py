@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from . import longrun, walk, wire, dhan
+from . import longrun, walk, wire, dhan, archive, operations
 from uuid import uuid4
 from tempfile import TemporaryDirectory
 
@@ -61,6 +61,8 @@ class Workspace:
         self.library = strategies.Library(self.root.parent)
         self.catalog = Catalog(self.root.parent)
         self.lock = Lock()
+        self.ops_lock = Lock()
+        self.monitor = operations.Monitor(self.root.parent)
         self.study_lock = Lock()
         self.walks = self.root.parent / "walks"
         self.studies = self.root.parent / "studies"
@@ -141,6 +143,8 @@ class Workspace:
             "/comparisons",
             "/walks",
             "/studies",
+            "/ops/backup",
+            "/archive",
             "/dhan",
             "/market",
             "/simulation",
@@ -155,9 +159,15 @@ class Workspace:
                 else "application/json"
             ):
                 return reply("403 Forbidden")
-            lock = self.study_lock if path in ("/studies", "/walks") else self.lock
+            lock = (
+                self.study_lock
+                if path in ("/studies", "/walks", "/archive")
+                else self.lock
+            )
             if path == "/market":
                 lock = self.market.control
+            if path == "/ops/backup":
+                lock = self.ops_lock
             if not lock.acquire(False):
                 return reply("409 Conflict")
             try:
@@ -177,6 +187,19 @@ class Workspace:
                 if not 0 < length <= 1024:
                     return reply("400 Bad Request")
                 options = json.loads(env["wsgi.input"].read(length))
+                if path == "/ops/backup":
+                    if options != {}:
+                        raise ValueError
+                    try:
+                        result = self.monitor.backup(self)
+                    except BlockingIOError:
+                        return reply("409 Conflict")
+                    return reply("201 Created", json.dumps(result).encode())
+                if path == "/archive":
+                    report = archive.Archive(self.root.parent / "archive").prepare(
+                        options
+                    )
+                    return reply("201 Created", json.dumps(report).encode())
                 if path == "/dhan":
                     if not isinstance(options, dict) or set(options) != {
                         "first",
@@ -272,10 +295,15 @@ class Workspace:
                     )
                 ],
             )
-        if path == "/market":
+        if path == "/ops/state":
             return reply(
-                "200 OK", json.dumps(self.market.snapshot(), allow_nan=False).encode()
+                "200 OK",
+                json.dumps(self.monitor.status(self), allow_nan=False).encode(),
             )
+        if path == "/market":
+            feed = self.market.snapshot()
+            self.monitor.observe(feed)
+            return reply("200 OK", json.dumps(feed, allow_nan=False).encode())
         if path == "/streams":
             return reply(
                 "200 OK",
@@ -337,6 +365,8 @@ class Workspace:
             "/picker.js",
             "/playback.js",
             "/terminal",
+            "/ops",
+            "/ops.js",
             "/market.js",
             "/terminal.js",
             "/walk",
@@ -355,6 +385,8 @@ class Workspace:
                 "/portfolio.js": ("portfolio.js", "text/javascript"),
                 "/portfolio.css": ("portfolio.css", "text/css"),
                 "/terminal": ("terminal.html", "text/html"),
+                "/ops": ("ops.html", "text/html"),
+                "/ops.js": ("ops.js", "text/javascript"),
                 "/market.js": ("market.js", "text/javascript"),
                 "/terminal.js": ("terminal.js", "text/javascript"),
                 "/terminal.css": ("terminal.css", "text/css"),

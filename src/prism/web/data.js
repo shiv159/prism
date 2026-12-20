@@ -69,3 +69,32 @@ el("dhan").onsubmit=async e=>{
  }catch(error){status.textContent=error.message}
  finally{el("importDhan").disabled=false}
 }
+
+for(let year=2021;year<=2025;year++){
+ for(const key of ['archiveFirst','archiveLast'])el(key).add(new Option(year,year))
+}
+el('archiveLast').value=2025
+el('archive').onsubmit=async event=>{
+ event.preventDefault()
+ const opts={market:el('archiveMarket').value,seed:+el('archiveSeed').value,first:+el('archiveFirst').value,last:+el('archiveLast').value}
+ const status=el('archiveStatus')
+ el('archiveWalk').hidden=el('archiveReport').hidden=true
+ if(opts.first>opts.last){status.textContent='Check the year range.';return}
+ status.textContent='Checking existing batches and building missing expiries…'
+ el('buildArchive').disabled=true
+ try{
+   const response=await fetch('/archive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(opts)})
+   if(!response.ok)throw Error(response.status===409?'A study is running. Retry when it finishes.':'Archive incomplete. Saved batches remain available.')
+   const r=await response.json()
+   status.textContent=r.market+' · '+r.minutes.toLocaleString()+' minutes · '+r.batches.length+' batches · '+r.reused+' reused · '+r.skipped.length+' irregular sessions excluded'
+   el('batches').replaceChildren()
+   for(const b of r.batches){
+     const row=el('batches').insertRow()
+     for(const x of [b.expiry,b.first,b.last,b.minutes,b.cached?'Cache':'Mock SDK'])row.insertCell().textContent=x
+   }
+   el('archiveReport').hidden=false
+   el('archiveWalk').hidden=r.first===r.last
+   el('archiveWalk').href='/walk?'+new URLSearchParams(opts)
+ }catch(err){status.textContent=err.message}
+ finally{el('buildArchive').disabled=false}
+}

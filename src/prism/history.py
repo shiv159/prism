@@ -61,8 +61,11 @@ def built_in():
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
-def validate_frame(frame):
-    if list(frame.columns) != COLUMNS or not 1 <= len(frame) <= 6000:
+def validate_frame(frame, *, sessions=None, scale=1):
+    columns = COLUMNS[:6] + [f"{k * scale}{s}" for k, s in LEGS]
+    if list(frame.columns) != columns or not 1 <= len(frame) <= (
+        6000 if sessions is None else 375 * len(sessions)
+    ):
         raise ValueError("Use the sample column order and up to 6,000 rows.")
     if (
         not isinstance(frame.index, pd.RangeIndex)
@@ -83,7 +86,11 @@ def validate_frame(frame):
             "Minutes must be unique, ordered and formatted YYYY-MM-DD HH:MM in IST."
         )
     days = stamps.dt.strftime("%Y-%m-%d").unique().tolist()
-    expected = [d for d in schedule() if days[0] <= d <= days[-1]]
+    expected = (
+        sessions
+        if sessions is not None
+        else [d for d in schedule() if days[0] <= d <= days[-1]]
+    )
     if days != expected:
         raise ValueError("Use consecutive trading sessions from the mock calendar.")
     for i, day in enumerate(days):
@@ -103,10 +110,8 @@ def validate_frame(frame):
         data.low > data[["open", "close"]].min(axis=1)
     ).any():
         raise ValueError("Spot OHLC is inconsistent.")
-    if not data.close.between(21926, 22074).all():
-        raise ValueError(
-            "Keep Spot closes between 21,926 and 22,074 for the fixture strikes."
-        )
+    if not data.close.between(21926 * scale, 22074 * scale).all():
+        raise ValueError("Spot outside the fixture strike range.")
     prices = data.iloc[:, 5:].values
     if prices.min() <= 5 or not np.allclose(
         prices * 20, np.rint(prices * 20), rtol=0, atol=1e-7

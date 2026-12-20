@@ -10,10 +10,15 @@
     sel.setAttribute('aria-label','Strategy leg')
     choices.forEach((x,i)=>sel.add(new Option(x.label,i)))
     sel.selectedIndex=Math.max(0,choices.findIndex((_,i)=>!picks().some(p=>p.selectedIndex===i)))
+    sel.onchange=()=>{
+      const minimum=Math.max(...picks().map(p=>choices[p.selectedIndex].min))
+      get('scapital').min=minimum
+      if(+get('scapital').value<minimum)get('scapital').value=minimum
+    }
     remove.textContent='Remove'
-    remove.onclick=()=>{if(picks().length>1)row.remove();get('addStream').disabled=false}
+    remove.onclick=()=>{if(picks().length>1)row.remove();sel.onchange();get('addStream').disabled=false}
     row.append(sel,remove)
-    get('streamLegs').append(row)
+    get('streamLegs').append(row);sel.onchange()
     get('addStream').disabled=picks().length>=Math.min(4,choices.length)
   }
   function settings(){
@@ -61,9 +66,12 @@
     get('streamReport').hidden=!s
     if(s){
       get('streamState').textContent='Stream paper · '+s.status+' · '+(s.time||'09:15')+' IST · '+s.minutes+' completed minutes · Equity ₹'+(s.equity??s.config.capital).toLocaleString('en-IN')+' · '+(s.positions||[]).length+' open'+(s.flatten_requested?' · Flatten queued':'')
-      const names=Object.entries(s.config.legs).map(([name,x])=>name+' · '+x.profile.name+' v'+x.revision+' '+x.leg.toUpperCase()+' × '+x.profile.settings.lots)
+      const names=Object.entries(s.config.legs).map(([name,x])=>name+' · '+(x.market||'NIFTY')+' '+x.profile.name+' v'+x.revision+' '+x.leg.toUpperCase()+' × '+x.profile.settings.lots)
       get('streamRoster').textContent=names.join('  |  ')+' · '+(s.recovered||0)+' recovered · '+(s.rejected||[]).length+' rejected'
       get('streamHoldings').textContent=(s.positions||[]).map(x=>x.owner+' · '+x.qty+' × '+x.symbol+' · P&L ₹'+x.pnl.toFixed(2)).join('  |  ')
+      const risk=s.risk
+      get('streamRisk').textContent=risk?'Gross exposure ₹'+risk.exposure.toLocaleString('en-IN')+' · Margin ₹'+risk.margin.toLocaleString('en-IN')+' · Available ₹'+risk.cash.toLocaleString('en-IN')+' · Risk P&L ₹'+risk.pnl.toLocaleString('en-IN')+' · Entries '+risk.entries+'/'+s.config.limit:''
+      get('streamAlert').textContent=[...(s.alerts||[]).map(a=>a.at+' '+a.name),...(s.rejected||[]).map(o=>o.at+' '+o.strategy+' '+o.reason)].slice(-4).join(' · ')
       const table=get('streamOrders')
       table.replaceChildren()
       for(const row of [['Time','Leg','Paper order','Side','Contract','Qty','Fill ₹'],...s.orders.map(o=>[o.placed_at,o.owner,o.broker_order_id,o.action,o.symbol,o.filled_qty,o.avg_fill_price])]){
@@ -109,11 +117,15 @@
   }
   controls.forEach((button,i)=>button.onclick=()=>refresh(['start',paused?'resume':'pause','drop','stop','trade','flatten','suspend','restore'][i]))
   fetch('/profiles').then(r=>r.json()).then(profiles=>{
-    profiles.unshift({id:'options',revision:0,enabled:true,name:'NIFTY ORB',kind:'options',settings:{strategy:'both'}})
-    for(const p of profiles.filter(p=>p.enabled&&p.kind==='options')){
-      for(const side of ['atm','otm']){
-        if(!['both',side].includes(p.settings.strategy))continue
-        choices.push({label:p.name+' · '+side.toUpperCase()+(p.revision?' v'+p.revision:''),leg:{source:p.id,revision:p.revision,leg:side}})
+    profiles.unshift({id:'options',revision:0,enabled:true,name:'ORB',kind:'options',settings:{strategy:'both'}},
+      {id:'futures',revision:0,enabled:true,name:'EMA',kind:'futures',settings:{market:'both',lots:1}})
+    for(const p of profiles.filter(p=>p.enabled)){
+      const future=p.kind==='futures'
+      for(const market of ['NIFTY','BANKNIFTY']){
+        for(const side of future?[market]:['atm','otm']){
+          if(!['both',side].includes(future?p.settings.market:p.settings.strategy))continue
+          choices.push({label:market+' · '+(future?'FUT':side.toUpperCase())+' · '+p.name+(p.revision?' v'+p.revision:''),leg:{source:p.id,revision:p.revision,leg:side,market},min:future?500000*p.settings.lots:1000})
+        }
       }
     }
     addLeg()

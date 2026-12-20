@@ -216,7 +216,7 @@ def option_inputs(bars, quotes, slip, cutoffs):
     return strategy_inputs(bars, frames, starts, expiries, cutoffs)
 
 
-def strategy_inputs(bars, frames, starts, expiries, cutoffs=None):
+def strategy_inputs(bars, frames, starts, expiries, cutoffs=None, market="NIFTY"):
     requests = {}
     closes = {b.at + timedelta(minutes=1): i for i, b in enumerate(bars)}
 
@@ -255,7 +255,7 @@ def strategy_inputs(bars, frames, starts, expiries, cutoffs=None):
                 if cutoff and self.now.hour * 60 + self.now.minute >= cutoff:
                     if self.held:
                         symbol = reference.format_symbol(
-                            "NIFTY", expiries[day], self.held.strike, self.held.side
+                            market, expiries[day], self.held.strike, self.held.side
                         )
                         self.pending = (self.held, "manual")
                         self.exit(symbol=symbol, reason="manual")
@@ -268,7 +268,7 @@ def strategy_inputs(bars, frames, starts, expiries, cutoffs=None):
                 if not reason:
                     return
                 symbol = reference.format_symbol(
-                    "NIFTY", expiries[day], intent.strike, intent.side
+                    market, expiries[day], intent.strike, intent.side
                 )
                 if symbol not in frames:
                     raise ValueError("unpriced contract")

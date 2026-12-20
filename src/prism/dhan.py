@@ -12,10 +12,14 @@ class MockHistory:
     intraday_minute_data = dhanhq.intraday_minute_data
     expired_options_data = dhanhq.expired_options_data
 
-    def __init__(self, first, last):
+    def __init__(self, first, last, frame=None, scale=1):
         self.dhan_http = self
-        days = built_in().timestamp.str[:10]
-        self.frame = built_in().loc[days.between(first, last)]
+        self.scale = scale
+        self.historical = frame is not None
+        if frame is None:
+            days = built_in().timestamp.str[:10]
+            frame = built_in().loc[days.between(first, last)]
+        self.frame = frame
         self.stamps = [
             int(t.timestamp())
             for t in pd.to_datetime(self.frame.timestamp).dt.tz_localize(IST)
@@ -25,7 +29,7 @@ class MockHistory:
         f = self.frame
         if endpoint == "/charts/intraday":
             values = {
-                key: f[key if body["securityId"] == "13" else "vix"].tolist()
+                key: f[key if body["securityId"] in ("13", "25") else "vix"].tolist()
                 for key in ("open", "high", "low", "close")
             }
             return dict(status="success", data=dict(timestamp=self.stamps, **values))
@@ -33,8 +37,25 @@ class MockHistory:
             raise ValueError
         side = "ce" if body["drvOptionType"] == "CALL" else "pe"
         offset = int(body["strike"][3:] or 0)
-        strikes = ((f.open.to_numpy() + 25) // 50 + offset) * 50
-        premium = 100 + (f.open.to_numpy() - strikes) * (0.5 if side == "ce" else -0.5)
+        spot = f.open.to_numpy() / self.scale
+        strikes = ((spot + 25) // 50 + offset) * 50
+        intrinsic = (spot - strikes) * (1 if side == "ce" else -1)
+        premium = 100 + intrinsic * 0.5
+        if self.historical:
+            premium = (
+                np.round(
+                    (
+                        80
+                        + intrinsic * 0.5
+                        + intrinsic**2 / 800
+                        - 5 * (np.arange(len(f)) % 375) / 374
+                    )
+                    * 20
+                )
+                / 20
+            )
+        strikes *= self.scale
+        premium *= self.scale
         return dict(
             status="success",
             data={
@@ -73,7 +94,12 @@ def download(first, last):
         or first > last
     ):
         raise ValueError("Invalid mock date range")
-    client = MockHistory(first, last)
+    return reconstruct(MockHistory(first, last), first, last)
+
+
+def reconstruct(client, first, last, sessions=None, flag="WEEK"):
+    scale = client.scale
+    security = "13" if scale == 1 else "25"
     period = dict(
         from_date=first,
         to_date=str(date.fromisoformat(last) + timedelta(days=1)),
@@ -85,7 +111,7 @@ def download(first, last):
             client.intraday_minute_data(symbol, "IDX_I", "INDEX", **period), keys
         )
 
-    spot = index("13", ["open", "high", "low", "close"])
+    spot = index(security, ["open", "high", "low", "close"])
     vix = index("MOCK_VIX", ["close"])
     if not vix.timestamp.equals(spot.timestamp):
         raise ValueError("Unaligned VIX")
@@ -95,10 +121,10 @@ def download(first, last):
         for offset in range(-3, 4):
             label = "ATM" + (f"{offset:+d}" if offset else "")
             reply = client.expired_options_data(
-                "13",
+                security,
                 "NSE_FNO",
                 "OPTIDX",
-                "WEEK",
+                flag,
                 1,
                 label,
                 "CALL" if side == "ce" else "PUT",
@@ -118,8 +144,11 @@ def download(first, last):
             index="timestamp", columns="strike", values="open"
         )
         for k, s in LEGS:
+            k *= scale
             if s == side.upper():
                 spot[f"{k}{s}"] = spot.timestamp.map(chain[k]) if k in chain else np.nan
+    if (spot.timestamp % 60 != 0).any():
+        raise ValueError("Misaligned minute")
     spot.timestamp = (
         pd.to_datetime(spot.timestamp, unit="s", utc=True)
         .dt.tz_convert(IST)
@@ -136,7 +165,9 @@ def download(first, last):
                 "low",
                 "close",
                 "vix",
-                *[f"{k}{s}" for k, s in LEGS],
+                *[f"{k * scale}{s}" for k, s in LEGS],
             ]
-        ]
+        ],
+        sessions=sessions,
+        scale=scale,
     )

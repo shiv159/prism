@@ -137,7 +137,7 @@ def test_checkpoint_integrity(tmp_path, quotes):
     run = st.Stream(tmp_path)
     feed(run, quotes[:2])
     key = run.state["id"]
-    run.state["inputs"][1][0] += 60
+    run.state["inputs"][1]["stamp"] += 60
     run.desk.commit(run.state)
     with pytest.raises(ValueError, match="Gap"):
         st.Stream.recover(tmp_path, key)
@@ -178,3 +178,30 @@ def test_capital_contention(tmp_path, quotes):
     assert len(run.report["positions"]) == 1
     assert len(run.report["orders"]) == 1
     assert len(run.report["rejected"]) == 1
+
+
+def test_mixed_index_futures_recovery(tmp_path):
+    legs = [
+        ATM,
+        ATM | dict(market="BANKNIFTY"),
+        dict(source="futures", leg="NIFTY", revision=0),
+        dict(source="futures", leg="BANKNIFTY", revision=0),
+    ]
+    run = st.Stream(
+        tmp_path, PAIR | dict(legs=legs, capital=2000000, limit=8, loss=5000)
+    )
+    assert all(len(f) == 3750 and f.index[-1] < st.OPEN for f in run.warm.values())
+    source = st.producer(run)
+    for row in source[:21]:
+        for msg in st.packets(row, int(time.time() * 1000), run.universe):
+            run.accept(msg)
+    assert {p["owner"] for p in run.report["positions"]} == {"A", "B", "D"}
+    assert run.report["risk"]["exposure"] > 0
+    resumed = st.Stream.recover(tmp_path, run.state["id"])
+    assert resumed.report["positions"] == run.report["positions"]
+    resumed.request_flatten()
+    for msg in st.packets(source[21], int(time.time() * 1000), resumed.universe):
+        resumed.accept(msg)
+    assert resumed.report["status"] == "Closed"
+    assert resumed.report["risk"]["exposure"] == 0
+    assert not resumed.report["positions"]

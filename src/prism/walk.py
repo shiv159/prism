@@ -1,6 +1,6 @@
 """Expiry-local OpenAlgo grids for synthetic dynamic NIFTY options."""
 
-from collections import defaultdict
+from .archive import Archive, windows
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
 
-import numpy as np
+
 import pandas as pd
 import openalgo.backtest as bt
 from openalgo.backtest import calendar, reference, costs
@@ -20,83 +20,50 @@ from .replay import strategy_inputs
 GRID = [(offset, rr) for offset in (0, 1) for rr in (1, 2, 3)]
 
 
-def windows(year):
-    cal = calendar.Calendar()
-    expiries = reference.default_tables().expiries(
-        "NIFTY", "NFO", f"{year}-01-01", f"{year + 1}-01-31", cal
-    )
-    groups = defaultdict(list)
-    skipped = []
-    for row in cal.sessions("NFO", f"{year}-01-01", f"{year}-12-31").itertuples():
-        start = pd.Timestamp(row.open, tz="UTC").tz_convert(IST)
-        if (
-            start.strftime("%H:%M") != "09:15"
-            or row.close - row.open != 375 * 60 * 10**9
-        ):
-            skipped.append(str(row.date))
-            continue
-        groups[next(e for e in expiries if e >= row.date)].append(start)
-    return groups, skipped
-
-
-def sweep(expiry, days, seed):
-    bars = []
-    starts = {}
-    for start in days:
-        starts[start.date()] = len(bars)
-        rng = np.random.default_rng([seed, start.toordinal()])
-        times = pd.date_range(start, periods=375, freq="min")
-        moves = rng.normal(0, rng.uniform(1, 3), 375)
-        prices = 22000 + np.clip(np.rint(moves.cumsum()), -65, 65)
-        vix = int(rng.integers(12, 27))
-        for at, o, c in zip(times.to_pydatetime(), np.r_[22000, prices[:-1]], prices):
-            bars.append(Bar(at, o, max(o, c) + 1, min(o, c) - 1, c, vix))
-    frames = {}
-    index = pd.DatetimeIndex([b.at for b in bars])
-    spot = np.array([b.open for b in bars])
-    for k, side in LEGS:
-        name = reference.format_symbol("NIFTY", expiry, k, side)
-        intrinsic = (spot - k) * (1 if side == "CE" else -1)
-        premium = (
-            np.round(
-                (
-                    80
-                    + intrinsic * 0.5
-                    + intrinsic**2 / 800
-                    - np.tile(np.linspace(0, 5, 375), len(days))
-                )
-                * 20
-            )
-            / 20
+def inputs(market, expiry, days, frame):
+    scale = 2 if market == "BANKNIFTY" else 1
+    index = pd.DatetimeIndex(pd.to_datetime(frame.timestamp)).tz_localize(IST)
+    bars = [
+        Bar(t, *values)
+        for t, values in zip(
+            index.to_pydatetime(), frame.iloc[:, 1:6].itertuples(index=False, name=None)
         )
+    ]
+    starts = {d.date(): 375 * i for i, d in enumerate(days)}
+    frames = {}
+    for k, side in LEGS:
+        name = reference.format_symbol(market, expiry, k * scale, side)
+        premium = frame[f"{k * scale}{side}"].to_numpy()
         frames[name] = pd.DataFrame(
             dict(open=premium, high=premium, low=premium, close=premium, volume=10000),
             index=index,
         )
-    adapter, *_ = strategy_inputs(bars, frames, starts, dict.fromkeys(starts, expiry))
+    adapter, *_ = strategy_inputs(
+        bars, frames, starts, dict.fromkeys(starts, expiry), market=market
+    )
 
     class Dynamic(adapter(Orb("Dynamic"), 1)):
         distance = bt.param(0)
         reward = bt.param(2)
 
         def new_rule(self):
-            return Orb("Dynamic", offset=self.distance, rr=self.reward)
+            return Orb("Dynamic", step=50 * scale, offset=self.distance, rr=self.reward)
 
+    # Pin the dated fixture contract for every prefix, including calendar revisions.
     terms = {
         s: reference.default_tables().instrument(
-            s, "NFO", days[-1].date(), calendar=calendar.Calendar()
+            s, "NFO", expiry, calendar=calendar.Calendar()
         )
         for s in frames
     }
-    return bt.optimize(
-        Dynamic,
+    if any(
+        t.symbol != name or t.last_trading_day != expiry for name, t in terms.items()
+    ):
+        raise ValueError("Dated option contract mismatch")
+    return Dynamic, dict(
         instrument=terms,
         capital=100000,
         data=frames,
-        workers=1,
-        objective="net_profit",
-        distance=[0, 1],
-        reward=[1, 2, 3],
         slippage=bt.ticks(1),
         costs=costs.CostModel(brokerage=costs.flat(20)),
     )
@@ -108,7 +75,12 @@ def choose(history, mode):
 
 
 def study(root, options):
-    if not isinstance(options, dict) or set(options) != {
+    if not isinstance(options, dict):
+        raise ValueError
+    options = {"market": "NIFTY"} | options
+    market = options["market"]
+    if market not in ("NIFTY", "BANKNIFTY") or set(options) != {
+        "market",
         "first",
         "last",
         "seed",
@@ -125,6 +97,8 @@ def study(root, options):
         raise ValueError
     key = uuid4().hex
     index = dict(options, id=key, created=datetime.now(timezone.utc).isoformat())
+    archive = Archive(root.parent / "archive")
+    batches = []
     history = []
     rows = []
     ledgers = []
@@ -132,12 +106,22 @@ def study(root, options):
     skipped = []
     for year in range(first, last + 1):
         winner = choose(history, mode) if history else None
-        groups, excluded = windows(year)
+        groups, excluded = windows(year) if market == "NIFTY" else windows(year, market)
         skipped.extend(excluded)
         total = dict.fromkeys(GRID, 0)
         counts = dict.fromkeys(GRID, 0)
         for expiry, days in groups.items():
-            grid = sweep(expiry, days, seed)
+            frame, batch = archive.fetch(market, expiry, days, seed)
+            batches.append(batch)
+            model, args = inputs(market, expiry, days, frame)
+            grid = bt.optimize(
+                model,
+                **args,
+                workers=1,
+                objective="net_profit",
+                distance=[0, 1],
+                reward=[1, 2, 3],
+            )
             for row in grid.table.itertuples():
                 pair = (row.distance, row.reward)
                 total[pair] += round(row.net_profit * 100)
@@ -194,7 +178,8 @@ def study(root, options):
         grid=rows,
         skipped=skipped,
         oos=round(sum(f["net"] for f in folds), 2),
-        source="Synthetic NIFTY ORB · one lot · INR 100000 per expiry window",
+        batches=batches,
+        source=f"Mock Dhan {market} ORB · one lot · INR 100000 per expiry window",
     )
     raw = json.dumps(report, allow_nan=False).encode()
     root.mkdir(parents=True, exist_ok=True)

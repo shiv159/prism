@@ -16,7 +16,7 @@ from websockets.sync.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from .paper import Fixture
-from . import streamtrade, dhan
+from . import streamtrade
 import logging
 
 LOCAL = "127.0.0.1"
@@ -171,7 +171,7 @@ class Market:
             ws.send(json.dumps(dict(type="auth", status="success", broker="mock")))
             req = json.loads(ws.recv(timeout=4))
             strategy = self.strategy
-            universe = streamtrade.UNIVERSE if strategy else SYMBOLS
+            universe = strategy.universe if strategy else SYMBOLS
             if (
                 req.get("action") != "subscribe"
                 or req.get("mode") != (2 if strategy else 1)
@@ -191,10 +191,10 @@ class Market:
                     continue
                 stamp = int(time.time() * 1000)
                 if strategy:
-                    if strategy.finished:
+                    if strategy.finished or self.execution.locked():
                         continue
                     for packet in streamtrade.packets(
-                        self.source[strategy.cursor], stamp
+                        self.source[strategy.cursor], stamp, strategy.universe
                     ):
                         ws.send(json.dumps(packet))
                     continue
@@ -302,11 +302,7 @@ class Market:
             self.strategy = streamtrade.Stream.recover(self.root, key)
         else:
             self.strategy = streamtrade.Stream(self.root, options) if trade else None
-        self.source = (
-            dhan.download(streamtrade.DAY, streamtrade.DAY).to_dict("records")
-            if trade
-            else []
-        )
+        self.source = streamtrade.producer(self.strategy) if trade else []
         self.token = secrets.token_hex(16)
         self.done.clear()
         self.paused.clear()
@@ -329,7 +325,7 @@ class Market:
                 self.client.subscribe_quote if trade else self.client.subscribe_ltp
             )
             if not self.client.connect() or not subscribe(
-                streamtrade.UNIVERSE if trade else SYMBOLS,
+                self.strategy.universe if trade else SYMBOLS,
                 on_data_received=self.streamed if trade else self.tick,
             ):
                 raise ValueError("Mock feed subscription failed")

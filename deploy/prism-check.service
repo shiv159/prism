@@ -1,0 +1,11 @@
+[Unit]
+Description=PRISM mock health and market calendar check
+After=prism-mock.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/prism
+ExecStart=/usr/bin/env %h/prism/.venv/bin/python -m src.prism.maintenance check
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

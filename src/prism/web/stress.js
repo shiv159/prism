@@ -22,8 +22,9 @@ function table(id, headings, rows){
   el(id).replaceChildren(t)
 }
 function showWalk(r){
+  el('market').value=r.market||'NIFTY'
   const baseline=r.folds.reduce((n,f)=>n+f.baseline,0)
-  el('label').textContent='Held-out years · '+r.mode+' · Seed '+r.seed
+  el('label').textContent=el('market').value+' · Held-out years · '+r.mode+' · Seed '+r.seed
   el('stats').replaceChildren()
   for(const [name,value] of [['Test net ₹',money(r.oos)],['Fixed net ₹',money(baseline)],['Difference ₹',money(r.oos-baseline)],['Test trades',r.folds.reduce((n,f)=>n+f.trades,0)]]){
     const item=document.createElement('span')
@@ -93,7 +94,7 @@ async function load(id,body){
   try{
     const result=body?await request('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}):null
     const saved=await request('')
-    el('history').replaceChildren(...saved.map(x=>new Option(x[setting]+' '+x.first+'–'+x.last+' · #'+x.seed+' · '+x.id.slice(0,6),x.id)))
+    el('history').replaceChildren(...saved.map(x=>new Option((walk?(x.market||"NIFTY")+" ":"")+x[setting]+' '+x.first+'–'+x.last+' · #'+x.seed+' · '+x.id.slice(0,6),x.id)))
     el('history').hidden=!saved.length
     if(saved.length){
       el('history').value=result?.id||id||saved[0].id
@@ -109,6 +110,12 @@ el('allocation').onsubmit=e=>{
   const first=+el('first').value,last=+el('last').value
   if(walk && first>=last){el('status').textContent='Select at least two years.';return}
   if(first>last){el('status').textContent='Start year must precede or equal the end year.';return}
-  load(null,{first,last,[setting]:el(setting).value,seed:+el('seed').value})
+  load(null,{first,last,market:el('market').value,[setting]:el(setting).value,seed:+el('seed').value})
 }
-load()
+load().then(()=>{
+ if(!walk)return
+ const params=new URLSearchParams(location.search)
+ if(!params.has('market'))return
+ for(const key of ['market','first','last','seed'])if(params.has(key))el(key).value=params.get(key)
+ el('status').textContent='Archive range selected. Run to refresh the displayed results.'
+})

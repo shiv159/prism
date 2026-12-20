@@ -8,8 +8,8 @@ import time
 from uuid import uuid4
 import pandas as pd
 import openalgo.backtest as bt
-from openalgo.backtest import costs, reference
-from . import paper, terminal, allocation, strategies
+from openalgo.backtest import calendar, costs, reference
+from . import paper, terminal, allocation, strategies, native, dhan, archive
 from .core import Orb, Bar
 from .data import IST
 from .history import LEGS, schedule
@@ -25,21 +25,52 @@ UNIVERSE = [dict(exchange="NSE_INDEX", symbol=s) for s in INDICES] + [
 ]
 
 
-def packets(row, stamp):
-    # Mock producer only. ltt identifies the synthetic minute, timestamp the delivery.
+BANK_EXPIRY = reference.default_tables().expiries(
+    "BANKNIFTY", "NFO", DAY, "2026-04-30", calendar.Calendar()
+)[0]
+EXPIRIES = {"NIFTY": EXPIRY, "BANKNIFTY": BANK_EXPIRY}
+CHAINS = {
+    "NIFTY": CONTRACTS,
+    "BANKNIFTY": {
+        reference.format_symbol("BANKNIFTY", BANK_EXPIRY, k * 2, s): f"{k * 2}{s}"
+        for k, s in LEGS
+    },
+}
+FIELDS = ("open", "high", "low", "close")
+
+
+def producer(strategy):
+    rows = dhan.download(DAY, DAY).to_dict("records")
+    if "BANKNIFTY" in strategy.indices:
+        bank = archive.generate(
+            "BANKNIFTY", [pd.Timestamp(OPEN)], 42, BANK_EXPIRY
+        ).to_dict("records")
+        for row, candle in zip(rows, bank):
+            row["BANKNIFTY"] = {k: candle[k] for k in FIELDS}
+            row.update({key: candle[key] for key in CHAINS["BANKNIFTY"].values()})
+    for symbol in strategy.futures:
+        candles = native.fixture(symbol, 16).loc[DAY]
+        for row, (_, candle) in zip(rows, candles.iterrows()):
+            row[symbol] = {k: float(candle[k]) for k in FIELDS}
+    return rows
+
+
+def packets(row, stamp, universe=UNIVERSE):
     at = int(datetime.fromisoformat(row["timestamp"]).replace(tzinfo=IST).timestamp())
-    for instrument in UNIVERSE:
+    for instrument in universe:
         symbol = instrument["symbol"]
         if symbol == "NIFTY":
-            values = {k: row[k] for k in ("open", "high", "low", "close")}
+            values = {k: row[k] for k in FIELDS}
+        elif symbol in row and isinstance(row[symbol], dict):
+            values = row[symbol]
         else:
-            price = (
-                row["vix"]
-                if symbol == "INDIAVIX"
-                else 48000 + row["close"] - 22000
-                if symbol == "BANKNIFTY"
-                else row[CONTRACTS[symbol]]
-            )
+            if symbol == "INDIAVIX":
+                price = row["vix"]
+            elif symbol == "BANKNIFTY":
+                price = 48000 + row["close"] - 22000
+            else:
+                market = "BANKNIFTY" if symbol.startswith("BANKNIFTY") else "NIFTY"
+                price = row[CHAINS[market][symbol]]
             values = dict(open=price, high=price, low=price, close=price)
         yield dict(
             type="market_data",
@@ -77,15 +108,30 @@ def configuration(root, options=None):
     library = strategies.Library(root)
     pinned = {}
     for name, leg in zip("ABCD", legs):
-        if not isinstance(leg, dict) or set(leg) != {"source", "revision", "leg"}:
+        if not isinstance(leg, dict) or set(leg) not in (
+            {"source", "revision", "leg"},
+            {"source", "revision", "leg", "market"},
+        ):
             raise ValueError
         profile = allocation.resolve_leg(library, leg)
-        if profile["kind"] != "options" or any(
-            item["source"] == leg["source"] and item["leg"] == leg["leg"]
+        future = profile["kind"] == "futures"
+        market = leg.get("market", leg["leg"] if future else "NIFTY")
+        if market not in EXPIRIES or (
+            future
+            and (
+                market != leg["leg"]
+                or options["capital"] < 500000 * profile["settings"]["lots"]
+            )
+        ):
+            raise ValueError
+        if any(
+            item["source"] == leg["source"]
+            and item["leg"] == leg["leg"]
+            and item["market"] == market
             for item in pinned.values()
         ):
             raise ValueError
-        pinned[name] = dict(**leg, profile=profile)
+        pinned[name] = leg | dict(profile=profile, market=market)
     return dict(options, legs=pinned, day=DAY, kind="options")
 
 
@@ -146,8 +192,7 @@ class Stream:
             cursor=0,
             timeline=[],
         )
-        self.bars = []
-        self.prices = {s: [] for s in CONTRACTS}
+        self.configure()
         self.batch = {}
         self.stamp = None
         self.cursor = 0
@@ -161,6 +206,69 @@ class Stream:
         self.halt = False
         self.finished = False
 
+    def configure(self):
+        legs = self.state["config"]["legs"].values()
+        self.indices = sorted(
+            {
+                x.get("market", "NIFTY")
+                for x in legs
+                if x["profile"]["kind"] == "options"
+            }
+        )
+        self.futures = sorted(
+            {
+                native.MODELS[x["leg"]].symbol
+                for x in legs
+                if x["profile"]["kind"] == "futures"
+            }
+        )
+        self.spots = {m: [] for m in self.indices}
+        self.prices = {s: [] for m in self.indices for s in CHAINS[m]}
+        self.universe = [dict(exchange="NSE_INDEX", symbol=s) for s in INDICES] + [
+            dict(exchange="NFO", symbol=s) for s in [*self.prices, *self.futures]
+        ]
+        self.models = {
+            name: type(name, (native.MODELS[item["leg"]],), {})
+            for name, item in self.state["config"]["legs"].items()
+            if item["profile"]["kind"] == "futures"
+        }
+        self.futbars = {s: [] for s in self.futures}
+        self.warm = {}
+        for symbol in self.futures:
+            bars = native.fixture(symbol, 16)
+            bars = bars.loc[bars.index < OPEN].tail(3750)
+            if len(bars) != 3750:
+                raise ValueError("Missing warm-up")
+            fingerprint = hashlib.sha256(bars.to_csv().encode()).hexdigest()
+            hashes = self.state.setdefault("warmup", {})
+            if hashes.setdefault(symbol, fingerprint) != fingerprint:
+                raise ValueError("Warm-up changed")
+            self.warm[symbol] = bars
+
+    def append(self, at, record):
+        if isinstance(record, list):  # earlier NIFTY-only checkpoints
+            stamp, o, h, low, c, v, prices = record
+            record = dict(
+                stamp=stamp,
+                spots={"NIFTY": [o, h, low, c]},
+                vix=v,
+                options=prices,
+                futures={},
+            )
+        if (
+            record["stamp"] != int(at.timestamp())
+            or set(record["options"]) != set(self.prices)
+            or set(record["spots"]) != set(self.indices)
+            or set(record["futures"]) != set(self.futures)
+        ):
+            raise ValueError("Gap in saved inputs")
+        for m in self.indices:
+            self.spots[m].append(Bar(at, *record["spots"][m], record["vix"]))
+        for s in self.prices:
+            self.prices[s].append(record["options"][s])
+        for s in self.futures:
+            self.futbars[s].append(record["futures"][s])
+
     def accept(self, msg):
         if self.finished:
             return
@@ -173,7 +281,7 @@ class Stream:
             or not 0 <= time.time() * 1000 - stamp < 3000
             or d.get("ltt") != int(at.timestamp())
             or msg.get("mode") != 2
-            or dict(symbol=symbol, exchange=msg.get("exchange")) not in UNIVERSE
+            or dict(symbol=symbol, exchange=msg.get("exchange")) not in self.universe
         ):
             return
         if self.stamp != stamp:
@@ -199,32 +307,17 @@ class Stream:
         ):
             return
         self.batch[symbol] = d
-        if len(self.batch) != len(UNIVERSE):
+        if len(self.batch) != len(self.universe):
             return
-        spot = self.batch["NIFTY"]
-        self.bars.append(
-            Bar(
-                at,
-                spot["open"],
-                spot["high"],
-                spot["low"],
-                spot["close"],
-                self.batch["INDIAVIX"]["ltp"],
-            )
+        record = dict(
+            stamp=int(at.timestamp()),
+            spots={m: [self.batch[m][k] for k in FIELDS] for m in self.indices},
+            vix=self.batch["INDIAVIX"]["ltp"],
+            options={s: self.batch[s]["open"] for s in self.prices},
+            futures={s: [self.batch[s][k] for k in FIELDS] for s in self.futures},
         )
-        for s in CONTRACTS:
-            self.prices[s].append(self.batch[s]["open"])
-        self.state["inputs"].append(
-            [
-                int(at.timestamp()),
-                spot["open"],
-                spot["high"],
-                spot["low"],
-                spot["close"],
-                self.bars[-1].vix,
-                {s: q[-1] for s, q in self.prices.items()},
-            ]
-        )
+        self.append(at, record)
+        self.state["inputs"].append(record)
         self.execute(at)
 
     @classmethod
@@ -240,13 +333,10 @@ class Stream:
         ):
             raise ValueError("Invalid stream cursor")
         run.state = state
-        for i, (stamp, o, h, low, c, v, prices) in enumerate(state["inputs"]):
+        run.configure()
+        for i, record in enumerate(state["inputs"]):
             at = OPEN + timedelta(minutes=i)
-            if stamp != int(at.timestamp()) or set(prices) != set(CONTRACTS):
-                raise ValueError("Gap in saved inputs")
-            run.bars.append(Bar(at, o, h, low, c, v))
-            for symbol, price in prices.items():
-                run.prices[symbol].append(price)
+            run.append(at, record)
         run.halt = state["halted"]
         run.cursor = n - 1
         run.execute(at, recovering=True)
@@ -265,7 +355,7 @@ class Stream:
         self.report = self.report | dict(flatten_requested=True)
 
     def execute(self, at, recovering=False):
-        times = [b.at for b in self.bars]
+        times = pd.date_range(OPEN, periods=self.cursor + 1, freq="min")
         frames = {
             s: pd.DataFrame(
                 dict(open=q, high=q, low=q, close=q, volume=10000), index=times
@@ -274,28 +364,65 @@ class Stream:
         }
         halting = self.halt
         cutoff = {"*": at.hour * 60 + at.minute} if halting else None
-        adapter, *_ = strategy_inputs(
-            self.bars, frames, {OPEN.date(): 0}, {OPEN.date(): EXPIRY}, cutoff
-        )
+        adapters = {}
+        for m in self.indices:
+            adapters[m] = strategy_inputs(
+                self.spots[m],
+                {s: frames[s] for s in CHAINS[m]},
+                {OPEN.date(): 0},
+                {OPEN.date(): EXPIRIES[m]},
+                cutoff,
+                market=m,
+            )[0]
+        for symbol in self.futures:
+            frame = pd.DataFrame(self.futbars[symbol], index=times, columns=FIELDS)
+            frame["volume"] = 10000
+            frame.index = frame.index.tz_convert(self.warm[symbol].index.tz)
+            frames[symbol] = pd.concat([self.warm[symbol], frame])
         config = self.state["config"]
         models = []
-        losses = {}
-        limits = {}
+        losses, limits, params, entry, end, square = {}, {}, {}, {}, {}, {}
         for name, item in config["legs"].items():
             profile = item["profile"]
             settings = profile["settings"]
-            rule = Orb(
-                name,
-                offset=int(item["leg"] == "otm"),
-                rr=settings["rr"],
-                filters=profile["filters"],
-            )
-            models.append(adapter(rule, settings["lots"]))
+            filters = profile["filters"]
+            market = item.get("market", "NIFTY")
+            if profile["kind"] == "futures":
+                models.append(self.models[name])
+                params[name] = {
+                    k: filters[k] for k in ("rsi_min", "rsi_max", "atr_min", "trend")
+                } | dict(
+                    contracts=settings["lots"],
+                    fast=settings["fast"],
+                    slow=settings["slow"],
+                    cutoff=(cutoff or {}).get("*", 0),
+                )
+                entry[name], end[name], square[name] = (
+                    filters["start"],
+                    filters["end"],
+                    "15:05",
+                )
+            else:
+                rule = Orb(
+                    name,
+                    step=100 if market == "BANKNIFTY" else 50,
+                    offset=int(item["leg"] == "otm"),
+                    rr=settings["rr"],
+                    filters=filters,
+                )
+                models.append(adapters[market](rule, settings["lots"]))
+                params[name] = {}
+                entry[name] = end[name] = square[name] = None
             losses[name] = settings.get("loss") or None
             limits[name] = settings.get("limit") or None
         result = bt.backtest(
             models,
             data=frames,
+            start=DAY,
+            params=params if len(models) > 1 else params["A"],
+            entry_from=entry,
+            entry_until=end,
+            square_off=square,
             capital=config["capital"],
             account_capital=config["capital"],
             account_max_daily_loss=config["loss"],
@@ -340,6 +467,20 @@ class Stream:
         self.report = dict(
             config=config,
             recovered=info["recovered"],
+            alerts=visible["alerts"],
+            risk=dict(
+                exposure=round(
+                    sum(
+                        abs(float(part.equity.exposure_rupees.iloc[-1]))
+                        for part in result.results.values()
+                    ),
+                    2,
+                ),
+                margin=rows[-1]["margin"],
+                cash=rows[-1]["cash"],
+                pnl=rows[-1]["risk_pnl"],
+                entries=sum(o["action"] == "BUY" for o in info["confirmed"]),
+            ),
             rejected=[o for o in visible["orders"] if o["status"] == "Rejected"],
             minutes=self.cursor,
             status=status,
