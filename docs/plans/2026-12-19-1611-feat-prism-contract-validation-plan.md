@@ -35,8 +35,8 @@ execution: code
 - [x] Import 2021–2025 synthetic Dhan data for both indices. Verify expiry transitions, incomplete strikes, interruption recovery and contention. Materialize the four research relations in DuckDB. Walk-forward studies use the same validated batches.
 - [x] Validate 50 shortened replays and a 3,750-bar warm-up on the fixture. Rehearse shared exposure and restart across options and futures.
 - [x] Rehearse alerts, holiday checks, backups, temporary restore, failed canary and rollback. Compare ten shadow sessions and five paper sessions in isolation.
-- [x] Measure M4 on Windows with a five-year run and a time-limited 200-setting sweep. Peak memory passed for the measured workload.
-- [ ] **Next — fresh execution speed.** The five-year replay took 63.214 s against 5 s. The sweep exhausted the 45 s budget after two of 266 batches. Do not count cached reports as fresh execution. Profile the native event path, preserve the dated instruments and identical fills, then rerun the benchmark. The full 200-setting sweep and its total peak memory are unverified.
+- [x] [Parallel OpenAlgo runs](https://github.com/shiv159/prism/commit/9e37a82) passed [160 tests on each CI platform](https://github.com/shiv159/prism/actions/runs/50606842231). The full Windows NIFTY sweep completed all 200 settings across 266 windows with an estimated 1.37 GB process memory footprint. [Operations](http://127.0.0.1:8731/ops) exports all rows.
+- [ ] **Next — fresh execution speed.** Single replay improved from 63.214 s to 15.276 s against 5 s. Full sweep took 840.891 s against 45 s. Profile OpenAlgo event callbacks and instrument setup before further changes. Preserve dated contracts, next-open fills, costs and trade parity. Keep verified result reuse separate from uncached timings.
 
 ### External validation still required
 
