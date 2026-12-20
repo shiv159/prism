@@ -168,3 +168,37 @@ def test_preserves_last_sigma_when_real_bar_calibration_fails() -> None:
     row_synth = out[out["ts"] == ts_list[2]].iloc[0]
     assert row_synth["fill_source"] == "B76_SYNTH"
     assert row_synth["close"] > 50.0
+
+
+def test_normalizes_percentage_iv_unconditionally() -> None:
+    # Real Dhan v2 data reports IV in percent (e.g. 1.2 means 1.2% = 0.012, NOT 120%).
+    expiry = date(2026, 3, 12)
+    spot = _spot_frame(minutes=3, start_spot=25000.0, moves=[0, 0, 0])
+    ts_list = spot["ts"].tolist()
+    # Deep ITM CE where intrinsic=200 and last_price=200.0 -> calibration returns None, falling back to iv=1.2%
+    raw = pd.DataFrame(
+        [
+            _raw_row(ts_list[0], 200.0, 25200.0, strike=25000.0, iv=1.2),
+            # Bar 1 missing -> must use sigma=0.012 (tiny time value), NOT sigma=1.2 (huge time value!)
+        ]
+    )
+    spot["open"] = 25200.0
+    spot["high"] = 25202.0
+    spot["low"] = 25198.0
+    spot["close"] = 25200.0
+    out = rebuild_contract(raw, spot, expiry, 25000.0, "CE")
+    row_synth = out[out["ts"] == ts_list[1]].iloc[0]
+    assert row_synth["fill_source"] == "B76_SYNTH"
+    # With sigma=0.012, 3-day deep-ITM CE ~ 200. With buggy sigma=1.2, price would be > 1000!
+    assert row_synth["close"] < 210.0
+
+
+def test_handles_pd_na_iv_gracefully() -> None:
+    expiry = date(2026, 3, 12)
+    spot = _spot_frame(minutes=3, start_spot=25000.0, moves=[0, 0, 0])
+    ts_list = spot["ts"].tolist()
+    raw = pd.DataFrame([_raw_row(ts_list[0], 185.0, 25000.0, iv=float("nan"))])
+    raw["iv"] = pd.array([pd.NA], dtype="Float64")
+    out = rebuild_contract(raw, spot, expiry, 25000.0, "CE")
+    assert len(out) == 3
+    assert out.iloc[1]["fill_source"] == "B76_SYNTH"

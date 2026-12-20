@@ -158,9 +158,11 @@ def rebuild_contract(
             close_price = max(_PRICE_FLOOR, float(real["close"]))
             iv_raw = real.get("iv")
             iv_dec = None
-            if iv_raw is not None and math.isfinite(float(iv_raw)) and float(iv_raw) > 0.0:
+            if pd.notna(iv_raw):
                 iv_val = float(iv_raw)
-                iv_dec = iv_val / 100.0 if iv_val > 1.5 else iv_val
+                if math.isfinite(iv_val) and iv_val > 0.0:
+                    # Confirmed against live Dhan v2 rollingoption: IV is always in percent units.
+                    iv_dec = iv_val / 100.0
             calibrated = calibrate_sigma_eff(
                 close_price,
                 float(real.get("spot", spot_close)),
