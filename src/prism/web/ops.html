@@ -7,5 +7,11 @@
 <section><h2>Workspace recovery</h2><p>Disconnect the feed and finish active studies first. Save known mock files and verify them by restoring to a temporary folder.</p>
 <button id="backup">Back up and verify</button><p id="result" role="status"></p><h2>Local backups</h2><div id="backups"></div></section></aside>
 <article><section><h2>Workspace health</h2><div id="stats"></div><p id="risk"></p></section>
-<section><h2>Execution benchmarks</h2><p id="host"></p><div class="scroll"><table id="performance"></table></div></section>
+<section><h2>Execution benchmarks</h2><p id="host"></p><div class="scroll"><table id="performance"></table></div>
+<details id="gridReport" hidden>
+<summary>Full parameter sweep</summary>
+<p id="gridNote"></p>
+<button id="exportGrid">Download results CSV</button>
+<div class="scroll" style="max-height:22rem"><table id="gridRows"></table></div>
+</details></section>
 <section><h2>Offline session rehearsal</h2><p id="rehearsal"></p><div class="scroll"><table id="drills"></table></div></section><section><h2>Recent activity</h2><div class="scroll"><table id="events"></table></div></section></article></div></main></body></html>

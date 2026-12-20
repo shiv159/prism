@@ -1,6 +1,9 @@
 """Measure the real OpenAlgo ORB path against the M4 limits on mock inputs."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from math import isfinite
+from functools import partial
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -39,8 +42,50 @@ def peak_bytes():
     )
 
 
-def benchmark(root, full_grid=False):
-    vault = Archive(root / "archive")
+GRID = tuple((d, i / 20) for d in (0, 1) for i in range(1, 101))
+
+
+def scores(table):
+    rows = {}
+    for row in table.itertuples():
+        pair = (row.distance, row.reward)
+        if (
+            pair in rows
+            or not isfinite(row.net_profit)
+            or not isfinite(row.trades)
+            or row.trades < 0
+            or int(row.trades) != row.trades
+        ):
+            raise ValueError("Invalid sweep row")
+        rows[pair] = (float(row.net_profit), int(row.trades))
+    if rows.keys() != set(GRID):
+        raise ValueError("Incomplete sweep")
+    return [rows[p] for p in GRID]
+
+
+def run_span(span, root, grid):
+    expiry, days = span
+    frame, meta = Archive(root / "archive").fetch("NIFTY", expiry, days, 42)
+    model, args = inputs("NIFTY", expiry, days, frame)
+    if grid:
+        result = bt.optimize(
+            model,
+            **args,
+            workers=1,
+            objective="net_profit",
+            distance=[0, 1],
+            reward=[i / 20 for i in range(1, 101)],
+        )
+        rows = scores(result.table)
+    else:
+        trades = bt.backtest(model, **args).trades
+        rows = [(float(trades.net_pnl_rupees.sum()), len(trades))]
+    return len(frame), int(meta["cached"]), rows, os.getpid(), peak_bytes()
+
+
+def benchmark(root, full_grid=False, workers=1):
+    if not 1 <= workers <= 16:
+        raise ValueError("Expected 1 to 16 workers")
     spans = [
         (expiry, days)
         for year in range(2021, 2026)
@@ -57,31 +102,54 @@ def benchmark(root, full_grid=False):
         created=datetime.now(timezone.utc).isoformat(),
         windows=len(spans),
     )
+    report.update(workers=workers, result_cache=False)
+    peaks = {}
     for grid in [False, True]:
-        minutes = trades = hits = 0
+        minutes = hits = 0
+        totals = [[0.0, 0] for _ in range(200 if grid else 1)]
         start = perf_counter()
-        for count, (expiry, days) in enumerate(spans, 1):
-            frame, meta = vault.fetch("NIFTY", expiry, days, 42)
-            hits += int(meta["cached"])
-            model, args = inputs("NIFTY", expiry, days, frame)
-            if grid:
-                result = bt.optimize(
-                    model,
-                    **args,
-                    workers=1,
-                    objective="net_profit",
-                    distance=[0, 1],
-                    reward=[i / 20 for i in range(1, 101)],
-                )
-                if len(result.table) != 200 or result.table.net_profit.isna().any():
-                    raise ValueError("Incomplete sweep")
-                trades += int(result.table.trades.sum())
-            else:
-                result = bt.backtest(model, **args)
-                trades += len(result.trades)
-            minutes += len(frame)
-            if grid and not full_grid and perf_counter() - start > 45:
+        run = partial(run_span, root=root, grid=grid)
+        pool = ProcessPoolExecutor(workers) if workers > 1 else None
+        try:
+            # Bound outstanding work so the timed mode can stop early.
+            for offset in range(0, len(spans), workers * 2):
+                chunk = spans[offset : offset + workers * 2]
+                results = pool.map(run, chunk) if pool else map(run, chunk)
+                for count, (size, hit, rows, pid, rss) in enumerate(
+                    results, offset + 1
+                ):
+                    peaks[pid] = max(peaks.get(pid, 0), rss)
+                    hits += hit
+                    minutes += size
+                    for total, (profit, n) in zip(totals, rows, strict=True):
+                        total[0] += profit
+                        total[1] += n
+                    if count % 20 == 0:
+                        print(
+                            f"{grid=} {count}/{len(spans)} {perf_counter() - start:.1f}s",
+                            flush=True,
+                        )
+                    if grid and not full_grid and perf_counter() - start > 45:
+                        break
+                else:
+                    continue
                 break
+        finally:
+            if pool:
+                pool.shutdown(cancel_futures=True)
+        trades = sum(n for _, n in totals)
+        if not grid:
+            baseline = totals[0]
+        elif count == len(spans):
+            reference = totals[GRID.index((0, 2))]
+            if reference[1] != baseline[1] or abs(reference[0] - baseline[0]) > 0.01:
+                raise ValueError(
+                    f"Optimizer disagrees with backtest: {reference} vs {baseline}"
+                )
+            report["settings"] = [
+                dict(distance=d, reward=r, net_profit=round(profit, 2), trades=n)
+                for (d, r), (profit, n) in zip(GRID, totals, strict=True)
+            ]
         elapsed = perf_counter() - start
         target = 45 if grid else 5
         report["sweep" if grid else "single"] = dict(
@@ -95,8 +163,13 @@ def benchmark(root, full_grid=False):
             batches=count,
             cached=hits,
         )
-        print(json.dumps(report), flush=True)
-    report["peak_bytes"] = peak_bytes()
+        print(json.dumps(report["sweep" if grid else "single"]), flush=True)
+        report["peak_bytes"] = max(
+            report.get("peak_bytes", 0),
+            peak_bytes() + sum(v for k, v in peaks.items() if k != os.getpid()),
+        )
+        peaks.clear()
+    report["memory_measure"] = "maximum phase sum of sampled process peaks"
     report["memory_passed"] = report["peak_bytes"] <= 4000000000
     path = root / "benchmark.json"
     tmp = path.with_suffix(".tmp")
@@ -124,5 +197,12 @@ if __name__ == "__main__":
             )
         ),
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Independent expiry processes, 1 to 16 (default 1)",
+    )
     opts = parser.parse_args()
-    print(json.dumps(benchmark(opts.root, opts.full_grid)))
+    report = benchmark(opts.root, opts.full_grid, opts.workers)
+    print(json.dumps({k: v for k, v in report.items() if k != "settings"}))

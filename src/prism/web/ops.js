@@ -18,6 +18,29 @@ function table(id,rows){
     }
   })
 }
+let lastGrid
+function showGrid(bench){
+  const ready=bench?.sweep.complete && bench.settings?.length===200
+  el('gridReport').hidden=!ready
+  if(!ready || lastGrid===bench.created)return
+  const rows=bench.settings
+  el('gridNote').textContent=bench.market+' · 2021–2025 · Seed '+bench.seed+' · 200 settings · Mock INR totals across expiry windows. Each window starts with ₹100,000.'
+  table('gridRows',[['Strike','Reward (R)','Trades','Net (INR)'],...rows.map(r=>[
+    r.distance?'1 step OTM':'ATM',r.reward.toFixed(2),r.trades.toLocaleString('en-IN'),
+    r.net_profit.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})
+  ])])
+  el('exportGrid').onclick=()=>{
+    const csv=['distance,reward,trades,net_profit_inr',...rows.map(r=>[
+      r.distance,r.reward,r.trades,r.net_profit
+    ].join(','))].join('\r\n')
+    const link=document.createElement('a')
+    link.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}))
+    link.download='prism-mock-nifty-2021-2025.csv'
+    link.click()
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000)
+  }
+  lastGrid=bench.created
+}
 async function refresh(){
   try{
     const response=await fetch('/ops/state')
@@ -36,7 +59,8 @@ async function refresh(){
     }
     el('risk').textContent=s.risk?s.open+' positions · ₹'+s.risk.exposure.toLocaleString('en-IN')+' gross exposure · ₹'+s.risk.margin.toLocaleString('en-IN')+' margin · '+s.ticks+' ticks':'No stream risk snapshot'
     const bench=s.benchmark
-    el('host').textContent=bench?bench.platform+' · '+bench.peak_bytes.toLocaleString()+' peak bytes · '+bench.created.slice(0,10):'Run the offline benchmark to record timings.'
+    showGrid(bench)
+    el('host').textContent=bench?bench.platform+' · '+(bench.workers||1)+' worker(s) · '+(bench.peak_bytes/1e6).toFixed(1)+' MB '+(bench.memory_measure||'peak memory')+' · '+bench.created.slice(0,10):'Run the offline benchmark to record timings.'
     if(bench)table('performance',[['Run','Seconds','Target','Batches','Result'],...[bench.single,bench.sweep].map(r=>[r.combinations+' settings',r.seconds,r.budget_seconds+' s',r.batches+' / '+bench.windows,r.passed?'Passed':r.complete?'Over target':'Incomplete'])])
     const rehearsal=s.rehearsal
     el('rehearsal').textContent=rehearsal?rehearsal.created.slice(0,10)+' · '+rehearsal.verified_files+' files verified · 0 real sandbox sessions':'No offline rehearsal recorded.'

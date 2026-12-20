@@ -127,20 +127,20 @@ class Archive:
                 digest, blob = row
                 if sha256(key.encode() + blob).hexdigest() != digest:
                     raise ValueError("Invalid archive digest")
-                frame = (
-                    None
-                    if metadata_only
-                    else pd.read_csv(BytesIO(zlib.decompress(blob)))
-                )
-                if frame is not None:
-                    frame = validate_frame(
-                        frame, sessions=sessions, scale=1 if market == "NIFTY" else 2
-                    )
             else:
                 frame = generate(market, days, seed, expiry)
                 blob = zlib.compress(frame.to_csv(index=False).encode(), 1)
                 digest = sha256(key.encode() + blob).hexdigest()
                 db.execute("INSERT INTO batches VALUES (?,?,?)", (key, digest, blob))
+        # Release the SQLite write lock before decoding and validating independent windows.
+        if row:
+            frame = (
+                None if metadata_only else pd.read_csv(BytesIO(zlib.decompress(blob)))
+            )
+            if frame is not None:
+                frame = validate_frame(
+                    frame, sessions=sessions, scale=1 if market == "NIFTY" else 2
+                )
         return frame, dict(
             expiry=str(expiry),
             first=sessions[0],

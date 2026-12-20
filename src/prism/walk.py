@@ -1,7 +1,10 @@
 """Expiry-local OpenAlgo grids for synthetic dynamic NIFTY options."""
 
 from .archive import Archive, windows
-from contextlib import closing
+from contextlib import closing, nullcontext
+from concurrent.futures import Future, ProcessPoolExecutor
+from multiprocessing import get_context
+import os
 from hashlib import sha256
 from importlib.metadata import version
 from datetime import datetime, timezone
@@ -55,7 +58,7 @@ def inputs(market, expiry, days, frame):
     # Pin the dated fixture contract for every prefix, including calendar revisions.
     terms = {
         s: reference.default_tables().instrument(
-            s, "NFO", expiry, calendar=calendar.Calendar()
+            s, "NFO", expiry, calendar=calendar.default_calendar()
         )
         for s in frames
     }
@@ -86,7 +89,7 @@ def engine_key():
     return key.hexdigest()
 
 
-def evaluate(archive, market, expiry, days, seed, winner, engine):
+def evaluate(archive, market, expiry, days, seed, winner, engine, pool):
     # Check the original compressed bytes before trusting cached SDK results.
     frame, batch = archive.fetch(market, expiry, days, seed, metadata_only=True)
     key = json.dumps([engine, batch["digest"], winner])
@@ -103,6 +106,13 @@ def evaluate(archive, market, expiry, days, seed, winner, engine):
             if sha256((key + raw).encode()).hexdigest() != checksum:
                 raise ValueError("Study checksum mismatch")
             return batch, json.loads(raw)
+    args = (archive, market, expiry, days, seed, winner, frame, batch, key)
+    if pool:
+        return pool.submit(run_grid, *args)
+    return run_grid(*args)
+
+
+def run_grid(archive, market, expiry, days, seed, winner, frame, batch, key):
     if frame is None:
         frame, loaded = archive.fetch(market, expiry, days, seed)
         if loaded["digest"] != batch["digest"]:
@@ -150,7 +160,7 @@ def evaluate(archive, market, expiry, days, seed, winner, engine):
     return batch, result
 
 
-def study(root, options):
+def study(root, options, *, workers=None):
     if not isinstance(options, dict):
         raise ValueError
     options = {"market": "NIFTY"} | options
@@ -181,49 +191,62 @@ def study(root, options):
     ledgers = []
     folds = []
     skipped = []
-    for year in range(first, last + 1):
-        winner = choose(history, mode) if history else None
-        groups, excluded = windows(year) if market == "NIFTY" else windows(year, market)
-        skipped.extend(excluded)
-        total = dict.fromkeys(GRID, 0)
-        counts = dict.fromkeys(GRID, 0)
-        for expiry, days in groups.items():
-            batch, outcome = evaluate(
-                archive, market, expiry, days, seed, winner, engine
+    if workers is None:
+        workers = min(4, os.cpu_count() or 1)
+    with (
+        ProcessPoolExecutor(workers, mp_context=get_context("spawn"))
+        if workers > 1
+        else nullcontext()
+    ) as pool:
+        for year in range(first, last + 1):
+            winner = choose(history, mode) if history else None
+            groups, excluded = (
+                windows(year) if market == "NIFTY" else windows(year, market)
             )
-            batches.append(batch)
-            for distance, reward, net, trades in outcome["scores"]:
-                total[distance, reward] += net
-                counts[distance, reward] += trades
+            skipped.extend(excluded)
+            total = dict.fromkeys(GRID, 0)
+            counts = dict.fromkeys(GRID, 0)
+            # Only missing results start workers. Consume in calendar order before
+            # selecting the next year's winner, regardless of completion order.
+            pending = [
+                evaluate(archive, market, expiry, days, seed, winner, engine, pool)
+                for expiry, days in groups.items()
+            ]
+            for item in pending:
+                batch, outcome = item.result() if isinstance(item, Future) else item
+                batches.append(batch)
+                for distance, reward, net, trades in outcome["scores"]:
+                    total[distance, reward] += net
+                    counts[distance, reward] += trades
+                if winner:
+                    ledger = outcome["ledger"]
+                    ledgers.append(ledger.partition("\n")[2] if ledgers else ledger)
+            history.append(total)
+            for pair in GRID:
+                rows.append(
+                    dict(
+                        year=year,
+                        distance=pair[0],
+                        reward=pair[1],
+                        net=total[pair] / 100,
+                        trades=counts[pair],
+                        selected=pair == winner,
+                        sessions=sum(map(len, groups.values())),
+                    )
+                )
             if winner:
-                ledger = outcome["ledger"]
-                ledgers.append(ledger.partition("\n")[2] if ledgers else ledger)
-        history.append(total)
-        for pair in GRID:
-            rows.append(
-                dict(
-                    year=year,
-                    distance=pair[0],
-                    reward=pair[1],
-                    net=total[pair] / 100,
-                    trades=counts[pair],
-                    selected=pair == winner,
-                    sessions=sum(map(len, groups.values())),
+                folds.append(
+                    dict(
+                        train_from=first if mode == "expanding" else year - 1,
+                        train_to=year - 1,
+                        test=year,
+                        distance=winner[0],
+                        reward=winner[1],
+                        net=total[winner] / 100,
+                        baseline=total[0, 2] / 100,
+                        trades=counts[winner],
+                    )
                 )
-            )
-        if winner:
-            folds.append(
-                dict(
-                    train_from=first if mode == "expanding" else year - 1,
-                    train_to=year - 1,
-                    test=year,
-                    distance=winner[0],
-                    reward=winner[1],
-                    net=total[winner] / 100,
-                    baseline=total[0, 2] / 100,
-                    trades=counts[winner],
-                )
-            )
     report = dict(
         index,
         folds=folds,

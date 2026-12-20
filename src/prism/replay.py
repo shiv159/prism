@@ -7,7 +7,7 @@ import openalgo.backtest as bt
 from openalgo.backtest import costs, reference, resample
 import json
 import pandas as pd
-from .core import exit_reason
+from .core import Orb, exit_reason
 from .history import schedule
 from datetime import date
 
@@ -260,7 +260,9 @@ def strategy_inputs(bars, frames, starts, expiries, cutoffs=None, market="NIFTY"
                         self.pending = (self.held, "manual")
                         self.exit(symbol=symbol, reason="manual")
                     return
-                proposal = self.rule.decide(bars[starts[day] : i + 1])
+                proposal = None
+                if not isinstance(self.rule, Orb) or (i + 1 - starts[day]) % 5 == 0:
+                    proposal = self.rule.decide(bars[starts[day] : i + 1])
                 intent = self.held or proposal
                 if not intent:
                     return

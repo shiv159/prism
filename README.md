@@ -159,7 +159,12 @@ uv run --frozen python -m src.prism.warehouse --market NIFTY
 uv run --frozen python -m src.prism.warehouse --market BANKNIFTY
 uv run --frozen python -m src.prism.rehearsal
 uv run --frozen python -m src.prism.benchmark
+uv run --frozen python -m src.prism.benchmark --full-grid --workers 10
 uv run --frozen python scripts/rehearse_release.py
 ```
 
-The warehouse writes DuckDB spot, rolling, per-strike and request-hash relations in the archive directory. The rehearsal compares ten synthetic shadow sessions with five local paper sessions and performs restore checks. The benchmark records peak process memory, a five-year single replay and a 200-setting sweep. By default it stops the sweep after the first completed batch over the time budget. Use `--full-grid` to continue the entire grid regardless of elapsed time. Release rehearsal needs the current Git commit and its parent. It uses a temporary directory and an ephemeral local port. None of these steps qualifies an external sandbox.
+The warehouse writes DuckDB spot, rolling, per-strike and request-hash relations in the archive directory. The rehearsal compares ten synthetic shadow sessions with five local paper sessions and performs restore checks. The benchmark commands are alternatives. The first runs one worker and stops the sweep after the first completed batch over budget. The second finishes all 266 windows with ten local processes. Set `--workers` from 1 to 16 to suit the host. Parallel timed runs include pool startup and shutdown, so work in flight can extend elapsed time beyond 45 seconds. Both modes reuse verified input files and recompute every tested setting in OpenAlgo. The memory estimate sums sampled process peaks within each phase and reports the larger sum.
+
+Open [Operations](http://127.0.0.1:8731/ops) after a full sweep to inspect and download all 200 mock settings. The latest completed benchmark command replaces `benchmark.json`, including when a timed sweep ends early. Totals sum independent expiry windows with INR 100,000 starting capital each. Walk-forward studies use up to four worker processes for new windows within one year, then select the following year's parameters after all results arrive.
+
+Release rehearsal needs the current Git commit and its parent. It uses a temporary directory and an ephemeral local port. None of these steps qualifies an external sandbox.
