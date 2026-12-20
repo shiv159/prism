@@ -60,8 +60,8 @@ async function refresh(){
     el('risk').textContent=s.risk?s.open+' positions · ₹'+s.risk.exposure.toLocaleString('en-IN')+' gross exposure · ₹'+s.risk.margin.toLocaleString('en-IN')+' margin · '+s.ticks+' ticks':'No stream risk snapshot'
     const bench=s.benchmark
     showGrid(bench)
-    el('host').textContent=bench?bench.platform+' · '+(bench.workers||1)+' worker(s) · '+(bench.peak_bytes/1e6).toFixed(1)+' MB '+(bench.memory_measure||'peak memory')+' · '+bench.created.slice(0,10):'Run the offline benchmark to record timings.'
-    if(bench)table('performance',[['Run','Seconds','Target','Batches','Result'],...[bench.single,bench.sweep].map(r=>[r.combinations+' settings',r.seconds,r.budget_seconds+' s',r.batches+' / '+bench.windows,r.passed?'Passed':r.complete?'Over target':'Incomplete'])])
+    el('host').textContent=bench?(bench.engine||'OpenAlgo public SDK')+(bench.public_parity===true?' · All 200 settings match public SDK':bench.public_parity===false?' · No public reference':'')+' · '+bench.platform+' · '+(bench.workers||1)+' worker(s) · '+(bench.peak_bytes/1e6).toFixed(1)+' MB '+(bench.memory_measure||'peak memory')+' · '+bench.created.slice(0,10):'Run the offline benchmark to record timings.'
+    if(bench)table('performance',[['Run','Seconds','Target','Batches','Engine runs','Result'],...[bench.single,bench.sweep].map(r=>[r.combinations===1?'1 setting':r.combinations+' settings',r.seconds,r.budget_seconds+' s',r.batches+' / '+bench.windows,(r.distinct_runs??r.batches*r.combinations).toLocaleString(),r.passed?'Passed':r.complete?'Over target':'Incomplete'])])
     const rehearsal=s.rehearsal
     el('rehearsal').textContent=rehearsal?rehearsal.created.slice(0,10)+' · '+rehearsal.verified_files+' files verified · 0 real sandbox sessions':'No offline rehearsal recorded.'
     if(rehearsal)table('drills',[['Date','Shadow decisions','Paper fills','Recovered','Flat'],...rehearsal.sessions.map(x=>[x.date,x.shadow,x.paper??'—',x.recovered??'—',x.flat?'Yes':'—'])])

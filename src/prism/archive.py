@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 from openalgo.backtest import calendar, reference
 from .data import IST
-from . import dhan
 from .history import validate_frame
 
 
@@ -56,6 +55,8 @@ def generate(market, days, seed, expiry, capture=None):
             )
         )
     sessions = [str(d.date()) for d in days]
+    from . import dhan
+
     client = dhan.MockHistory(
         sessions[0], sessions[-1], pd.concat(rows, ignore_index=True), scale
     )

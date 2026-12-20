@@ -1,5 +1,6 @@
 """Offline synthetic NIFTY catalog. All session dates and expiries come from OpenAlgo."""
 
+from datetime import date
 import hashlib
 import io
 import re
@@ -7,7 +8,6 @@ from functools import lru_cache
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-import duckdb
 import numpy as np
 import pandas as pd
 from openalgo.backtest import calendar, reference
@@ -61,67 +61,56 @@ def built_in():
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
+MINUTES = tuple(f" {i // 60:02d}:{i % 60:02d}" for i in range(555, 930))
+
+
 def validate_frame(frame, *, sessions=None, scale=1):
     columns = COLUMNS[:6] + [f"{k * scale}{s}" for k, s in LEGS]
     if list(frame.columns) != columns or not 1 <= len(frame) <= (
         6000 if sessions is None else 375 * len(sessions)
     ):
         raise ValueError("Use the sample column order and up to 6,000 rows.")
-    if (
-        not isinstance(frame.index, pd.RangeIndex)
-        or not frame.timestamp.astype(str)
-        .str.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")
-        .all()
+    stamps = frame.timestamp.tolist()
+    if not isinstance(frame.index, pd.RangeIndex) or not all(
+        isinstance(t, str) for t in stamps
     ):
-        raise ValueError(
-            "Use exactly the template columns and YYYY-MM-DD HH:MM in IST."
-        )
-    stamps = pd.to_datetime(frame.timestamp, format="%Y-%m-%d %H:%M", errors="coerce")
-    if (
-        stamps.isna().any()
-        or stamps.duplicated().any()
-        or not stamps.is_monotonic_increasing
-    ):
-        raise ValueError(
-            "Minutes must be unique, ordered and formatted YYYY-MM-DD HH:MM in IST."
-        )
-    days = stamps.dt.strftime("%Y-%m-%d").unique().tolist()
+        raise ValueError("Expected YYYY-MM-DD HH:MM in IST.")
     expected = (
         sessions
         if sessions is not None
-        else [d for d in schedule() if days[0] <= d <= days[-1]]
+        else [d for d in schedule() if stamps[0][:10] <= d <= stamps[-1][:10]]
     )
-    if days != expected:
-        raise ValueError("Use consecutive trading sessions from the mock calendar.")
-    for i, day in enumerate(days):
-        index = pd.date_range(day + " 09:15", periods=375, freq="min")
-        if not index.equals(pd.DatetimeIndex(stamps.iloc[i * 375 : (i + 1) * 375])):
-            raise ValueError(
-                f"{day} needs all 375 minutes from 09:15 through 15:29 IST."
-            )
-    data = frame.iloc[:, 1:].apply(pd.to_numeric, errors="coerce").astype(float)
     if (
-        not np.isfinite(data.values).all()
-        or (data <= 0).any().any()
-        or (data > 100000).any().any()
+        expected != sorted(set(expected))
+        or any(date.fromisoformat(d).isoformat() != d for d in expected)
+        or stamps != [d + suffix for d in expected for suffix in MINUTES]
     ):
+        raise ValueError(
+            "Expected all 375 ordered minutes from 09:15 through 15:29 IST per trading session."
+        )
+    values = frame.iloc[:, 1:].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or values.min() <= 0 or values.max() > 100000:
         raise ValueError("Prices and VIX must be finite positive numbers.")
-    if (data.high < data[["open", "close"]].max(axis=1)).any() or (
-        data.low > data[["open", "close"]].min(axis=1)
+    opening, high, low, close = values[:, :4].T
+    if (high < np.maximum(opening, close)).any() or (
+        low > np.minimum(opening, close)
     ).any():
         raise ValueError("Spot OHLC is inconsistent.")
-    if not data.close.between(21926 * scale, 22074 * scale).all():
+    if close.min() < 21926 * scale or close.max() > 22074 * scale:
         raise ValueError("Spot outside the fixture strike range.")
-    prices = data.iloc[:, 5:].values
+    prices = values[:, 5:]
     if prices.min() <= 5 or not np.allclose(
         prices * 20, np.rint(prices * 20), rtol=0, atol=1e-7
     ):
         raise ValueError("Option quotes must exceed ₹5 and use ₹0.05 increments.")
-    data.insert(0, "timestamp", stamps.dt.strftime("%Y-%m-%d %H:%M"))
+    data = pd.DataFrame(values, columns=columns[1:])
+    data.insert(0, "timestamp", frame.timestamp.to_numpy())
     return data
 
 
 def encode(frame, fmt):
+    import duckdb
+
     if fmt == "csv":
         return frame.to_csv(index=False, lineterminator="\n").encode()
     with TemporaryDirectory() as tmp, duckdb.connect() as db:
@@ -149,6 +138,8 @@ class Catalog:
         return validate_frame(pd.read_csv(path))
 
     def add(self, raw, fmt):
+        import duckdb
+
         try:
             if fmt == "csv":
                 frame = pd.read_csv(io.BytesIO(raw), nrows=6001)

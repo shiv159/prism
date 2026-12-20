@@ -63,9 +63,14 @@ def scores(table):
     return [rows[p] for p in GRID]
 
 
-def run_span(span, root, grid):
+def run_span(span, root, grid, *, native=False):
     expiry, days = span
     frame, meta = Archive(root / "archive").fetch("NIFTY", expiry, days, 42)
+    if native:
+        from .native_orb import native as execute
+
+        rows, runs = execute(expiry, days, frame, GRID if grid else [(0, 2)])
+        return len(frame), int(meta["cached"]), rows, os.getpid(), peak_bytes(), runs
     model, args = inputs("NIFTY", expiry, days, frame)
     if grid:
         result = bt.optimize(
@@ -83,7 +88,8 @@ def run_span(span, root, grid):
     return len(frame), int(meta["cached"]), rows, os.getpid(), peak_bytes()
 
 
-def benchmark(root, full_grid=False, workers=1):
+def benchmark(root, full_grid=False, workers=1, native=False):
+    full_grid = full_grid or native
     if not 1 <= workers <= 16:
         raise ValueError("Expected 1 to 16 workers")
     spans = [
@@ -102,23 +108,31 @@ def benchmark(root, full_grid=False, workers=1):
         created=datetime.now(timezone.utc).isoformat(),
         windows=len(spans),
     )
-    report.update(workers=workers, result_cache=False)
+    report.update(
+        workers=workers,
+        result_cache=False,
+        engine="OpenAlgo native ORB" if native else "OpenAlgo public SDK",
+    )
     peaks = {}
     for grid in [False, True]:
-        minutes = hits = 0
+        minutes = hits = paths = 0
         totals = [[0.0, 0] for _ in range(200 if grid else 1)]
         start = perf_counter()
         run = partial(run_span, root=root, grid=grid)
+        if native:
+            run = partial(run, native=True)
         pool = ProcessPoolExecutor(workers) if workers > 1 else None
         try:
             # Bound outstanding work so the timed mode can stop early.
-            for offset in range(0, len(spans), workers * 2):
-                chunk = spans[offset : offset + workers * 2]
+            chunk_size = len(spans) if full_grid or not grid else workers * 2
+            for offset in range(0, len(spans), chunk_size):
+                chunk = spans[offset : offset + chunk_size]
                 results = pool.map(run, chunk) if pool else map(run, chunk)
-                for count, (size, hit, rows, pid, rss) in enumerate(
+                for count, (size, hit, rows, pid, rss, *extra) in enumerate(
                     results, offset + 1
                 ):
                     peaks[pid] = max(peaks.get(pid, 0), rss)
+                    paths += extra[0] if extra else len(rows)
                     hits += hit
                     minutes += size
                     for total, (profit, n) in zip(totals, rows, strict=True):
@@ -162,6 +176,7 @@ def benchmark(root, full_grid=False, workers=1):
             complete=count == len(spans),
             batches=count,
             cached=hits,
+            distinct_runs=paths,
         )
         print(json.dumps(report["sweep" if grid else "single"]), flush=True)
         report["peak_bytes"] = max(
@@ -171,11 +186,43 @@ def benchmark(root, full_grid=False, workers=1):
         peaks.clear()
     report["memory_measure"] = "maximum phase sum of sampled process peaks"
     report["memory_passed"] = report["peak_bytes"] <= 4000000000
-    path = root / "benchmark.json"
+    publish(root, report, native)
+    return report
+
+
+def publish(root, report, native):
+    # Historical totals are read only after both uncached runs finish.
+    baseline = root / "benchmark-public.json"
+    if native:
+        report["public_parity"] = False
+        if baseline.exists():
+            original = json.loads(baseline.read_bytes())
+            if (
+                original.get("engine", "OpenAlgo public SDK") != "OpenAlgo public SDK"
+                or any(
+                    original.get(key) != report[key]
+                    for key in ("market", "seed", "windows", "settings")
+                )
+                or any(
+                    original[phase][k] != report[phase][k]
+                    for phase in ("single", "sweep")
+                    for k in ("minutes", "trades", "complete", "batches")
+                )
+            ):
+                raise ValueError(
+                    "Native benchmark differs from the public OpenAlgo report"
+                )
+            report["public_parity"] = True
+            report["reference_created"] = original["created"]
+    elif report["sweep"]["complete"]:
+        save(baseline, report)
+    save(root / "benchmark.json", report)
+
+
+def save(path, report):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(report, indent=2), encoding="utf8")
     tmp.replace(path)
-    return report
 
 
 if __name__ == "__main__":
@@ -203,6 +250,11 @@ if __name__ == "__main__":
         default=1,
         help="Independent expiry processes, 1 to 16 (default 1)",
     )
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Run the full mock ORB grid through the pinned OpenAlgo kernel and group identical orders",
+    )
     opts = parser.parse_args()
-    report = benchmark(opts.root, opts.full_grid, opts.workers)
+    report = benchmark(opts.root, opts.full_grid, opts.workers, opts.native)
     print(json.dumps({k: v for k, v in report.items() if k != "settings"}))

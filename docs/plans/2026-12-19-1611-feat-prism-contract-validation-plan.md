@@ -36,7 +36,7 @@ execution: code
 - [x] Validate 50 shortened replays and a 3,750-bar warm-up on the fixture. Rehearse shared exposure and restart across options and futures.
 - [x] Rehearse alerts, holiday checks, backups, temporary restore, failed canary and rollback. Compare ten shadow sessions and five paper sessions in isolation.
 - [x] [Parallel OpenAlgo runs](https://github.com/shiv159/prism/commit/9e37a82) passed [160 tests on each CI platform](https://github.com/shiv159/prism/actions/runs/50606842231). The full Windows NIFTY sweep completed all 200 settings across 266 windows with an estimated 1.37 GB process memory footprint. [Operations](http://127.0.0.1:8731/ops) exports all rows.
-- [ ] **Next — fresh execution speed.** Single replay improved from 63.214 s to 15.276 s against 5 s. Full sweep took 840.891 s against 45 s. Profile OpenAlgo event callbacks and instrument setup before further changes. Preserve dated contracts, next-open fills, costs and trade parity. Keep verified result reuse separate from uncached timings.
+- [x] **M4 mock performance.** The optional pinned OpenAlgo native benchmark met all three targets twice. Latest single replay 4.090 s, full sweep 25.485 s, estimated memory 0.87 GB. All 200 net totals and trade counts matched the public SDK. See [measurement scope and reproduction](../evidence/offline-operations.md#benchmark-reproduction). The public SDK path remains available as a reference and still exceeds the time limits.
 
 ### External validation still required
 

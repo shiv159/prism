@@ -160,10 +160,15 @@ uv run --frozen python -m src.prism.warehouse --market BANKNIFTY
 uv run --frozen python -m src.prism.rehearsal
 uv run --frozen python -m src.prism.benchmark
 uv run --frozen python -m src.prism.benchmark --full-grid --workers 10
+uv run --frozen python -m src.prism.benchmark --native --workers 8
 uv run --frozen python scripts/rehearse_release.py
 ```
 
-The warehouse writes DuckDB spot, rolling, per-strike and request-hash relations in the archive directory. The rehearsal compares ten synthetic shadow sessions with five local paper sessions and performs restore checks. The benchmark commands are alternatives. The first runs one worker and stops the sweep after the first completed batch over budget. The second finishes all 266 windows with ten local processes. Set `--workers` from 1 to 16 to suit the host. Parallel timed runs include pool startup and shutdown, so work in flight can extend elapsed time beyond 45 seconds. Both modes reuse verified input files and recompute every tested setting in OpenAlgo. The memory estimate sums sampled process peaks within each phase and reports the larger sum.
+The warehouse writes DuckDB spot, rolling, per-strike and request-hash relations in the archive directory. The rehearsal compares ten synthetic shadow sessions with five local paper sessions and performs restore checks. The benchmark commands are alternatives. The first runs one worker and stops the sweep after the first completed batch over budget. The second finishes all 266 windows with ten local processes. Set `--workers` from 1 to 16 to suit the host. Parallel timed runs include pool startup and shutdown, so work in flight can extend elapsed time beyond 45 seconds. All modes reuse verified input batches and compute fresh results.
+
+The third command runs the full five-year mock NIFTY ORB benchmark using the native engine in OpenAlgo 2.4.1. This opt-in path groups settings with identical dated orders within each expiry. It uses internal SDK interfaces and stops on unexpected fills or a different SDK version. Use the second command for the public SDK reference. It saves a complete sweep as `benchmark-public.json`. When that file exists, the native command checks all 200 totals and trade counts before publishing. A mismatch leaves the previous dashboard report intact. Without a reference the dashboard labels the run unverified. See [profiling and measured limits](docs/evidence/offline-operations.md#benchmark-reproduction).
+
+The memory estimate sums sampled process peaks within each phase and reports the larger sum.
 
 Open [Operations](http://127.0.0.1:8731/ops) after a full sweep to inspect and download all 200 mock settings. The latest completed benchmark command replaces `benchmark.json`, including when a timed sweep ends early. Totals sum independent expiry windows with INR 100,000 starting capital each. Walk-forward studies use up to four worker processes for new windows within one year, then select the following year's parameters after all results arrive.
 

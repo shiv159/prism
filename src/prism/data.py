@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import duckdb
 from .core import Bar
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -29,6 +28,8 @@ def sample():
 
 
 def store(path: Path, frame=None):
+    import duckdb
+
     import pandas as pd
     from .history import LEGS, schedule, built_in
 
@@ -64,6 +65,8 @@ def store(path: Path, frame=None):
 
 
 def load(path):
+    import duckdb
+
     with duckdb.connect(str(path), read_only=True) as db:
         bars = tuple(
             Bar(ts.astimezone(IST), *fields)
