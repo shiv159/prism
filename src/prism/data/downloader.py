@@ -1,0 +1,430 @@
+"""Read-only Dhan v2 historical probe and download-once DuckDB writer."""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import time as time_mod
+
+import duckdb
+import httpx
+
+from prism.credentials import DhanCreds
+from prism.lock import FileLock
+import probe_dhan
+
+ALLOWED_ENDPOINTS = frozenset(
+    {
+        "https://api.dhan.co/v2/charts/intraday",
+        "https://api.dhan.co/v2/charts/rollingoption",
+    }
+)
+MAX_GATE1_REQUESTS = 10
+MIN_SPACING_SECONDS = 0.26
+_IST = timezone(timedelta(hours=5, minutes=30))
+_MARKET_OPEN = time(8, 55)
+_MARKET_CLOSE = time(16, 0)
+
+_DHAN_ERROR_MAP = {
+    "805": "rate limit exceeded (5 req/s or 100,000/day Data API quota)",
+    "806": "Data API plan is not active on this Dhan account",
+    "807": "authentication failed: access token expired",
+    "808": "authentication failed: invalid client ID or token",
+    "809": "authentication failed: invalid token",
+    "810": "authentication failed: client ID invalid",
+    "RL001": "rate limit exceeded (RL001: 5 req/s or 100,000/day Data API quota)",
+    "DH-901": "authentication failed (DH-901: invalid or expired access token)",
+    "DH-902": "Data API plan is not active or unauthorized (DH-902)",
+    "DH-904": "rate limit exceeded or temporary throttling (DH-904)",
+    "DH-911": "static IP rejected or required (DH-911; read-only data APIs do not require static IP)",
+}
+
+
+def map_dhan_error(code: str | int | None, fallback: str = "Dhan API error") -> str:
+    if code is None:
+        return fallback
+    key = str(code).strip()
+    return _DHAN_ERROR_MAP.get(key, f"{fallback} (code={key})")
+
+
+def stage1_strike_offsets(max_abs_offset: int, *, is_near_expiry: bool = True) -> range:
+    """Unconditional Stage 1 strike floor with zero full-day high/low lookahead."""
+    cap = 10 if is_near_expiry else 3
+    half = min(cap, max(5, abs(int(max_abs_offset)) + 2))
+    return range(-half, half + 1)
+
+
+def _check_market_hours(now_ist: datetime | None, *, allow_market_hours: bool) -> None:
+    if allow_market_hours:
+        return
+    current = (now_ist or datetime.now(_IST)).astimezone(_IST)
+    if current.weekday() < 5 and _MARKET_OPEN <= current.time() <= _MARKET_CLOSE:
+        raise RuntimeError(
+            "Refusing Dhan historical probe during market hours (08:55-16:00 IST Mon-Fri) "
+            "without explicit override."
+        )
+
+
+def _params_hash(endpoint: str, params: dict) -> str:
+    blob = json.dumps({"endpoint": endpoint, "params": params}, sort_keys=True).encode("utf-8")
+    return sha256(blob).hexdigest()
+
+
+def _normalize_ts_list(values: list) -> list[int]:
+    normalized = []
+    for raw in values:
+        ts = int(raw)
+        if ts % 60 != 0:
+            raise ValueError(f"Expected UTC epoch minute timestamp divisible by 60, got {ts}")
+        normalized.append(ts)
+    return normalized
+
+
+def _extract_error_code(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if isinstance(payload, dict):
+        return payload.get("errorCode") or payload.get("code")
+    return None
+
+
+def _write_reports(ledger_dir: Path, summary: dict) -> None:
+    (ledger_dir / "report.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    lines = [
+        "# Dhan Historical Validation Report",
+        "",
+        f"- **Status:** {summary['status']}",
+        f"- **Confirmed requests:** {summary['confirmed']} / {summary['planned']}",
+        f"- **Budget cap:** {summary['max_requests']}",
+        f"- **Stopped reason:** {summary['stopped_reason'] or 'none'}",
+        f"- **Credential fingerprint:** `{summary['credential_fingerprint']}`",
+        "",
+        "| # | Route | Underlying | Day | Rows | Outcome |",
+        "|---|---|---|---|---|---|",
+    ]
+    for item in summary["cases"]:
+        lines.append(
+            f"| {item['attempt']} | {item['route']} | {item.get('underlying', '')} | "
+            f"{item.get('day', '')} | {item.get('rows', 0)} | {item['outcome']} |"
+        )
+    lines.extend(
+        [
+            "",
+            "> Note: Raw REST `intraday` calls in `probe_dhan.request` currently send boolean `oi: false`; "
+            "`dhan-api-docs.md` shows string `\"false\"`. First live authorized probe confirms provider acceptance.",
+            "> Note: Credentials and HTTP auth headers are redacted from all ledger and report files.",
+            "",
+        ]
+    )
+    (ledger_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def run_probe(
+    creds: DhanCreds,
+    cases: list[dict],
+    ledger_dir: Path | str,
+    *,
+    max_requests: int = MAX_GATE1_REQUESTS,
+    min_spacing_s: float = MIN_SPACING_SECONDS,
+    transport: httpx.BaseTransport | None = None,
+    check_market_hours: bool = True,
+    now_ist: datetime | None = None,
+    allow_market_hours: bool = False,
+    pause_fn=time_mod.sleep,
+) -> dict:
+    """Execute up to 10 read-only historical requests with zero retries and exclusive JSONL ledger."""
+    if not (1 <= max_requests <= MAX_GATE1_REQUESTS):
+        raise ValueError(f"max_requests must be between 1 and {MAX_GATE1_REQUESTS}, got {max_requests}")
+    if len(cases) > max_requests:
+        raise ValueError(f"Case count {len(cases)} exceeds budget cap {max_requests}")
+
+    _check_market_hours(now_ist, allow_market_hours=allow_market_hours if check_market_hours else True)
+
+    # Validate every route and URL BEFORE opening the ledger or sending any request.
+    planned_requests: list[tuple[dict, str, dict]] = []
+    for case in cases:
+        endpoint, body = probe_dhan.request(case)
+        if endpoint not in ALLOWED_ENDPOINTS:
+            raise ValueError(f"Blocked non-historical endpoint: {endpoint}")
+        planned_requests.append((case, endpoint, body))
+
+    out_dir = Path(ledger_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = out_dir / "ledger.jsonl"
+
+    results: list[dict] = []
+    case_summaries: list[dict] = []
+    stopped_reason: str | None = None
+    confirmed = 0
+
+    with (
+        ledger_path.open("x", encoding="utf-8") as ledger,
+        httpx.Client(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=15.0,
+        ) as client,
+    ):
+        def record(**fields) -> None:
+            ledger.write(json.dumps(fields, sort_keys=True) + "\n")
+            ledger.flush()
+            os.fsync(ledger.fileno())
+
+        for idx, (case, endpoint, body) in enumerate(planned_requests, 1):
+            if idx > 1 and min_spacing_s > 0:
+                pause_fn(min_spacing_s)
+
+            req_hash = _params_hash(endpoint, body)
+            record(
+                attempt=idx,
+                endpoint=endpoint,
+                params_hash=req_hash,
+                params=body,
+                headers={"access-token": "<redacted>"},
+            )
+            try:
+                response = client.post(
+                    endpoint,
+                    json=body,
+                    headers={"access-token": creds.access_token},
+                )
+            except httpx.HTTPError as exc:
+                stopped_reason = f"transport error: {type(exc).__name__}"
+                record(attempt=idx, stop=stopped_reason)
+                case_summaries.append(
+                    {
+                        "attempt": idx,
+                        "route": case["route"],
+                        "underlying": case.get("underlying"),
+                        "day": case.get("day"),
+                        "rows": 0,
+                        "outcome": stopped_reason,
+                    }
+                )
+                break
+
+            if response.status_code != 200:
+                err_code = _extract_error_code(response)
+                mapped = map_dhan_error(err_code, fallback=f"HTTP {response.status_code}")
+                stopped_reason = f"HTTP {response.status_code}: {mapped}"
+                record(attempt=idx, status=response.status_code, error_code=err_code, stop=stopped_reason)
+                case_summaries.append(
+                    {
+                        "attempt": idx,
+                        "route": case["route"],
+                        "underlying": case.get("underlying"),
+                        "day": case.get("day"),
+                        "rows": 0,
+                        "outcome": stopped_reason,
+                    }
+                )
+                break
+
+            try:
+                payload = response.json()
+                is_rolling = case["route"] == "rollingoption"
+                if is_rolling:
+                    row = payload["data"][case["side"].lower()]
+                    if row is None:
+                        raise ValueError("rollingoption side payload is null")
+                else:
+                    row = payload
+                probe_dhan.validate(row, is_rolling)
+                times = _normalize_ts_list(row["timestamp"])
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                stopped_reason = f"schema mismatch: {type(exc).__name__}"
+                record(attempt=idx, stop=stopped_reason)
+                case_summaries.append(
+                    {
+                        "attempt": idx,
+                        "route": case["route"],
+                        "underlying": case.get("underlying"),
+                        "day": case.get("day"),
+                        "rows": 0,
+                        "outcome": stopped_reason,
+                    }
+                )
+                break
+
+            confirmed += 1
+            record(
+                attempt=idx,
+                observed=idx,
+                status=200,
+                rows=len(times),
+                first_ts=times[0],
+                last_ts=times[-1],
+            )
+            results.append(
+                {
+                    "case": case,
+                    "endpoint": endpoint,
+                    "params": body,
+                    "params_hash": req_hash,
+                    "row": row,
+                }
+            )
+            case_summaries.append(
+                {
+                    "attempt": idx,
+                    "route": case["route"],
+                    "underlying": case.get("underlying"),
+                    "day": case.get("day"),
+                    "rows": len(times),
+                    "outcome": "OK",
+                }
+            )
+
+    summary = {
+        "status": "PASS" if (confirmed == len(planned_requests) and not stopped_reason) else "FAIL",
+        "confirmed": confirmed,
+        "planned": len(planned_requests),
+        "max_requests": max_requests,
+        "stopped_reason": stopped_reason,
+        "credential_fingerprint": creds.fingerprint(),
+        "cases": case_summaries,
+        "results": results,
+    }
+    redacted_report = {k: v for k, v in summary.items() if k != "results"}
+    _write_reports(out_dir, redacted_report)
+    return summary
+
+
+def store_raw_duckdb(db_path: Path | str, results: list[dict]) -> None:
+    """Persist validated Dhan raw rows using UTC epoch integer timestamps under FileLock."""
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name("prism.lock")
+
+    with FileLock(lock_path):
+        with duckdb.connect(str(target)) as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS index_1m (
+                    underlying VARCHAR NOT NULL,
+                    ts BIGINT NOT NULL,
+                    open DOUBLE NOT NULL,
+                    high DOUBLE NOT NULL,
+                    low DOUBLE NOT NULL,
+                    close DOUBLE NOT NULL,
+                    volume DOUBLE NOT NULL,
+                    open_interest DOUBLE NOT NULL,
+                    PRIMARY KEY (underlying, ts)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS opt_rolling_1m (
+                    underlying VARCHAR NOT NULL,
+                    expiry_flag VARCHAR NOT NULL,
+                    expiry_code INTEGER NOT NULL,
+                    rel_strike INTEGER NOT NULL,
+                    opt_type VARCHAR NOT NULL,
+                    ts BIGINT NOT NULL,
+                    open DOUBLE NOT NULL,
+                    high DOUBLE NOT NULL,
+                    low DOUBLE NOT NULL,
+                    close DOUBLE NOT NULL,
+                    volume DOUBLE NOT NULL,
+                    strike DOUBLE NOT NULL,
+                    spot DOUBLE NOT NULL,
+                    iv DOUBLE NOT NULL,
+                    oi DOUBLE NOT NULL,
+                    PRIMARY KEY (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts)
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS download_log (
+                    endpoint VARCHAR NOT NULL,
+                    params_hash VARCHAR NOT NULL,
+                    rows INTEGER NOT NULL,
+                    recorded_at BIGINT NOT NULL,
+                    PRIMARY KEY (endpoint, params_hash)
+                )
+                """
+            )
+
+            now_epoch = int(datetime.now(timezone.utc).timestamp())
+            for item in results:
+                case = item["case"]
+                endpoint = item["endpoint"]
+                params = item["params"]
+                req_hash = item.get("params_hash") or _params_hash(endpoint, params)
+                row = item["row"]
+                times = _normalize_ts_list(row["timestamp"])
+
+                if case["route"] == "intraday":
+                    ois = row.get("open_interest") or [0.0] * len(times)
+                    records = [
+                        (
+                            case["underlying"],
+                            ts,
+                            float(row["open"][i]),
+                            float(row["high"][i]),
+                            float(row["low"][i]),
+                            float(row["close"][i]),
+                            float(row["volume"][i]),
+                            float(ois[i]),
+                        )
+                        for i, ts in enumerate(times)
+                    ]
+                    con.executemany(
+                        """
+                        INSERT OR IGNORE INTO index_1m
+                        (underlying, ts, open, high, low, close, volume, open_interest)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        records,
+                    )
+                elif case["route"] == "rollingoption":
+                    records = [
+                        (
+                            case["underlying"],
+                            case["expiry"],
+                            int(case["code"]),
+                            int(case["offset"]),
+                            case["side"],
+                            ts,
+                            float(row["open"][i]),
+                            float(row["high"][i]),
+                            float(row["low"][i]),
+                            float(row["close"][i]),
+                            float(row["volume"][i]),
+                            float(row["strike"][i]),
+                            float(row["spot"][i]),
+                            float(row["iv"][i]),
+                            float(row["oi"][i]),
+                        )
+                        for i, ts in enumerate(times)
+                    ]
+                    con.executemany(
+                        """
+                        INSERT OR IGNORE INTO opt_rolling_1m
+                        (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
+                         open, high, low, close, volume, strike, spot, iv, oi)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        records,
+                    )
+                else:
+                    raise ValueError(f"Unsupported route for DuckDB storage: {case['route']}")
+
+                con.execute(
+                    """
+                    INSERT OR IGNORE INTO download_log (endpoint, params_hash, rows, recorded_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (endpoint, req_hash, len(times), now_epoch),
+                )
+            con.execute("CHECKPOINT")

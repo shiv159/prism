@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from .core import Bar
+from ..core import Bar
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -31,7 +31,7 @@ def store(path: Path, frame=None):
     import duckdb
 
     import pandas as pd
-    from .history import LEGS, schedule, built_in
+    from ..history import LEGS, schedule, built_in
 
     if frame is None:
         frame = built_in().loc[lambda x: x.timestamp.str.startswith("2026-03-10")]
