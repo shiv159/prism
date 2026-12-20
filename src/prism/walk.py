@@ -85,7 +85,12 @@ def engine_key():
     for name in ("openalgo", "numpy", "pandas"):
         key.update(version(name).encode())
     for name in ("walk", "replay", "core", "strategies", "archive", "dhan", "history"):
-        key.update(Path(__file__).with_name(name + ".py").read_bytes())
+        candidate = Path(__file__).with_name(name + ".py")
+        if not candidate.is_file():
+            legacy = Path(__file__).with_name(name) / "legacy.py"
+            if legacy.is_file():
+                candidate = legacy
+        key.update(candidate.read_bytes())
     return key.hexdigest()
 
 

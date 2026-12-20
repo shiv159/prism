@@ -95,3 +95,50 @@ def test_report_redacts_api_key_and_webhook_token(tmp_path: Path) -> None:
         content = (report_dir / fname).read_text(encoding="utf-8")
         assert raw_key not in content
         assert raw_wh not in content
+
+
+def test_report_scrubs_secrets_from_failure_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from prism.live.oa import OpenAlgoGateway
+
+    raw_key = "LEAK_API_KEY_TEST_987"
+    raw_wh = "LEAK_WH_TOKEN_TEST_654"
+    server, _state, host, ws_url = start_mock_openalgo_server()
+    try:
+        creds = OpenAlgoCreds(host=host, ws_url=ws_url, api_key=raw_key, webhook_token=raw_wh)
+
+        def boom(self, *args, **kwargs):
+            raise RuntimeError(f"boom {raw_key} {raw_wh}")
+
+        monkeypatch.setattr(OpenAlgoGateway, "list_strategies", boom)
+        report_dir = tmp_path / "qual-scrub"
+        run_qualification(creds, _isolated_report(), report_dir, mode="read-only")
+        for fname in ("report.json", "report.md"):
+            content = (report_dir / fname).read_text(encoding="utf-8")
+            assert raw_key not in content
+            assert raw_wh not in content
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_c07_starts_batch_strategy_not_signal(tmp_path: Path) -> None:
+    server, state, host, ws_url = start_mock_openalgo_server()
+    try:
+        creds = OpenAlgoCreds(host=host, ws_url=ws_url, api_key="KEY_BATCH", webhook_token="WH_BATCH")
+        summary = run_qualification(
+            creds,
+            _isolated_report(),
+            tmp_path / "qual-batch-start",
+            mode="run-authorized",
+            authorize_sandbox_orders=True,
+            strategy_id=1,
+            batch_strategy_id=2,
+        )
+        assert summary["status"] == "PASS"
+        starts = [body for path, body in state.requests if path == "/api/v1/strategy/start"]
+        assert len(starts) == 1
+        assert starts[0]["strategy_id"] == 2
+        assert starts[0]["mode"] == "sandbox"
+    finally:
+        server.shutdown()
+        server.server_close()

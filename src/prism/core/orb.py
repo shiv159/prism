@@ -71,6 +71,14 @@ def evaluate_orb(
         return []
 
     ordered = bars_1m.sort_values("ts", kind="mergesort").reset_index(drop=True)
+    ist_dates = {
+        datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(_IST).date()
+        for ts in ordered["ts"]
+    }
+    if len(ist_dates) > 1:
+        raise ValueError(
+            f"evaluate_orb expects a single IST trading session, got {len(ist_dates)} dates."
+        )
     opening = ordered.iloc[:range_minutes]
     or_high = float(opening["high"].max())
     or_low = float(opening["low"].min())

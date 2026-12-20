@@ -28,7 +28,7 @@ if (-not (Test-Path $envPath)) {
     $pepper = $lines[1]
     $fernetSalt = $lines[2]
 
-    @"
+$envContent = @"
 APP_KEY='$appKey'
 API_KEY_PEPPER='$pepper'
 FERNET_SALT='$fernetSalt'
@@ -46,7 +46,9 @@ BROKER_CONNECTION_KEEPALIVE='FALSE'
 VALID_BROKERS='dhan_sandbox'
 DATABASE_URL='sqlite:///db/openalgo.db'
 SANDBOX_DATABASE_URL='sqlite:///db/sandbox.db'
-"@ | Set-Content -Path $envPath -Encoding UTF8
+"@
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($envPath, $envContent + "`r`n", $utf8NoBom)
     Write-Output "Created isolated .env at $envPath (VALID_BROKERS='dhan_sandbox', loopback-only)."
 } else {
     Write-Output "Existing .env preserved at $envPath."

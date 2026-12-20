@@ -17,42 +17,17 @@ def option_round_trip_cost(
     brokerage=DEFAULT_BROKERAGE,
 ) -> float:
     """Compute statutory + flat-20 brokerage costs via OpenAlgo's contract-note model."""
-    entry_side = "BUY"
-    exit_side = "SELL"
-    raw = pd.DataFrame(
-        [
-            {"side": entry_side, "price": float(entry_price), "quantity": int(quantity), "segment": "NFO_OPT"},
-            {"side": exit_side, "price": float(exit_price), "quantity": int(quantity), "segment": "NFO_OPT"},
-        ]
-    )
-    if trade_date is not None:
-        raw["date"] = trade_date
-    try:
-        accrued = costs.trade_costs(raw, brokerage=brokerage, rounding="contract_note")
-        noted = costs.contract_note(accrued)
-        for col in ("total", "total_cost"):
-            if col in noted.columns:
-                return float(noted[col].sum())
-    except Exception:
-        pass
-    # Deterministic per-leg fallback via public costs.trade_cost
-    c_in = costs.trade_cost(
-        entry_side,
-        float(entry_price),
-        quantity=int(quantity),
+    accrued = costs.trade_costs(
+        ["BUY", "SELL"],
+        [float(entry_price), float(exit_price)],
+        [int(quantity), int(quantity)],
         date=trade_date,
         segment="NFO_OPT",
         brokerage=brokerage,
+        rounding="contract_note",
     )
-    c_out = costs.trade_cost(
-        exit_side,
-        float(exit_price),
-        quantity=int(quantity),
-        date=trade_date,
-        segment="NFO_OPT",
-        brokerage=brokerage,
-    )
-    return float(c_in.total + c_out.total)
+    noted = costs.contract_note(accrued)
+    return float(noted["total"].sum())
 
 
 __all__ = [

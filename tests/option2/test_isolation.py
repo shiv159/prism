@@ -89,6 +89,7 @@ def test_fails_if_live_broker_in_valid_brokers(tmp_path: Path) -> None:
         {"NGROK_ALLOW": "TRUE"},
         {"BROKER_CONNECTION_KEEPALIVE": "TRUE"},
         {"SANDBOX_DATABASE_URL": "sqlite:///db/live.db"},
+        {"ZMQ_HOST": "0.0.0.0"},
     ],
 )
 def test_fails_if_non_loopback_or_debug_or_ngrok_enabled(
@@ -123,3 +124,22 @@ def test_report_contains_no_secret_values(tmp_path: Path) -> None:
         "SUPER_SECRET_FERNET_SALT_DO_NOT_LEAK",
     ):
         assert secret not in dumped
+
+
+def test_fails_if_worktree_dirty(tmp_path: Path) -> None:
+    oa_dir = _init_fake_openalgo(tmp_path / "oa-dirty")
+    (oa_dir / "pyproject.toml").write_text(
+        '[project]\nname = "openalgo"\nversion = "2.0.4.3"\n# local edit\n',
+        encoding="utf-8",
+    )
+    report = audit_openalgo(oa_dir)
+    assert report.isolated is False
+    assert any("clean" in f.lower() or "dirty" in f.lower() for f in report.failures)
+
+
+def test_reads_utf8_bom_env_file(tmp_path: Path) -> None:
+    oa_dir = _init_fake_openalgo(tmp_path / "oa-bom")
+    env_path = oa_dir / ".env"
+    env_path.write_bytes(b"\xef\xbb\xbf" + env_path.read_bytes())
+    report = audit_openalgo(oa_dir)
+    assert report.isolated is True, f"unexpected failures: {report.failures}"

@@ -9,44 +9,42 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$resolved = [System.IO.Path]::GetFullPath($SecretsDir)
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path.TrimEnd('\') + '\'
+$resolved = [System.IO.Path]::GetFullPath($SecretsDir).TrimEnd('\') + '\'
 
 if ($resolved.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to create secrets directory inside repository: $resolved"
 }
 
-$dataDir = if ($env:PRISM_DATA_DIR) { [System.IO.Path]::GetFullPath($env:PRISM_DATA_DIR) } else { "C:\trading\prism-data" }
+$rawDataDir = if ($env:PRISM_DATA_DIR) { [System.IO.Path]::GetFullPath($env:PRISM_DATA_DIR) } else { "C:\trading\prism-data" }
+$dataDir = $rawDataDir.TrimEnd('\') + '\'
 if ($resolved.StartsWith($dataDir, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to create secrets directory inside PRISM_DATA_DIR: $resolved"
 }
 
-if (-not (Test-Path $resolved)) {
-    New-Item -ItemType Directory -Path $resolved -Force | Out-Null
+$resolvedDir = $resolved.TrimEnd('\')
+if (-not (Test-Path $resolvedDir)) {
+    New-Item -ItemType Directory -Path $resolvedDir -Force | Out-Null
 }
 
-# Restrict directory access to the current Windows user only.
-icacls $resolved /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+# Restrict directory access to the current Windows user SID only (domain-safe).
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $resolvedDir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed to apply user-only ACL to $resolved"
+    throw "Failed to apply user-only ACL to $resolvedDir"
 }
 
-$dhanExample = Join-Path $resolved "dhan.env.example"
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$dhanExample = Join-Path $resolvedDir "dhan.env.example"
 if (-not (Test-Path $dhanExample)) {
-    @"
-DHAN_CLIENT_ID=your_client_id
-DHAN_ACCESS_TOKEN=your_access_token
-"@ | Set-Content -Path $dhanExample -Encoding UTF8
+    $dhanContent = "DHAN_CLIENT_ID=your_client_id`r`nDHAN_ACCESS_TOKEN=your_access_token`r`n"
+    [System.IO.File]::WriteAllText($dhanExample, $dhanContent, $utf8NoBom)
 }
 
-$openAlgoExample = Join-Path $resolved "openalgo.env.example"
+$openAlgoExample = Join-Path $resolvedDir "openalgo.env.example"
 if (-not (Test-Path $openAlgoExample)) {
-    @"
-OPENALGO_HOST=http://127.0.0.1:5000
-OPENALGO_WS_URL=ws://127.0.0.1:8765
-OPENALGO_API_KEY=your_openalgo_api_key
-OPENALGO_WEBHOOK_TOKEN=your_optional_webhook_token
-"@ | Set-Content -Path $openAlgoExample -Encoding UTF8
+    $oaContent = "OPENALGO_HOST=http://127.0.0.1:5000`r`nOPENALGO_WS_URL=ws://127.0.0.1:8765`r`nOPENALGO_API_KEY=your_openalgo_api_key`r`nOPENALGO_WEBHOOK_TOKEN=your_optional_webhook_token`r`n"
+    [System.IO.File]::WriteAllText($openAlgoExample, $oaContent, $utf8NoBom)
 }
 
-Write-Output "Secrets directory ready at $resolved (user-only ACL applied; existing .env files untouched)."
+Write-Output "Secrets directory ready at $resolvedDir (user-only ACL applied; existing .env files untouched)."

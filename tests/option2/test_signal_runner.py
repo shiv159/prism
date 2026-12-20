@@ -35,7 +35,10 @@ class _MockOpenAlgoState:
     def __init__(self) -> None:
         self.analyze_mode = True
         self.delay_analyzer = 0.0
-        self.strategy_kind = "signal"
+        self.delay_webhook = 0.0
+        self.webhook_status = 200
+        self.strategy_kind: str | None = "signal"
+        self.live_enabled = False
         self.requests: list[tuple[str, dict]] = []
         self.lock = threading.Lock()
 
@@ -79,27 +82,37 @@ def _start_mock_server(state: _MockOpenAlgoState):
                 return
 
             if self.path == "/api/v1/strategy/status":
-                self._send(
-                    200,
-                    {
-                        "status": "success",
-                        "strategy": {
-                            "id": body.get("strategy_id", 1),
-                            "kind": state.strategy_kind,
-                            "status": "stopped",
-                        },
-                    },
-                )
+                # Exact OpenAlgo 2.0.4.3 envelope: {"status": "success", "data": {...}, "run": ...}
+                data = {
+                    "id": body.get("strategy_id", 1),
+                    "live_enabled": state.live_enabled,
+                    "status": "stopped",
+                }
+                if state.strategy_kind is not None:
+                    data["strategy_kind"] = state.strategy_kind
+                self._send(200, {"status": "success", "data": data, "run": None})
                 return
 
             if self.path == "/api/v1/strategy/start":
                 if body.get("mode") != "sandbox":
                     self._send(400, {"status": "error", "message": "mode required"})
                     return
+                if state.strategy_kind == "signal":
+                    self._send(400, {"status": "error", "message": "A signal strategy has no start."})
+                    return
                 self._send(200, {"status": "success", "run_id": 10, "mode": "sandbox"})
                 return
 
             if self.path.startswith("/strategy/webhook/"):
+                if state.delay_webhook > 0:
+                    time.sleep(state.delay_webhook)
+                if state.webhook_status >= 400:
+                    self._send(state.webhook_status, {"status": "error", "message": "rejected"})
+                    return
+                if body.get("action") in ("long_entry", "long_exit", "short_entry", "short_exit"):
+                    if body.get("leg_id") is None and not body.get("symbol"):
+                        self._send(400, {"status": "error", "message": "No leg matches this signal"})
+                        return
                 self._send(200, {"status": "success", "result": "accepted", "action": body.get("action")})
                 return
 
@@ -144,6 +157,7 @@ def test_blocks_dispatch_when_mode_flips_to_live_or_timeout() -> None:
                 side="CE",
                 offset=0,
                 quantity=65,
+                leg_id=1,
             )
         assert not any("/strategy/" in p for p, _ in state.requests)
 
@@ -159,6 +173,7 @@ def test_blocks_dispatch_when_mode_flips_to_live_or_timeout() -> None:
                 side="CE",
                 offset=0,
                 quantity=65,
+                leg_id=1,
             )
         assert not any("/strategy/" in p for p, _ in state.requests)
     finally:
@@ -182,6 +197,7 @@ def test_deduplicates_repeated_signal_for_same_bar_close() -> None:
             side="CE",
             offset=1,
             quantity=65,
+            leg_id=1,
         )
         second = dispatcher.dispatch_signal(
             action="long_entry",
@@ -191,18 +207,43 @@ def test_deduplicates_repeated_signal_for_same_bar_close() -> None:
             side="CE",
             offset=1,
             quantity=65,
+            leg_id=1,
         )
         assert first["status"] == "sent"
         assert second["status"] == "duplicate_ignored"
         webhook_calls = [r for r in state.requests if r[0].startswith("/strategy/webhook/")]
         assert len(webhook_calls) == 1
         assert webhook_calls[0][1]["strike"] == 25050
+        assert webhook_calls[0][1]["leg_id"] == 1
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_rejects_mismatched_signal_vs_batch_kind() -> None:
+def test_requires_leg_id_or_symbol_for_signal_action() -> None:
+    state = _MockOpenAlgoState()
+    server, host, ws_url = _start_mock_server(state)
+    try:
+        creds = OpenAlgoCreds(host=host, ws_url=ws_url, api_key="KEY_CANARY", webhook_token="WH_CANARY")
+        gw = OpenAlgoGateway(creds, _isolated_report(isolated=True), timeout=2.0)
+        dispatcher = SignalDispatcher(gw, strategy_id=1, webhook_token="WH_CANARY", lot_size=65)
+
+        with pytest.raises(ValueError):
+            dispatcher.dispatch_signal(
+                action="long_entry",
+                bar_close_ts=1773028560,
+                decision_close=25000.0,
+                step=50,
+                side="CE",
+                offset=0,
+                quantity=65,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rejects_mismatched_signal_vs_batch_kind_and_missing_kind() -> None:
     state = _MockOpenAlgoState()
     state.strategy_kind = "batch"
     server, host, ws_url = _start_mock_server(state)
@@ -219,10 +260,96 @@ def test_rejects_mismatched_signal_vs_batch_kind() -> None:
             side="CE",
             offset=0,
             quantity=65,
+            leg_id=1,
         )
         assert res["status"] == "refused"
         assert "kind" in res["reason"].lower()
+
+        # Missing strategy_kind must fail closed too.
+        state.strategy_kind = None
+        res_missing = dispatcher.dispatch_signal(
+            action="long_entry",
+            bar_close_ts=1773028620,
+            decision_close=25000.0,
+            step=50,
+            side="CE",
+            offset=0,
+            quantity=65,
+            leg_id=1,
+        )
+        assert res_missing["status"] == "refused"
         assert not any(p.startswith("/strategy/webhook/") for p, _ in state.requests)
+
+        # live_enabled=True in sandbox mode must raise SandboxBlockedError.
+        state.strategy_kind = "signal"
+        state.live_enabled = True
+        with pytest.raises(SandboxBlockedError):
+            dispatcher.dispatch_signal(
+                action="long_entry",
+                bar_close_ts=1773028680,
+                decision_close=25000.0,
+                step=50,
+                side="CE",
+                offset=0,
+                quantity=65,
+                leg_id=1,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_webhook_token_redacted_on_http_error() -> None:
+    state = _MockOpenAlgoState()
+    state.webhook_status = 400
+    secret_wh = "SUPER_SECRET_WH_TOKEN_XYZ_999"
+    server, host, ws_url = _start_mock_server(state)
+    try:
+        creds = OpenAlgoCreds(host=host, ws_url=ws_url, api_key="KEY_CANARY", webhook_token=secret_wh)
+        gw = OpenAlgoGateway(creds, _isolated_report(isolated=True), timeout=2.0)
+        with pytest.raises(RuntimeError) as exc_info:
+            gw.send_webhook_signal(secret_wh, "long_entry", {"leg_id": 1, "exchange": "NFO", "product": "NRML"})
+        assert secret_wh not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ambiguous_timeout_blocks_retry_duplicate() -> None:
+    state = _MockOpenAlgoState()
+    state.delay_webhook = 0.5
+    server, host, ws_url = _start_mock_server(state)
+    try:
+        creds = OpenAlgoCreds(host=host, ws_url=ws_url, api_key="KEY_CANARY", webhook_token="WH_CANARY")
+        gw = OpenAlgoGateway(creds, _isolated_report(isolated=True), timeout=0.2)
+        dispatcher = SignalDispatcher(gw, strategy_id=1, webhook_token="WH_CANARY", lot_size=65)
+
+        with pytest.raises(Exception):
+            dispatcher.dispatch_signal(
+                action="long_entry",
+                bar_close_ts=1773028560,
+                decision_close=25000.0,
+                step=50,
+                side="CE",
+                offset=0,
+                quantity=65,
+                leg_id=1,
+            )
+
+        # Retry for the exact same (strategy_id, bar_close_ts, action) must be blocked as duplicate/ambiguous.
+        state.delay_webhook = 0.0
+        retry = dispatcher.dispatch_signal(
+            action="long_entry",
+            bar_close_ts=1773028560,
+            decision_close=25000.0,
+            step=50,
+            side="CE",
+            offset=0,
+            quantity=65,
+            leg_id=1,
+        )
+        assert retry["status"] == "duplicate_ignored"
     finally:
         server.shutdown()
         server.server_close()
@@ -244,7 +371,8 @@ def test_rejects_bad_lot_multiple_and_cnc_on_fno() -> None:
                 step=50,
                 side="CE",
                 offset=0,
-                quantity=50,  # not multiple of 65
+                quantity=50,
+                leg_id=1,
             )
         with pytest.raises(ValueError):
             dispatcher.dispatch_signal(
@@ -255,6 +383,7 @@ def test_rejects_bad_lot_multiple_and_cnc_on_fno() -> None:
                 side="CE",
                 offset=0,
                 quantity=65,
+                leg_id=1,
                 product="CNC",
             )
     finally:

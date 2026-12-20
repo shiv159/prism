@@ -77,15 +77,26 @@ class OpenAlgoGateway:
         self.timeout = float(timeout)
         self._sdk_client = None
 
-    def _http_post(self, path: str, body: dict, *, include_apikey: bool = True) -> dict:
+    def _http_post(
+        self,
+        path: str,
+        body: dict,
+        *,
+        include_apikey: bool = True,
+        redacted_path: str | None = None,
+    ) -> dict:
+        display_path = redacted_path or path
         payload = dict(body)
         if include_apikey:
             payload["apikey"] = self.creds.api_key
         url = f"{self.creds.host}{path}"
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout) as client:
-            resp = client.post(url, json=payload)
+        try:
+            with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout) as client:
+                resp = client.post(url, json=payload)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OpenAlgo transport error ({type(exc).__name__}) on {display_path}") from None
         if resp.status_code >= 400:
-            raise RuntimeError(f"OpenAlgo HTTP {resp.status_code} on {path}")
+            raise RuntimeError(f"OpenAlgo HTTP {resp.status_code} on {display_path}")
         return resp.json()
 
     def sdk_client(self):
@@ -188,7 +199,12 @@ class OpenAlgoGateway:
         if action == "start":
             body["mode"] = "sandbox"
         logger.info("Sending Strategy RMS webhook action=%s", action)
-        return self._http_post(f"/strategy/webhook/{webhook_token}", body, include_apikey=False)
+        return self._http_post(
+            f"/strategy/webhook/{webhook_token}",
+            body,
+            include_apikey=False,
+            redacted_path="/strategy/webhook/<redacted>",
+        )
 
     # --- Read-only market/reference helpers via official SDK ---
 

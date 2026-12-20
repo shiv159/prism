@@ -80,6 +80,10 @@ def _validate_external_dir(candidate: Path) -> Path:
         default_data = Path(r"C:\trading\prism-data")
         if _is_within(resolved, default_data):
             raise CredentialError("Secrets directory must not be inside default prism-data directory.")
+    for od_var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        od_val = os.environ.get(od_var)
+        if od_val and _is_within(resolved, Path(od_val)):
+            raise CredentialError(f"Secrets directory must not be inside {od_var} synced storage.")
     return resolved
 
 
@@ -96,7 +100,7 @@ def secrets_dir() -> Path:
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue

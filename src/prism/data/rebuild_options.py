@@ -161,7 +161,7 @@ def rebuild_contract(
             if iv_raw is not None and math.isfinite(float(iv_raw)) and float(iv_raw) > 0.0:
                 iv_val = float(iv_raw)
                 iv_dec = iv_val / 100.0 if iv_val > 1.5 else iv_val
-            last_sigma = calibrate_sigma_eff(
+            calibrated = calibrate_sigma_eff(
                 close_price,
                 float(real.get("spot", spot_close)),
                 float(strike),
@@ -169,6 +169,8 @@ def rebuild_contract(
                 side,
                 iv_fallback=iv_dec,
             )
+            if calibrated is not None:
+                last_sigma = calibrated
             output_rows.append(
                 {
                     "ts": ts,

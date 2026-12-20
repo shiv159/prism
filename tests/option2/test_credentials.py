@@ -140,3 +140,23 @@ def test_operations_allowed_excludes_secret_files() -> None:
         "sessions/" + "a" * 32 + "/dhan.env",
     ):
         assert operations.ALLOWED.fullmatch(bad) is None
+
+
+def test_reads_utf8_bom_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path / "data"))
+    sec = tmp_path / "secrets"
+    sec.mkdir(parents=True, exist_ok=True)
+    content = "DHAN_CLIENT_ID=1100223344\nDHAN_ACCESS_TOKEN=TOKEN_AFTER_BOM_123456\n"
+    (sec / "dhan.env").write_bytes(b"\xef\xbb\xbf" + content.encode("utf-8"))
+    creds = load_dhan(sec)
+    assert creds.client_id == "1100223344"
+
+
+def test_rejects_secrets_dir_inside_onedrive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    od = tmp_path / "CloudSync"
+    od.mkdir()
+    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OneDrive", str(od))
+    monkeypatch.setenv("PRISM_SECRETS_DIR", str(od / "prism-secrets"))
+    with pytest.raises(CredentialError):
+        secrets_dir()

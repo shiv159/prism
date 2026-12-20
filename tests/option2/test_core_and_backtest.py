@@ -112,6 +112,23 @@ def test_backtest_rejects_entry_on_b76_synth_and_flags_synthetic_exit() -> None:
     assert summary_est.low_coverage is True
 
 
+def test_option_round_trip_cost_uses_contract_note() -> None:
+    from prism.core.reference import option_round_trip_cost
+
+    cost = option_round_trip_cost(100.0, 110.0, 65, trade_date="2026-03-09")
+    # Verified directly against openalgo.backtest.costs.contract_note(trade_costs(...))
+    assert cost == pytest.approx(59.94, abs=0.01)
+
+
+def test_evaluate_orb_rejects_multi_day_dataframe() -> None:
+    day1 = _make_spot_session([25000.0] * 20)
+    day2 = day1.copy()
+    day2["ts"] = day2["ts"] + 86400
+    multi = pd.concat([day1, day2], ignore_index=True)
+    with pytest.raises(ValueError):
+        evaluate_orb(multi, range_minutes=15, rr=2.0, exit_at="15:05", square_off_cutoff="15:10", latch=None)
+
+
 def test_no_private_openalgo_imports() -> None:
     scanned_dirs = [_SRC / "core", _SRC / "data", _SRC / "backtest"]
     for folder in scanned_dirs:

@@ -22,6 +22,7 @@ _POLICY_KEYS = (
     "HOST_SERVER",
     "WEBSOCKET_HOST",
     "WEBSOCKET_URL",
+    "ZMQ_HOST",
     "FLASK_DEBUG",
     "NGROK_ALLOW",
     "BROKER_CONNECTION_KEEPALIVE",
@@ -53,7 +54,7 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...]:
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
@@ -118,15 +119,31 @@ def audit_openalgo(openalgo_dir: Path | str) -> IsolationReport:
         f"OpenAlgo version must be >= 2.0.4.2 (found {oa_version or 'unknown'}).",
     )
 
-    # Git commit & .env tracking check
+    # Git commit, cleanliness & .env tracking check (fail closed on git error)
     head_rc, head_sha = _git_output(root, "rev-parse", "--short", "HEAD")
     head_commit = head_sha if head_rc == 0 and head_sha else None
-    env_rc, _ = _git_output(root, "ls-files", "--error-unmatch", ".env")
-    env_tracked: bool | None = (env_rc == 0) if (root / ".git").exists() else None
+    has_git = (root / ".git").exists()
+    env_tracked: bool | None = None
+    worktree_clean = True
+    if has_git:
+        env_rc, _ = _git_output(root, "ls-files", "--error-unmatch", ".env")
+        if env_rc == 0:
+            env_tracked = True
+        elif env_rc == 1:
+            env_tracked = False
+        else:
+            env_tracked = None
+        status_rc, status_out = _git_output(root, "status", "--porcelain")
+        worktree_clean = (status_rc == 0 and status_out == "")
     record(
         "env_not_tracked_by_git",
-        env_tracked is not True,
-        "OpenAlgo .env is tracked by Git; remove it from version control immediately.",
+        (env_tracked is False) if has_git else True,
+        "OpenAlgo .env is tracked by Git or git verification failed.",
+    )
+    record(
+        "worktree_clean",
+        worktree_clean,
+        "OpenAlgo git worktree is dirty or git status failed; expected clean checkout.",
     )
 
     env_path = root / ".env"
@@ -165,6 +182,12 @@ def audit_openalgo(openalgo_dir: Path | str) -> IsolationReport:
         "ws_url_loopback",
         _is_loopback_url(values.get("WEBSOCKET_URL"), schemes=("ws", "wss")),
         "WEBSOCKET_URL must point to a loopback ws/wss URL.",
+    )
+    zmq_host = values.get("ZMQ_HOST")
+    record(
+        "zmq_host_loopback",
+        (zmq_host is None or zmq_host.strip() == "" or _is_loopback_host(zmq_host)),
+        "ZMQ_HOST must be a loopback address (127.0.0.1, localhost, or ::1).",
     )
 
     # Safety flags

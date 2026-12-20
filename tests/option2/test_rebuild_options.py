@@ -149,3 +149,22 @@ def test_quarantines_single_minute_spike() -> None:
     row_spike = out[out["ts"] == ts_list[1]].iloc[0]
     assert row_spike["fill_source"] == "B76_SYNTH"
     assert row_spike["estimated"] == True  # noqa: E712
+
+
+def test_preserves_last_sigma_when_real_bar_calibration_fails() -> None:
+    expiry = date(2026, 3, 12)
+    spot = _spot_frame(minutes=4, start_spot=25000.0, moves=[0, 0, 0, 0])
+    ts_list = spot["ts"].tolist()
+    raw = pd.DataFrame(
+        [
+            # Bar 0: valid ATM option at 185 -> calibrates real sigma > 0
+            _raw_row(ts_list[0], 185.0, 25000.0, iv=0.0),
+            # Bar 1: degenerate real print at 0.05 (below intrinsic/time value) with iv=0 -> calibration returns None
+            _raw_row(ts_list[1], 0.05, 25000.0, iv=0.0),
+            # Bar 2: missing -> must reuse sigma from bar 0 instead of collapsing to 0.05
+        ]
+    )
+    out = rebuild_contract(raw, spot, expiry, 25000.0, "CE")
+    row_synth = out[out["ts"] == ts_list[2]].iloc[0]
+    assert row_synth["fill_source"] == "B76_SYNTH"
+    assert row_synth["close"] > 50.0

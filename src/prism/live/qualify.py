@@ -19,17 +19,25 @@ from prism.live.signal_runner import SignalDispatcher
 QUALIFICATION_CHECKS: tuple[dict, ...] = (
     {"id": "C01", "case": "GATE", "name": "Server connectivity & auth", "mutating": False},
     {"id": "C02", "case": "GATE", "name": "Sandbox/Analyzer mode detection", "mutating": False},
-    {"id": "C03", "case": "GATE", "name": "WebSocket tick shape normalization", "mutating": False},
+    {"id": "C03", "case": "GATE", "name": "WS tick normalizer (unit check; live WS unrun)", "mutating": False},
     {"id": "C04", "case": "A2", "name": "Dynamic option strike formula (+OTM)", "mutating": False},
     {"id": "C05", "case": "A1", "name": "Multi-strategy listing & isolation", "mutating": False},
     {"id": "C06", "case": "A2", "name": "Lot-size multiple validation", "mutating": False},
-    {"id": "C07", "case": "A1", "name": "Sandbox strategy start & status", "mutating": True},
+    {"id": "C07", "case": "A1", "name": "Batch strategy sandbox start & status", "mutating": True},
     {"id": "C08", "case": "A3", "name": "SL protection & order tracking", "mutating": True},
     {"id": "C09", "case": "A4", "name": "Duplicate signal suppression", "mutating": True},
     {"id": "C10", "case": "A4", "name": "Restart recovery & events audit", "mutating": True},
-    {"id": "C11", "case": "A5", "name": "Daily loss limit / kind guard", "mutating": True},
+    {"id": "C11", "case": "A5", "name": "Strategy kind guard (server loss-cap unrun)", "mutating": True},
     {"id": "C12", "case": "A5", "name": "Kill switch & scheduled square-off", "mutating": True},
 )
+
+
+def _scrub_secrets(text: str, creds: OpenAlgoCreds) -> str:
+    out = text
+    for secret in (creds.api_key, creds.webhook_token):
+        if secret:
+            out = out.replace(secret, "<redacted>")
+    return out
 
 
 class _MockServerState:
@@ -44,7 +52,7 @@ class _MockServerState:
 def start_mock_openalgo_server(
     *, flip_live_after_analyzer_calls: int | None = None
 ) -> tuple[ThreadingHTTPServer, _MockServerState, str, str]:
-    """Start an in-process loopback mock OpenAlgo Strategy RMS HTTP server."""
+    """Start an in-process loopback mock matching OpenAlgo 2.0.4.3 Strategy RMS envelopes."""
     state = _MockServerState(flip_live_after_analyzer_calls=flip_live_after_analyzer_calls)
 
     class Handler(BaseHTTPRequestHandler):
@@ -89,9 +97,9 @@ def start_mock_openalgo_server(
                     200,
                     {
                         "status": "success",
-                        "strategies": [
-                            {"id": 1, "name": "orb_signal_mock", "kind": "signal", "status": "stopped"},
-                            {"id": 2, "name": "orb_batch_mock", "kind": "batch", "status": "stopped"},
+                        "data": [
+                            {"id": 1, "name": "orb_signal_mock", "strategy_kind": "signal", "live_enabled": False, "status": "stopped"},
+                            {"id": 2, "name": "orb_batch_mock", "strategy_kind": "batch", "live_enabled": False, "status": "stopped"},
                         ],
                     },
                 )
@@ -101,7 +109,19 @@ def start_mock_openalgo_server(
                 sid = int(body.get("strategy_id", 1))
                 kind = "batch" if sid == 2 else "signal"
                 status = "running" if state.running.get(sid) else "stopped"
-                self._send(200, {"status": "success", "strategy": {"id": sid, "kind": kind, "status": status}})
+                self._send(
+                    200,
+                    {
+                        "status": "success",
+                        "data": {
+                            "id": sid,
+                            "strategy_kind": kind,
+                            "live_enabled": False,
+                            "status": status,
+                        },
+                        "run": None,
+                    },
+                )
                 return
 
             if self.path == "/api/v1/strategy/start":
@@ -109,6 +129,9 @@ def start_mock_openalgo_server(
                     self._send(400, {"status": "error", "message": "mode must be sandbox"})
                     return
                 sid = int(body.get("strategy_id", 1))
+                if sid == 1:
+                    self._send(400, {"status": "error", "message": "A signal strategy has no start."})
+                    return
                 state.running[sid] = True
                 self._send(200, {"status": "success", "run_id": 100 + sid, "mode": "sandbox"})
                 return
@@ -120,14 +143,18 @@ def start_mock_openalgo_server(
                 return
 
             if self.path == "/api/v1/strategy/orders":
-                self._send(200, {"status": "success", "orders": [{"order_id": "MOCK-SL-1", "status": "trigger_pending"}]})
+                self._send(200, {"status": "success", "data": [{"order_id": "MOCK-SL-1", "status": "trigger_pending"}]})
                 return
 
             if self.path == "/api/v1/strategy/events":
-                self._send(200, {"status": "success", "events": [{"kind": "strategy_started", "severity": "info"}]})
+                self._send(200, {"status": "success", "data": [{"kind": "strategy_started", "severity": "info"}]})
                 return
 
             if self.path.startswith("/strategy/webhook/"):
+                if body.get("action") in ("long_entry", "long_exit", "short_entry", "short_exit"):
+                    if body.get("leg_id") is None and not body.get("symbol"):
+                        self._send(400, {"status": "error", "message": "No leg matches this signal"})
+                        return
                 self._send(200, {"status": "success", "result": "accepted", "action": body.get("action")})
                 return
 
@@ -177,6 +204,7 @@ def run_qualification(
     authorize_sandbox_orders: bool = False,
     strategy_id: int = 1,
     batch_strategy_id: int = 2,
+    signal_leg_id: int = 1,
     lot_size: int = 65,
     timeout: float = 5.0,
 ) -> dict:
@@ -202,7 +230,7 @@ def run_qualification(
                 "name": meta["name"],
                 "mutating": meta["mutating"],
                 "outcome": outcome,
-                "detail": detail,
+                "detail": _scrub_secrets(detail, creds),
             }
         )
 
@@ -247,7 +275,7 @@ def run_qualification(
                 t1 = normalize_ws_tick({"data": {"symbol": "NIFTY", "exchange": "NSE_INDEX", "ltp": 25000.0, "timestamp": "2026-05-24T10:30:45.123Z"}})
                 t2 = normalize_ws_tick({"symbol": "INDIA VIX", "exchange": "NSE_INDEX", "ltp": 14.5, "timestamp": 1779618645})
                 ok = t1["ltp"] == 25000.0 and t2["ltp"] == 14.5
-                record(meta, "PASS" if ok else "FAIL", "ISO-8601 and epoch WS ticks normalized.")
+                record(meta, "PASS" if ok else "FAIL", "Unit check: ISO-8601 and epoch WS ticks normalized (live WS probe pending).")
             elif cid == "C04":
                 ce = resolve_option_strike(25000.0, 50, "CE", 2)
                 pe = resolve_option_strike(25000.0, 50, "PE", 2)
@@ -257,7 +285,7 @@ def run_qualification(
                     overall_status, aborted = "FAIL", True
             elif cid == "C05":
                 listing = gateway.list_strategies()
-                items = listing.get("strategies", []) if isinstance(listing, dict) else []
+                items = listing.get("data", []) if isinstance(listing, dict) else []
                 record(meta, "PASS", f"Observed {len(items)} strategy definition(s).")
             elif cid == "C06":
                 bad_rejected = False
@@ -270,6 +298,7 @@ def run_qualification(
                         side="CE",
                         offset=0,
                         quantity=max(1, lot_size - 1),
+                        leg_id=signal_leg_id,
                     )
                 except ValueError:
                     bad_rejected = True
@@ -277,15 +306,16 @@ def run_qualification(
                 if not bad_rejected:
                     overall_status, aborted = "FAIL", True
             elif cid == "C07":
-                started = gateway.strategy_start(strategy_id, mode="sandbox")
+                # OpenAlgo 2.0.4.3 only permits /start on batch strategies (signal opens on first entry).
+                started = gateway.strategy_start(batch_strategy_id, mode="sandbox")
                 ok = isinstance(started, dict) and started.get("status") == "success"
-                record(meta, "PASS" if ok else "FAIL", "Sandbox strategy started." if ok else "Start failed.")
+                record(meta, "PASS" if ok else "FAIL", f"Batch strategy_id={batch_strategy_id} started in sandbox." if ok else "Start failed.")
                 if not ok:
                     overall_status, aborted = "FAIL", True
             elif cid == "C08":
                 orders = gateway.strategy_orders(strategy_id)
-                ok = isinstance(orders, dict) and orders.get("status") == "success"
-                record(meta, "PASS" if ok else "FAIL", "Order/SL tracking readable via Strategy RMS.")
+                ok = isinstance(orders, dict) and orders.get("status") == "success" and isinstance(orders.get("data"), list)
+                record(meta, "PASS" if ok else "FAIL", f"Observed {len(orders.get('data', []))} order record(s) via Strategy RMS.")
                 if not ok:
                     overall_status, aborted = "FAIL", True
             elif cid == "C09":
@@ -297,6 +327,7 @@ def run_qualification(
                     side="CE",
                     offset=0,
                     quantity=lot_size,
+                    leg_id=signal_leg_id,
                 )
                 r2 = dispatcher.dispatch_signal(
                     action="long_entry",
@@ -306,6 +337,7 @@ def run_qualification(
                     side="CE",
                     offset=0,
                     quantity=lot_size,
+                    leg_id=signal_leg_id,
                 )
                 ok = r1["status"] == "sent" and r2["status"] == "duplicate_ignored"
                 record(meta, "PASS" if ok else "FAIL", f"first={r1['status']} second={r2['status']}")
@@ -313,8 +345,8 @@ def run_qualification(
                     overall_status, aborted = "FAIL", True
             elif cid == "C10":
                 events = gateway.strategy_events(strategy_id)
-                ok = isinstance(events, dict) and events.get("status") == "success"
-                record(meta, "PASS" if ok else "FAIL", "Strategy RMS audit events readable.")
+                ok = isinstance(events, dict) and events.get("status") == "success" and isinstance(events.get("data"), list)
+                record(meta, "PASS" if ok else "FAIL", f"Observed {len(events.get('data', []))} audit event(s).")
                 if not ok:
                     overall_status, aborted = "FAIL", True
             elif cid == "C11":
@@ -329,15 +361,16 @@ def run_qualification(
                     side="CE",
                     offset=0,
                     quantity=lot_size,
+                    leg_id=signal_leg_id,
                 )
                 ok = refused["status"] == "refused"
-                record(meta, "PASS" if ok else "FAIL", f"kind_guard={refused['status']}")
+                record(meta, "PASS" if ok else "FAIL", f"kind_guard={refused['status']} (server daily loss-cap test pending)")
                 if not ok:
                     overall_status, aborted = "FAIL", True
             elif cid == "C12":
-                closed = gateway.strategy_close_all(strategy_id)
+                closed = gateway.strategy_close_all(batch_strategy_id)
                 ok = isinstance(closed, dict) and closed.get("status") == "success"
-                record(meta, "PASS" if ok else "FAIL", "close_all confirmed without error." if ok else "close_all failed.")
+                record(meta, "PASS" if ok else "FAIL", f"close_all confirmed for batch strategy_id={batch_strategy_id}." if ok else "close_all failed.")
                 if not ok:
                     overall_status, aborted = "FAIL", True
         except Exception as exc:
