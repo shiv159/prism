@@ -1,4 +1,4 @@
-"""Causal Black-76 option series reconstruction (P0 Fix #2: zero future lookahead)."""
+"""Causal Black-76 option series reconstruction (P0 Fix #2 + dated contract identity #3)."""
 
 from __future__ import annotations
 
@@ -104,26 +104,40 @@ def rebuild_contract(
     expiry_date: date,
     strike: float,
     opt_type: str,
+    *,
+    underlying: str | None = None,
 ) -> pd.DataFrame:
-    """Rebuild one contract strictly causally from its first non-quarantined real bar onward.
-
-    Every missing or quarantined minute after the first real print is synthesized via Black-76
-    calibrated solely at the most recent real bar and labeled ``fill_source='B76_SYNTH'``,
-    ``estimated=True``. No ``CARRY_1_2M`` or future-gap branching exists.
-    """
+    """Rebuild one dated contract strictly causally from its first valid real bar onward."""
     side = opt_type.upper()
-    cols = ["ts", "open", "high", "low", "close", "volume", "strike", "opt_type", "fill_source", "estimated"]
+    expiry_iso = expiry_date.isoformat()
+    cols = [
+        "ts", "underlying", "expiry", "open", "high", "low", "close",
+        "volume", "strike", "opt_type", "fill_source", "estimated",
+    ]
     if raw_rolling.empty or spot.empty:
         return pd.DataFrame(columns=cols)
 
-    filtered = raw_rolling[
+    mask = (
         (raw_rolling["strike"].astype(float) == float(strike))
         & (raw_rolling["opt_type"].str.upper() == side)
-    ].copy()
+    )
+    # Finding #3: isolate exact dated contract when expiry/underlying columns exist.
+    expiry_col = "expiry" if "expiry" in raw_rolling.columns else ("expiry_date" if "expiry_date" in raw_rolling.columns else None)
+    if expiry_col is not None:
+        mask &= raw_rolling[expiry_col].astype(str) == expiry_iso
+    if underlying is not None and "underlying" in raw_rolling.columns:
+        mask &= raw_rolling["underlying"].astype(str).str.upper() == underlying.upper()
+
+    filtered = raw_rolling[mask].copy()
     if filtered.empty:
         return pd.DataFrame(columns=cols)
 
-    # Deduplicate overlapping rolling offsets at the same minute by keeping smallest abs(rel_strike).
+    inferred_underlying = (
+        underlying.upper()
+        if underlying is not None
+        else (str(filtered["underlying"].iloc[0]).upper() if "underlying" in filtered.columns else "NIFTY")
+    )
+
     if "rel_strike" in filtered.columns:
         filtered["_abs_rel"] = filtered["rel_strike"].astype(float).abs()
         filtered = filtered.sort_values(["ts", "_abs_rel"], kind="mergesort").drop_duplicates(subset=["ts"], keep="first")
@@ -176,6 +190,8 @@ def rebuild_contract(
             output_rows.append(
                 {
                     "ts": ts,
+                    "underlying": inferred_underlying,
+                    "expiry": expiry_iso,
                     "open": float(real["open"]),
                     "high": float(real["high"]),
                     "low": float(real["low"]),
@@ -202,6 +218,8 @@ def rebuild_contract(
         output_rows.append(
             {
                 "ts": ts,
+                "underlying": inferred_underlying,
+                "expiry": expiry_iso,
                 "open": synth_price,
                 "high": synth_price,
                 "low": synth_price,

@@ -2,7 +2,9 @@
 
 [![Offline checks](https://github.com/shiv159/prism/actions/workflows/checks.yml/badge.svg)](https://github.com/shiv159/prism/actions/workflows/checks.yml)
 
-Lean Spot-signal backtester and OpenAlgo Strategy RMS live-signal runner for Indian index options. **Gate 1 is on HOLD.** Live trading is disabled.
+Lean Spot-signal backtester and OpenAlgo Strategy RMS (`batch` mode) runner for Indian index options. **Gate 1 is on HOLD.** Live trading is disabled.
+
+> **Qualification boundary:** Current live sandbox evidence covers a single-strategy **Option 2A `batch` lifecycle smoke test** (`orb_batch_test`, `id=1`: start, run-scoped order/event check, duplicate suppression, kind guard, `close_all`). Multi-strategy portfolio replay, continuous tick-to-bar execution, live WebSocket streaming (`:8765`), server-side daily loss-cap enforcement, and SL cancellation timing remain unverified.
 
 The previous mock web prototype is preserved in Git at tag `archive/mock-ui-v0`.
 

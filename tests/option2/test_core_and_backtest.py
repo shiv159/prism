@@ -92,16 +92,17 @@ def test_backtest_rejects_entry_on_b76_synth_and_flags_synthetic_exit() -> None:
     assert signals[0].side == "CE"
     strike = signals[0].strike
 
-    # Entry bar is B76_SYNTH -> zero trades allowed.
-    opt_bad_entry = _make_options_for_spot(spot, strike, "CE", entry_source="B76_SYNTH", entry_idx=15)
+    # Entry signal fires on bar 15 close -> causal next-bar fill attempts bar 16!
+    opt_bad_entry = _make_options_for_spot(spot, strike, "CE", entry_source="B76_SYNTH", entry_idx=16)
     summary_blocked = run_spot_backtest(
         spot, opt_bad_entry, capital=100000.0, lots=1, lot_size=65, rr=2.0, side_filter="BOTH", exit_at="09:39", square_off_cutoff="15:10", range_minutes=15
     )
     assert isinstance(summary_blocked, BacktestSummary)
     assert len(summary_blocked.all_trades) == 0
+    assert len(summary_blocked.rejected_signals) == 1
 
-    # Entry bar is REAL, exit bar is B76_SYNTH -> trade allowed, flagged estimated=True, real_coverage_pct < 95.
-    opt_synth_exit = _make_options_for_spot(spot, strike, "CE", entry_source="REAL", exit_source="B76_SYNTH", entry_idx=15, exit_idx=24)
+    # Entry bar 16 is REAL, exit bar 24 is B76_SYNTH -> trade allowed, flagged estimated=True, real_coverage_pct < 95.
+    opt_synth_exit = _make_options_for_spot(spot, strike, "CE", entry_source="REAL", exit_source="B76_SYNTH", entry_idx=16, exit_idx=24)
     summary_est = run_spot_backtest(
         spot, opt_synth_exit, capital=100000.0, lots=1, lot_size=65, rr=2.0, side_filter="BOTH", exit_at="09:39", square_off_cutoff="15:10", range_minutes=15
     )
