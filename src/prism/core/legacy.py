@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time
 from math import isfinite
-from .strategies import OPTIONS, spot_allows
+from ..strategies import OPTIONS, spot_allows
 
 
 @dataclass(frozen=True)
