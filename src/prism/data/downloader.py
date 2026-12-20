@@ -39,6 +39,7 @@ _DHAN_ERROR_MAP = {
     "DH-901": "authentication failed (DH-901: invalid or expired access token)",
     "DH-902": "Data API plan is not active or unauthorized (DH-902)",
     "DH-904": "rate limit exceeded or temporary throttling (DH-904)",
+    "DH-906": "request rejected or invalid token (DH-906)",
     "DH-911": "static IP rejected or required (DH-911; read-only data APIs do not require static IP)",
 }
 
@@ -83,14 +84,18 @@ def _normalize_ts_list(values: list) -> list[int]:
     return normalized
 
 
-def _extract_error_code(response: httpx.Response) -> str | None:
+def _extract_error_info(response: httpx.Response, creds: DhanCreds) -> tuple[str | None, str | None]:
     try:
         payload = response.json()
     except ValueError:
-        return None
-    if isinstance(payload, dict):
-        return payload.get("errorCode") or payload.get("code")
-    return None
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    code = payload.get("errorCode") or payload.get("code")
+    msg = payload.get("errorMessage") or payload.get("message")
+    if msg is not None:
+        msg = str(msg).replace(creds.access_token, "<redacted>").replace(creds.client_id, "<redacted>")[:200]
+    return (str(code) if code is not None else None), msg
 
 
 def _write_reports(ledger_dir: Path, summary: dict) -> None:
@@ -117,8 +122,7 @@ def _write_reports(ledger_dir: Path, summary: dict) -> None:
     lines.extend(
         [
             "",
-            "> Note: Raw REST `intraday` calls in `probe_dhan.request` currently send boolean `oi: false`; "
-            "`dhan-api-docs.md` shows string `\"false\"`. First live authorized probe confirms provider acceptance.",
+            "> Note: Raw REST `intraday` calls send string `oi: \"false\"` matching `dhan-api-docs.md`.",
             "> Note: Credentials and HTTP auth headers are redacted from all ledger and report files.",
             "",
         ]
@@ -212,10 +216,16 @@ def run_probe(
                 break
 
             if response.status_code != 200:
-                err_code = _extract_error_code(response)
+                err_code, err_msg = _extract_error_info(response, creds)
                 mapped = map_dhan_error(err_code, fallback=f"HTTP {response.status_code}")
-                stopped_reason = f"HTTP {response.status_code}: {mapped}"
-                record(attempt=idx, status=response.status_code, error_code=err_code, stop=stopped_reason)
+                stopped_reason = f"HTTP {response.status_code}: {mapped}" + (f" [{err_msg}]" if err_msg else "")
+                record(
+                    attempt=idx,
+                    status=response.status_code,
+                    error_code=err_code,
+                    error_message=err_msg,
+                    stop=stopped_reason,
+                )
                 case_summaries.append(
                     {
                         "attempt": idx,

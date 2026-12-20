@@ -16,7 +16,7 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
 
 from prism.credentials import CredentialError, credentials_status, load_openalgo
 from prism.live.isolation import audit_openalgo
-from prism.live.qualify import run_mock_qualification, run_qualification
+from prism.live.qualify import run_batch_qualification, run_mock_qualification, run_qualification
 
 
 def _data_dir() -> Path:
@@ -49,6 +49,18 @@ def main(argv: list[str] | None = None) -> int:
         "--authorize-sandbox-orders",
         action="store_true",
         help="Explicitly authorize simulated Strategy RMS actions",
+    )
+    parser.add_argument(
+        "--route",
+        choices=("batch", "signal"),
+        default="batch",
+        help="Option 2A batch mode (default for index options) or legacy signal mode",
+    )
+    parser.add_argument(
+        "--batch-strategy-id",
+        type=int,
+        default=1,
+        help="OpenAlgo batch strategy ID for Option 2A qualification",
     )
     args = parser.parse_args(argv)
 
@@ -83,14 +95,24 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = _run_dir("live-ro" if args.read_only else "live-auth")
     mode = "read-only" if args.read_only else "run-authorized"
-    summary = run_qualification(
-        creds,
-        iso,
-        out_dir,
-        mode=mode,
-        authorize_sandbox_orders=args.authorize_sandbox_orders,
-    )
-    print(f"{mode.upper()} {summary['status']}: gate={summary['gate']} -> {out_dir}")
+    if args.route == "batch":
+        summary = run_batch_qualification(
+            creds,
+            iso,
+            out_dir,
+            mode=mode,
+            authorize_sandbox_orders=args.authorize_sandbox_orders,
+            batch_strategy_id=args.batch_strategy_id,
+        )
+    else:
+        summary = run_qualification(
+            creds,
+            iso,
+            out_dir,
+            mode=mode,
+            authorize_sandbox_orders=args.authorize_sandbox_orders,
+        )
+    print(f"{mode.upper()} ({args.route}) {summary['status']}: gate={summary['gate']} -> {out_dir}")
     return 0 if summary["status"] == "PASS" else 1
 
 

@@ -57,7 +57,7 @@ def request(case: dict) -> tuple[str, dict]:
         toDate=case["end"],
     )
     if case["route"] == "intraday":
-        payload.update(exchangeSegment="IDX_I", instrument="INDEX", oi=False)
+        payload.update(exchangeSegment="IDX_I", instrument="INDEX", oi="false")
         return base + "intraday", payload
     if case["route"] != "rollingoption":
         raise ValueError("route refused")

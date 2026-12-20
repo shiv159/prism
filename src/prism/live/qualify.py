@@ -421,3 +421,204 @@ def run_mock_qualification(
     finally:
         server.shutdown()
         server.server_close()
+
+
+BATCH_QUALIFICATION_CHECKS: tuple[dict, ...] = (
+    {"id": "C01", "case": "GATE", "name": "Server connectivity & auth", "mutating": False},
+    {"id": "C02", "case": "GATE", "name": "Sandbox/Analyzer mode detection", "mutating": False},
+    {"id": "C03", "case": "GATE", "name": "WS tick normalizer (unit check; live WS unrun)", "mutating": False},
+    {"id": "C04", "case": "A2", "name": "Dynamic option strike formula (+OTM)", "mutating": False},
+    {"id": "C05", "case": "A1", "name": "Batch strategy listing & live_enabled=False", "mutating": False},
+    {"id": "C06", "case": "A2", "name": "Lot-size multiple validation", "mutating": False},
+    {"id": "C07", "case": "A1", "name": "Batch strategy sandbox start", "mutating": True},
+    {"id": "C08", "case": "A3", "name": "Order & run tracking via Strategy RMS", "mutating": True},
+    {"id": "C09", "case": "A4", "name": "Duplicate batch start suppression", "mutating": True},
+    {"id": "C10", "case": "A4", "name": "Strategy RMS event audit trail", "mutating": True},
+    {"id": "C11", "case": "A5", "name": "Signal-on-batch kind guard (loss-cap unrun)", "mutating": True},
+    {"id": "C12", "case": "A5", "name": "close_all & confirmed stopped state", "mutating": True},
+)
+
+
+def run_batch_qualification(
+    creds: OpenAlgoCreds,
+    isolation: IsolationReport,
+    report_dir: Path | str,
+    *,
+    mode: Literal["read-only", "run-authorized"] = "read-only",
+    authorize_sandbox_orders: bool = False,
+    batch_strategy_id: int = 1,
+    lot_size: int = 65,
+    timeout: float = 10.0,
+) -> dict:
+    """Option 2A qualification suite exercising the real OpenAlgo ``batch`` lifecycle."""
+    from prism.live.batch_runner import BatchDispatcher
+
+    out_dir = Path(report_dir)
+    gateway = OpenAlgoGateway(creds, isolation, expected_mode="sandbox", timeout=timeout)
+    dispatcher = BatchDispatcher(gateway, routes={("NIFTY", "CE", 0): batch_strategy_id})
+    sig_guard = SignalDispatcher(gateway, batch_strategy_id, webhook_token="UNUSED_GUARD_TOKEN", lot_size=lot_size)
+
+    results: list[dict] = []
+    aborted = False
+    overall_status = "PASS"
+
+    def record(meta: dict, outcome: str, detail: str) -> None:
+        results.append(
+            {
+                "id": meta["id"],
+                "case": meta["case"],
+                "name": meta["name"],
+                "mutating": meta["mutating"],
+                "outcome": outcome,
+                "detail": _scrub_secrets(detail, creds),
+            }
+        )
+
+    for meta in BATCH_QUALIFICATION_CHECKS:
+        if aborted:
+            record(meta, "UNRUN", "Skipped because an earlier check failed or blocked.")
+            continue
+
+        if meta["mutating"]:
+            if mode == "read-only":
+                record(meta, "UNRUN", "Read-only mode: mutating checks disabled.")
+                continue
+            if not authorize_sandbox_orders:
+                record(meta, "BLOCKED", "Missing explicit --authorize-sandbox-orders flag.")
+                overall_status = "BLOCKED"
+                aborted = True
+                continue
+
+        try:
+            mode_info = gateway.require_mode()
+        except SandboxBlockedError as exc:
+            record(meta, "BLOCKED", str(exc))
+            overall_status = "BLOCKED"
+            aborted = True
+            continue
+
+        cid = meta["id"]
+        try:
+            if cid == "C01":
+                listing = gateway.list_strategies()
+                ok = isinstance(listing, dict) and listing.get("status") == "success"
+                record(meta, "PASS" if ok else "FAIL", "Connected and authenticated." if ok else "Unexpected list response.")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C02":
+                ok = mode_info.get("analyze_mode") is True and mode_info.get("mode") == "analyze"
+                record(meta, "PASS" if ok else "FAIL", f"mode={mode_info.get('mode')} analyze_mode={mode_info.get('analyze_mode')}")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C03":
+                t1 = normalize_ws_tick({"data": {"symbol": "NIFTY", "exchange": "NSE_INDEX", "ltp": 25000.0, "timestamp": "2026-05-24T10:30:45.123Z"}})
+                t2 = normalize_ws_tick({"symbol": "INDIA VIX", "exchange": "NSE_INDEX", "ltp": 14.5, "timestamp": 1779618645})
+                ok = t1["ltp"] == 25000.0 and t2["ltp"] == 14.5
+                record(meta, "PASS" if ok else "FAIL", "Unit check: ISO-8601 and epoch WS ticks normalized (live WS probe pending).")
+            elif cid == "C04":
+                ce = resolve_option_strike(25000.0, 50, "CE", 2)
+                pe = resolve_option_strike(25000.0, 50, "PE", 2)
+                ok = (ce == 25100 and pe == 24900)
+                record(meta, "PASS" if ok else "FAIL", f"CE OTM2={ce}, PE OTM2={pe}")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C05":
+                st = gateway.strategy_status(batch_strategy_id)
+                data = (st.get("data") if isinstance(st, dict) else None) or {}
+                ok = data.get("strategy_kind") == "batch" and data.get("live_enabled") is False
+                record(
+                    meta,
+                    "PASS" if ok else "FAIL",
+                    f"strategy_id={batch_strategy_id} kind={data.get('strategy_kind')} live_enabled={data.get('live_enabled')}",
+                )
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C06":
+                bad_rejected = False
+                try:
+                    sig_guard.dispatch_signal(
+                        action="long_entry",
+                        bar_close_ts=1773028500,
+                        decision_close=25000.0,
+                        step=50,
+                        side="CE",
+                        offset=0,
+                        quantity=max(1, lot_size - 1),
+                        leg_id=1,
+                    )
+                except ValueError:
+                    bad_rejected = True
+                record(meta, "PASS" if bad_rejected else "FAIL", "Non-multiple lot quantity rejected." if bad_rejected else "Lot guard failed.")
+                if not bad_rejected:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C07":
+                res = dispatcher.enter(underlying="NIFTY", side="CE", offset=0, bar_close_ts=1773028560)
+                ok = res["status"] == "started"
+                record(meta, "PASS" if ok else "FAIL", f"status={res['status']} run_id={res.get('run_id')}")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C08":
+                orders = gateway.strategy_orders(batch_strategy_id)
+                items = orders.get("data", []) if isinstance(orders, dict) else []
+                ok = isinstance(orders, dict) and orders.get("status") == "success" and len(items) >= 1
+                record(meta, "PASS" if ok else "FAIL", f"Observed {len(items)} order record(s).")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C09":
+                dup = dispatcher.enter(underlying="NIFTY", side="CE", offset=0, bar_close_ts=1773028560)
+                second_bar = dispatcher.enter(underlying="NIFTY", side="CE", offset=0, bar_close_ts=1773028620)
+                ok = dup["status"] == "duplicate_ignored" and second_bar["status"] == "already_running"
+                record(meta, "PASS" if ok else "FAIL", f"same_bar={dup['status']} running_bar={second_bar['status']}")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C10":
+                events = gateway.strategy_events(batch_strategy_id)
+                items = events.get("data", []) if isinstance(events, dict) else []
+                ok = isinstance(events, dict) and events.get("status") == "success" and len(items) >= 1
+                record(meta, "PASS" if ok else "FAIL", f"Observed {len(items)} event(s).")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C11":
+                refused = sig_guard.dispatch_signal(
+                    action="long_entry",
+                    bar_close_ts=1773028680,
+                    decision_close=25000.0,
+                    step=50,
+                    side="CE",
+                    offset=0,
+                    quantity=lot_size,
+                    leg_id=1,
+                )
+                ok = refused["status"] == "refused"
+                record(meta, "PASS" if ok else "FAIL", f"kind_guard={refused['status']} (server daily loss-cap pending)")
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+            elif cid == "C12":
+                closed = dispatcher.exit(underlying="NIFTY", side="CE", offset=0)
+                final = gateway.strategy_status(batch_strategy_id)
+                final_data = (final.get("data") if isinstance(final, dict) else None) or {}
+                ok = closed["status"] == "closed" and final_data.get("status") == "stopped" and final_data.get("current_run_id") is None
+                record(
+                    meta,
+                    "PASS" if ok else "FAIL",
+                    f"exit={closed['status']} final_status={final_data.get('status')} run_id={final_data.get('current_run_id')}",
+                )
+                if not ok:
+                    overall_status, aborted = "FAIL", True
+        except Exception as exc:
+            record(meta, "FAIL", f"{type(exc).__name__}: {str(exc)[:120]}")
+            overall_status = "FAIL"
+            aborted = True
+
+    summary = {
+        "status": overall_status,
+        "gate": "HOLD",
+        "route": "batch",
+        "mode": mode,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "credential_fingerprint": creds.fingerprint(),
+        "isolation": isolation.to_dict(),
+        "checks": results,
+    }
+    _write_reports(out_dir, summary)
+    return summary
