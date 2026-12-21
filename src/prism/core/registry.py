@@ -317,7 +317,7 @@ class StrategyDefinition:
     square_off_cutoff: str = "15:10"
     max_daily_loss: float = 5000.0
     max_trades_per_day: int = 10
-    mode: str = "shadow"
+    mode: str = "research"
     live_enabled: bool = False
 
 
@@ -548,7 +548,7 @@ def load_strategy_registry(path: Path | str) -> RegistryConfig:
         if bool(entry.get("live_enabled", False)):
             raise ValueError(f"live_enabled=true is forbidden in MVP (strategy={sid!r})")
 
-        strat_mode = str(entry.get("mode", "shadow")).strip().lower()
+        strat_mode = str(entry.get("mode", "research")).strip().lower()
         if strat_mode not in ("shadow", "paper", "sandbox", "research"):
             raise ValueError(f"Disallowed or conflicting strategy mode {strat_mode!r} (strategy={sid!r})")
 
@@ -615,11 +615,13 @@ def load_strategy_registry(path: Path | str) -> RegistryConfig:
             square_off_cutoff=sq_cutoff,
             max_daily_loss=max_loss,
             max_trades_per_day=max_trades,
-            mode=str(entry.get("mode", "shadow")).strip().lower(),
+            mode=str(entry.get("mode", "research")).strip().lower(),
             live_enabled=False,
         )
         # Validate rule kind, parameters, and requirements fail-closed at load time.
         resolve_rule(defn)
+        if "rr" in _RULE_REGISTRY[defn.kind].allowed_params and "rr" not in params:
+            raise ValueError(f"Strategy {sid!r} requires parameters.rr (Spot reward per unit of risk)")
         parsed.append(defn)
 
     return RegistryConfig(

@@ -1,4 +1,4 @@
-"""Unified Prism MVP CLI: offline backtest comparison, zero-order shadow, guarded sandbox paper.
+"""Unified Prism MVP CLI: offline backtest comparison, offline export, guarded sandbox paper.
 
 No live execution mode or --live flag exists in this CLI.
 """
@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from datetime import date
+from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -41,7 +43,7 @@ def _write_json(content: str, out_path: str | None) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prism",
-        description="Prism MVP: NIFTY options research, zero-order shadow, and sandbox-only Analyzer CLI.",
+        description="Prism MVP: NIFTY options research, offline export, and sandbox-only Analyzer CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -155,7 +157,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     import duckdb
     from prism.core.decisions import IST, ts_to_ist_date
     from prism.data.contract_planner import (
-        build_verified_option_view,
+        build_verified_option_view, expected_sessions, session_contracts,
         load_contract_terms,
         load_expiry_registry,
     )
@@ -193,10 +195,22 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         print("Database SHA-256 drift vs prepared manifest.", file=sys.stderr)
         return 2
 
+    src_meta = source_revision_and_hashes()
+    if (not prep.get("config_sha256") or not prep.get("database_sha256")
+            or src_meta["code_fingerprint"] != prep.get("code_fingerprint")):
+        print("Missing snapshot hashes or source drift. Prepare again.", file=sys.stderr)
+        return 2
+    for key in ("expiry_registry", "contract_terms"):
+        path = prep.get(key + "_path")
+        digest = prep.get(key + "_sha256")
+        if path or digest:
+            if not path or not Path(path).is_file() or _sha256_file(Path(path)) != digest:
+                print(f"{key} evidence drift. Prepare again.", file=sys.stderr)
+                return 2
     cfg = load_strategy_registry(cfg_path)
     if args.strategies:
         wanted = [s.strip() for s in args.strategies.split(",") if s.strip()]
-        if not wanted:
+        if not wanted or len(set(wanted)) != len(wanted):
             print("--strategies must be a nonempty list of registered IDs.", file=sys.stderr)
             return 2
         by_id = {d.id: d for d in cfg.strategies}
@@ -216,8 +230,16 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     )
     brokerage = float(cfg.execution.get("brokerage_per_order", 20))
 
+    if not math.isfinite(capital) or capital <= 0 or slippage_ticks < 0:
+        print("Invalid capital or slippage override.", file=sys.stderr)
+        return 2
     start_dt = date.fromisoformat(prep["start_date"])
     end_dt = date.fromisoformat(prep["end_date"])
+    grids = expected_sessions(start_dt, end_dt)
+    if (not grids or list(grids) != prep.get("expected_sessions")
+            or args.expected_sessions not in (None, len(grids))):
+        print("Calendar mismatch. Prepare again.", file=sys.stderr)
+        return 2
     evidence_ok = bool(
         prep.get("evidence_complete")
         and prep.get("expiry_registry_path")
@@ -226,8 +248,14 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     reg = load_expiry_registry(prep["expiry_registry_path"]) if evidence_ok else {}
     terms = load_contract_terms(prep["contract_terms_path"]) if evidence_ok else None
 
+    contracts = session_contracts(reg, terms, grids)
+    if evidence_ok and len(contracts) != len(grids):
+        print("Incomplete session terms", file=sys.stderr)
+        return 1
+    dated = {day: item[:2] for day, item in contracts.items()}
+    effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
     # Stream one calendar month per read-only DuckDB query to keep 5-year memory bounded.
-    bound_map = {d.id: _build_strategy_instance(d, end_dt.isoformat(), brokerage) for d in selected_defs}
+    bound_map = {d.id: _build_strategy_instance(d, "UNBOUND", brokerage) for d in selected_defs}
     parts_by_id: dict[str, list] = {d.id: [] for d in selected_defs}
     running_cash = {d.id: capital for d in selected_defs}
     running_peak = {d.id: capital for d in selected_defs}
@@ -241,6 +269,16 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     with duckdb.connect(str(db_path), read_only=True) as con:
         tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
         has_opt_table = "opt_rolling_1m" in tables
+        warm_start = date.fromisoformat(prep["warm_start"])
+        if warm_start < start_dt:
+            warm_grids = expected_sessions(warm_start, start_dt - timedelta(days=1))
+            warm = con.execute(
+                "SELECT ts, open, high, low, close, volume FROM index_1m WHERE underlying='NIFTY' "
+                "AND ts>=? AND ts<? ORDER BY ts",
+                [min(g.start for g in warm_grids.values()), min(g.start for g in grids.values())],
+            ).df()
+            warm = warm[warm.ts.isin([t for grid in warm_grids.values() for t in grid])]
+            prior_spot_tail = dict.fromkeys(prior_spot_tail, warm)
         for month_key, m_start, m_end in _iter_calendar_months(start_dt, end_dt):
             if all(stopped.values()):
                 break
@@ -252,6 +290,11 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                 [m_start_ts, m_end_ts],
             ).df()
             months_queried += 1
+            minutes = [t for day, grid in grids.items() if day.startswith(month_key) for t in grid]
+            m_spot = m_spot[m_spot.ts.isin(minutes)]
+            if evidence_ok and m_spot.ts.tolist() != minutes:
+                print("Invalid prepared Spot grid", file=sys.stderr)
+                return 1
             if m_spot.empty:
                 continue
 
@@ -262,6 +305,10 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     "FROM opt_rolling_1m WHERE underlying = 'NIFTY' AND ts BETWEEN ? AND ? ORDER BY ts",
                     [m_start_ts, m_end_ts],
                 ).df()
+                flags = {t: contracts[day][2] for day, grid in grids.items()
+                         if day.startswith(month_key) for t in grid}
+                m_raw_opt = m_raw_opt[(m_raw_opt.expiry_code == 1)
+                                      & (m_raw_opt.expiry_flag == m_raw_opt.ts.map(flags))]
                 m_opts, _ = build_verified_option_view(
                     m_raw_opt, m_spot, expiry_registry=reg, contract_terms=terms, strict=True
                 )
@@ -282,6 +329,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     run_id=f"{out_dir.name}:{d.id}:{month_key}",
                     initial_peak=running_peak[d.id],
                     prior_spot_history=prior_spot_tail[d.id],
+                    session_terms=dated if evidence_ok else None,
                 )
                 parts_by_id[d.id].append(part)
                 running_cash[d.id] = float(part.closing_wealth)
@@ -316,21 +364,27 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                 run_id=f"{out_dir.name}:{d.id}",
             )
 
-    src_meta = source_revision_and_hashes()
+    if not evidence_ok:
+        for summary in summaries.values():
+            summary.data_quality["coverage_gaps"] = summary.data_quality.get("coverage_gaps", 0) + 1
     report = build_comparison_report(
         summaries,
         definitions={d.id: d for d in selected_defs},
-        expected_sessions=args.expected_sessions,
+        expected_sessions=len(grids),
         min_trades_for_decision=args.min_trades,
         slippage_ticks=slippage_ticks,
     )
+    complete = evidence_ok and all(r.decision_status != "INCOMPLETE" for r in report.strategies.values())
     run_manifest = {
         "schema_version": 1,
         "run_id": out_dir.name,
         "prepared_manifest_path": str(manifest_path),
         "prepared_status": prep.get("status"),
-        "evidence_complete": evidence_ok,
-        "offline_only": not evidence_ok,
+        "evidence_complete": complete,
+        "offline_only": True,
+        "execution": effective_execution,
+        "expiry_registry_sha256": prep.get("expiry_registry_sha256"),
+        "contract_terms_sha256": prep.get("contract_terms_sha256"),
         "monthly_sql_reads": True,
         "months_queried": months_queried,
         "config_path": str(cfg_path),
@@ -345,7 +399,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                 "id": d.id,
                 "version": d.version,
                 "kind": d.kind,
-                "fingerprint": strategy_fingerprint(d, cfg.execution),
+                "fingerprint": strategy_fingerprint(d, effective_execution),
             }
             for d in selected_defs
         ],
@@ -357,7 +411,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     }
     write_run_artifacts(out_dir, report, manifest=run_manifest, summaries=summaries)
     print(format_comparison_table(report.to_dict()))
-    return 0 if evidence_ok else 1
+    return 0 if complete else 1
 
 
 def _cmd_backtest(args: argparse.Namespace) -> int:
@@ -392,7 +446,7 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     )
     report = build_comparison_report(
         summaries,
-        definitions={d.id: d for d in cfg.strategies},
+        definitions={d.id: replace(d, expiry_policy="explicit_date") for d in cfg.strategies},
         expected_sessions=args.expected_sessions,
         min_trades_for_decision=args.min_trades,
         slippage_ticks=slippage_ticks,

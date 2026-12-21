@@ -283,3 +283,61 @@ def test_cli_backtest_prepared_and_mixed_input_refusal(tmp_path: Path) -> None:
         )
         == 2
     )
+
+
+def test_prepared_rollover_evidence_and_export(tmp_path):
+    import duckdb
+    import yaml
+
+    db = tmp_path / "market.duckdb"
+    reg = tmp_path / "registry.csv"
+    terms = tmp_path / "terms.csv"
+    prep = tmp_path / "prepared"
+    run = tmp_path / "run"
+    cfg = tmp_path / "cfg.yaml"
+    config = yaml.safe_load((REPO_ROOT / "config/strategies.yaml").read_text())
+    config["strategies"] = config["strategies"][:1]
+    cfg.write_text(yaml.safe_dump(config))
+    mappings, listings, spots, options = [], [], [], []
+    for day, expiry, lot in ((10, "2026-03-10", 65), (11, "2026-03-17", 50)):
+        session = f"2026-03-{day}"
+        mappings.append([session, "NIFTY", "WEEK", 1, expiry, "VERIFIED", "test_fixture", "ref"])
+        listings.append([session, "NIFTY", expiry, 25000, "CE", lot, 0.05, 50, "ref"])
+        start = int(datetime(2026, 3, day, 9, 15, tzinfo=IST).timestamp())
+        for i in range(375):
+            t = start + i * 60
+            px = 25000 if i < 15 else 25010
+            spots.append(["NIFTY", t, px, px+1, px-1, px, 10])
+            options.append(["NIFTY", "WEEK", 1, 0, "CE", t, 25000, px, 100, 101, 99, 100, 50, 15, 100])
+    pd.DataFrame(mappings, columns="session_ist underlying expiry_flag expiry_code verified_expiry verification_status evidence_source evidence_ref".split()).to_csv(reg, index=False)
+    pd.DataFrame(listings, columns="session_ist underlying expiry strike opt_type lot_size tick_size strike_step evidence_ref".split()).to_csv(terms, index=False)
+    spot = pd.DataFrame(spots, columns="underlying ts open high low close volume".split())
+    opts = pd.DataFrame(options, columns="underlying expiry_flag expiry_code rel_strike opt_type ts strike spot open high low close volume iv oi".split())
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE index_1m AS SELECT * FROM spot")
+        con.execute("CREATE TABLE opt_rolling_1m AS SELECT * FROM opts")
+    args = ["data", "prepare", "--database", str(db), "--config", str(cfg),
+            "--start", "2026-03-10", "--end", "2026-03-11", "--expiry-registry", str(reg),
+            "--contract-terms", str(terms), "--out", str(prep)]
+    assert main(args) == 0
+    replay = ["backtest", "--prepared", str(prep / "manifest.json"),
+              "--capital", "30000", "--slippage-ticks", "0", "--out", str(run)]
+    assert main(replay) == 0
+    trades = pd.read_csv(run / "trades.csv")
+    assert trades.expiry.tolist() == ["2026-03-10", "2026-03-17"]
+    assert trades.qty.tolist() == [65, 50]
+    pkg = tmp_path / "package"
+    assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m", "--out", str(pkg)]) == 0
+    frozen = yaml.safe_load((pkg / "strategy.yaml").read_text())
+    assert frozen["account"]["capital"] == 30000
+    assert frozen["execution"]["slippage_ticks"] == 0
+    replay[-1] = str(tmp_path / "changed")
+    for path in (reg, terms):
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        assert main(replay) == 2
+        path.write_bytes(original)
+    args[args.index("2026-03-11")] = "2026-03-12"
+    args[-1] = str(tmp_path / "missing")
+    assert main(args) == 1
+    assert "2026-03-12" in json.loads((tmp_path / "missing/coverage.json").read_text())["session_issues"]

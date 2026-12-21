@@ -248,8 +248,8 @@ def build_strategy_report(
         status = "REJECT"
         reasons.append(f"non_positive_expectancy:{net_expectancy}")
     else:
-        status = "CANDIDATE"
-        reasons.append("passed_offline_thresholds_not_live_approval")
+        status = "INCONCLUSIVE"
+        reasons.append("holdout_and_stress_validation_required")
 
     dates = [str(r["session_date"]) for r in summary.daily_reconciliation]
     metadata = {
@@ -305,7 +305,7 @@ def build_comparison_report(
             min_trades_for_decision=min_trades_for_decision,
             strategy_version=definition.version if definition else "1.0",
             parameters=definition.parameters if definition else None,
-            expiry_policy="explicit_date" if definition else "nearest_verified",
+            expiry_policy=getattr(definition, "expiry_policy", "nearest_verified"),
             max_daily_loss_limit=definition.max_daily_loss if definition else max_daily_loss_limit,
             max_drawdown_rupees_limit=max_drawdown_rupees_limit,
             variant_count=variant_count,

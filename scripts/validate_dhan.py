@@ -82,11 +82,15 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--dry-run", action="store_true", help="Write planned 10-case manifest report offline")
     group.add_argument("--mock", action="store_true", help="Run 10-case probe against httpx.MockTransport")
     group.add_argument("--run-authorized", action="store_true", help="Run authorized live read-only probe")
+    group.add_argument(
+        "--verify-only", action="store_true",
+        help="Check March 9 NIFTY Spot and ATM call online, writing redacted reports only",
+    )
     parser.add_argument(
         "--confirm-read-only-budget",
         type=int,
         default=0,
-        help="Required with --run-authorized; must be between 1 and 10",
+        help="Required for online probes (1-10, exactly 2 for --verify-only)",
     )
     parser.add_argument(
         "--allow-market-hours",
@@ -139,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"MOCK {summary['status']}: {summary['confirmed']}/{summary['planned']} -> {out_dir}")
         return 0 if summary["status"] == "PASS" else 1
 
-    # --run-authorized
+    if args.verify_only and args.confirm_read_only_budget != 2:
+        print("Refused: --verify-only requires --confirm-read-only-budget 2.", file=sys.stderr)
+        return 2
     if not (1 <= args.confirm_read_only_budget <= MAX_GATE1_REQUESTS):
         print(
             f"Refused: --confirm-read-only-budget must be between 1 and {MAX_GATE1_REQUESTS}.",
@@ -152,8 +158,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Credential check failed: {exc}", file=sys.stderr)
         return 2
 
-    out_dir = _run_dir("live")
+    out_dir = _run_dir("verify" if args.verify_only else "live")
     selected = cases[: args.confirm_read_only_budget]
+    if args.verify_only:
+        spot = dict(route="intraday", underlying="NIFTY", day="2026-03-09", end="2026-03-10")
+        selected = [spot, dict(spot, route="rollingoption", expiry="WEEK", code=1, offset=0, side="CE")]
     summary = run_probe(
         creds,
         selected,
@@ -161,9 +170,10 @@ def main(argv: list[str] | None = None) -> int:
         max_requests=args.confirm_read_only_budget,
         allow_market_hours=args.allow_market_hours,
     )
-    if summary["results"]:
+    if not args.verify_only and summary["results"]:
         store_raw_duckdb(_data_dir() / "market.duckdb", summary["results"])
-    print(f"LIVE {summary['status']}: {summary['confirmed']}/{summary['planned']} -> {out_dir}")
+    label = "VERIFY" if args.verify_only else "LIVE"
+    print(f"{label} {summary['status']}: {summary['confirmed']}/{summary['planned']} -> {out_dir}")
     return 0 if summary["status"] == "PASS" else 1
 
 

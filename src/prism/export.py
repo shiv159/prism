@@ -193,10 +193,19 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
             dest.write_bytes(data)
             file_hashes[f"src/{rel}"] = _sha256_bytes(data)
 
+        execution = dict(cfg.execution)
+        if "slippage_ticks" in run_manifest:
+            execution["slippage_ticks"] = int(run_manifest["slippage_ticks"])
+        if run_manifest.get("execution", execution) != execution:
+            raise ValueError("Effective execution settings differ from tested run")
+        if "strategies" in run_manifest:
+            tested = [item for item in run_manifest["strategies"] if item["id"] == strategy_id]
+            if len(tested) != 1 or tested[0]["fingerprint"] != strategy_fingerprint(defn, execution):
+                raise ValueError("Effective strategy fingerprint drift")
         frozen_yaml = {
             "mode_expected": "sandbox",
-            "account": {"capital": float(cfg.capital)},
-            "execution": dict(cfg.execution),
+            "account": {"capital": float(run_manifest.get("capital", cfg.capital))},
+            "execution": execution,
             "routes": {
                 "analyzer": {
                     "adapter": "direct",
@@ -246,7 +255,7 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
             "strategy_id": defn.id,
             "strategy_version": defn.version,
             "strategy_kind": defn.kind,
-            "config_fingerprint": strategy_fingerprint(defn, cfg.execution),
+            "config_fingerprint": strategy_fingerprint(defn, execution),
             "decision_status": strat_status,
             "offline_only": offline_only,
             "mode_expected": "sandbox",

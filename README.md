@@ -6,13 +6,13 @@ Prism is a local workbench for intraday NIFTY option buying. Write a rule once, 
 
 **[Start with the Option B Lite implementation guide](docs/superpowers/plans/2026-12-21-option-b-lite.md).** This is the only active design and task list. It includes the flow diagrams, exact rules, migration order, acceptance tests and decisions that still need evidence.
 
-**Gate 1 remains on HOLD.** No verified five-year result or qualified paper session exists. Live execution stays disabled. The commands in the guide marked *target* are future interfaces.
+**Gate 1 remains on HOLD.** No verified five-year result or qualified paper session exists. Live execution stays disabled. Positive in-sample results remain inconclusive until holdout and stress validation are available. Prepared exports are offline only.
 
 | Current command | What it does today |
 |---|---|
 | `./start.ps1` | Syncs the locked environment and prints help. Use the existing interpreter below for offline verification |
 | `data prepare` | Read-only DuckDB planning manifest, coverage report, and missing-window estimate (returns exit 1 when diagnostic-only / incomplete) |
-| `backtest` | Replays supplied CSV files with a single expiry. A manual date cannot prove rolling contract identity |
+| `backtest` | Replays a prepared manifest using dated contract terms. The legacy CSV mode uses a single manual expiry for fixtures |
 | `compare` | Prints `comparison.json` from a completed run directory |
 | `export` | Exports one selected tested strategy into a fresh immutable release directory offline (no secrets, DB, or network) |
 | `shadow` | Retired in Option B Lite (exits 2 pointing to offline `backtest` replay). `live/shadow_runner.py` deleted after caller migration |
@@ -49,6 +49,8 @@ Optional checks in the same shell use mock transports and an offline manifest. N
 ```
 
 ## Inspect historical coverage
+
+For the prepared workflow, use the [offline command contract](docs/superpowers/plans/2026-12-21-option-b-lite.md#target-command-contract). Regenerate old manifests in fresh directories. Preparation checks each expected regular session against the exchange calendar and reads one trading day at a time. Replay checks the calendar, source, configuration, database, registry and terms before reading monthly partitions. A missing session or missing evidence prevents verified scoring.
 
 With an existing Prism market cache, this command reads DuckDB in read-only mode and writes a fresh report under the temporary directory. It does not download data. Without an independent expiry registry, verified reconstruction stays blocked.
 

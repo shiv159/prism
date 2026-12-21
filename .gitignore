@@ -8,3 +8,5 @@ __pycache__/
 *.parquet
 *token*.json
 private/
+openalgo.env
+/.vscode

@@ -130,19 +130,23 @@ class PaperEngine:
             return None
         if (
             not 0 <= float(now_ts) - q["quote_ts"] <= self.max_quote_age_s
-            or q["receipt_ts"] > now_ts
+            or not 0 <= float(now_ts) - q["receipt_ts"] <= self.max_quote_age_s
+            or not (q["bid"].is_finite() and q["ask"].is_finite() and 0 < q["bid"] <= q["ask"])
         ):
             return None
         return q
 
     def _marks_and_timestamps(
-        self, *, use_bid: bool = False
+        self, now_ts: float
     ) -> tuple[dict[str, Decimal], dict[str, float]]:
         marks: dict[str, Decimal] = {}
         ts_map: dict[str, float] = {}
-        for sym, q in self._quotes.items():
-            px = q["bid"] if use_bid else q["ltp"]
-            if px > Decimal("0"):
+        for sym in self._quotes:
+            q = self._fresh_quote(sym, now_ts)
+            if q is None:
+                continue
+            px = q["bid"]
+            if px.is_finite() and px > Decimal("0"):
                 marks[sym] = _round_to_tick(px, self.tick_size, up=False)
                 ts_map[sym] = float(q["quote_ts"])
         return marks, ts_map
@@ -210,7 +214,7 @@ class PaperEngine:
         session_date = ts_to_ist_date(ts)
         if self._active_contract and not self.dispatcher.reconcile(session_date)["ok"]:
             return {"status": "reconcile_failed"}
-        marks, mark_ts = self._marks_and_timestamps(use_bid=False)
+        marks, mark_ts = self._marks_and_timestamps(now_ts)
         risk = self.dispatcher.check_daily_loss(
             session_date,
             marks=marks,
@@ -424,8 +428,13 @@ class PaperEngine:
     def tick_deadline(self, session_date: str, *, now_ist: datetime) -> dict:
         """Enforce exit/square-off deadline independently of incoming Spot ticks."""
         self.dispatcher.reconcile(session_date)
-        bid_marks, _ = self._marks_and_timestamps(use_bid=True)
-        prices = {sym: self._bounded_sell_limit(px) for sym, px in bid_marks.items()}
+        prices = {}
+        for symbol in self._quotes:
+            quote = self._fresh_quote(symbol, now_ist.timestamp())
+            if quote is not None:
+                limit = self._bounded_sell_limit(quote["bid"])
+                if limit > 0:
+                    prices[symbol] = limit
         res = self.dispatcher.enforce_deadline(
             session_date, now_ist=now_ist, prices=prices
         )

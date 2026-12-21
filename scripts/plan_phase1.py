@@ -21,6 +21,7 @@ import duckdb
 from openalgo.backtest import calendar
 import pandas as pd
 
+from prism.core.registry import load_strategy_registry
 from prism.data.contract_planner import (
     _valid_raw_mask,
     build_coverage_report,
@@ -139,7 +140,7 @@ def _render_markdown(
         f"- Candidate trading sessions (SDK calendar, unverified): **{session_count}**",
         f"- Cached Spot sessions evaluated: **{spot_days}**",
         f"- Sessions with overlapping Spot + rolling option rows: **{overlap_days}**",
-        "- Entry cutoff: **`entry_ts < 15:00 IST`** (matches OpenAlgo NFO calendar `entry_until`)",
+        "- Entry must precede each strategy's configured `entry_until` in IST.",
         "- Scheduled exit: **evaluated on candle close (`15:04` close → `15:05` fill, matching OpenAlgo)**",
         f"- Independent NFO clock status: **UNRESOLVED_SOURCE** (`0/{session_count}` sessions)",
         f"- Contract reconstruction: **{reconstruction_status['status']}**",
@@ -226,6 +227,7 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--start", default="2026-03-01")
     parser.add_argument("--end", default="2026-03-31")
+    parser.add_argument("--config", type=Path, default=_REPO_ROOT / "config" / "strategies.yaml")
     parser.add_argument("--expiry-registry", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
@@ -250,13 +252,20 @@ def main() -> None:
     )
     overlap_days = sorted(set(spot_days) & set(opt_days))
 
-    candidates = generate_candidate_signals(
-        spot,
-        offset_pad=1,
-        max_offset=10,
-        entry_until="15:00",
-        expiry_registry=registry,
-    )
+    definitions = load_strategy_registry(args.config).strategies
+    candidates = pd.concat([
+        generate_candidate_signals(
+            spot,
+            strategies=[(d.id, d.kind, dict(d.parameters, side_filter=d.side_filter,
+                                            strike_offset=d.strike_offset))],
+            step=d.strike_step,
+            entry_until=d.entry_until,
+            exit_at=d.exit_at,
+            square_off_cutoff=d.square_off_cutoff,
+            expiry_registry=registry,
+        )
+        for d in definitions
+    ], ignore_index=True)
     cache_status = _build_cache_status(rolling, days)
     manifest = build_signal_manifest(candidates, cache_status=cache_status, offset_pad=1, max_offset=10)
     coverage, summary = build_coverage_report(candidates, rolling, spot, expiry_registry=registry)

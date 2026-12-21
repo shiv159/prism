@@ -203,7 +203,7 @@ def test_load_strategy_registry_separates_routes_and_blocks_live(tmp_path: Path)
     assert len(cfg.strategies) >= 2
     assert all(isinstance(s, StrategyDefinition) for s in cfg.strategies)
     assert all(s.live_enabled is False for s in cfg.strategies)
-    assert "shadow" in cfg.routes and "analyzer" in cfg.routes
+    assert "shadow" not in cfg.routes and "analyzer" in cfg.routes
 
     evil = tmp_path / "live.yaml"
     evil.write_text(
@@ -338,6 +338,12 @@ strategies:
         )
         assert planner_df["decision_ts"].astype(int).tolist() == [int(s.ts) for s in direct_sigs]
         assert planner_df["strike"].astype(int).tolist() == [int(s.strike) for s in direct_sigs]
+        for sig in direct_sigs:
+            distance = abs(sig.decision_close - sig.stop_spot)
+            assert sig.target_spot == pytest.approx(
+                sig.decision_close + sig.direction * defn.parameters["rr"] * distance
+            )
+        assert planner_df["target_spot"].tolist() == [s.target_spot for s in direct_sigs]
 
         bt = run_portfolio_backtest(spot, opts, [bound], capital=50000.0, slippage_ticks=0)
         assert bt.data_quality["candidates"] == len(direct_sigs)
@@ -359,3 +365,14 @@ strategies:
         p.write_text(text, encoding="utf-8")
         with pytest.raises(ValueError):
             load_strategy_registry(p)
+
+
+@pytest.mark.parametrize("kind", ["orb", "ema", "previous_day_breakout"])
+def test_strategy_yaml_requires_explicit_spot_reward_multiple(tmp_path, kind):
+    path = tmp_path / "missing_rr.yaml"
+    path.write_text(
+        f"mode_expected: sandbox\naccount: {{capital: 50000}}\nstrategies: [{{id: test, kind: {kind}}}]",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"parameters\.rr"):
+        load_strategy_registry(path)

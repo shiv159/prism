@@ -213,6 +213,7 @@ def run_portfolio_backtest(
     run_id: str = "",
     initial_peak: float | None = None,
     prior_spot_history: pd.DataFrame | None = None,
+    session_terms: dict[str, tuple[str, int]] | None = None,
 ) -> PortfolioSummary:
     """Replay one or more strategies across IST sessions with causal next-open fills."""
     from prism.backtest.runner import _trades_to_metrics_frame, metrics
@@ -289,7 +290,18 @@ def run_portfolio_backtest(
     sessions = list(spot_work.groupby("_ist_date", sort=True))
 
     gaps = 0
+    base_strategies = strategies
     for day_iso, day_df in sessions:
+        if session_terms is not None:
+            from dataclasses import replace
+            from prism.core.registry import build_strategy_instance
+
+            expiry, step = session_terms[day_iso]
+            strategies = [
+                build_strategy_instance(replace(s.resolved.definition, strike_step=step),
+                                        expiry, s.brokerage_per_order)
+                for s in base_strategies
+            ]
         gaps_before, misses_before = gaps, missed_entries
         gaps += int(day_df["ts"].diff().dropna().ne(60).sum())
         counts = {s.name: 0 for s in strategies}
@@ -309,13 +321,12 @@ def run_portfolio_backtest(
             reqs = getattr(s, "requirements", None)
             if (
                 reqs is not None
-                and getattr(reqs, "prior_trading_sessions", 0) > 0
                 and hasattr(s, "evaluate_context")
             ):
                 prior_chunks = [
                     d_df.drop(columns=["_ist_date"])
                     for p_day, d_df in sessions
-                    if p_day < day_iso
+                    if reqs.prior_trading_sessions and p_day < day_iso
                 ]
                 if prior_spot_history is not None and not prior_spot_history.empty:
                     prior_chunks.insert(0, prior_spot_history)
@@ -329,7 +340,11 @@ def run_portfolio_backtest(
                     prior_trading_sessions=int(reqs.prior_trading_sessions),
                     strike_step=int(getattr(s, "step", 50)),
                 )
-                sigs = s.evaluate_context(ctx).signal_list
+                result = s.evaluate_context(ctx)
+                if not result.ready:
+                    gaps += 1
+                    rejected_signals.append(dict(strategy=s.name, session_date=day_iso, reason=result.reason))
+                sigs = result.signal_list
             else:
                 sigs = s.evaluate_session(session_spot)
             candidates_count += len(sigs)
@@ -643,7 +658,7 @@ def run_portfolio_backtest(
                 if option_bar_error(obar_now) is None and obar_now is not None:
                     pos["last_mark"] = float(obar_now["close"])
                     pos["mark_missing"] = False
-                    pnl = realized[s.name] + (pos["last_mark"] - pos["entry_price"]) * pos["qty"]
+                    pnl = realized[s.name] + (pos["last_mark"] - pos["entry_price"]) * pos["qty"] - pos["accrued_entry_fee"]
                     if pnl <= -getattr(s, "max_daily_loss", float("inf")):
                         halted.add(s.name)
                 else:
@@ -709,7 +724,7 @@ def run_portfolio_backtest(
                     for pos in open_pos.values()
                     if pos is not None
                 )
-                equity = free_cash + open_value
+                equity = free_cash + open_value - accrued_now
                 if equity > running_peak:
                     running_peak = equity
                 dd_rs = max(0.0, running_peak - equity)

@@ -370,6 +370,7 @@ def generate_candidate_signals(
     expiry_flag: str = "WEEK",
     expiry_code: int = 1,
     expiry_registry: Mapping[RegistryKey, ExpiryVerification] | None = None,
+    evaluated_signals: list | None = None,
 ) -> pd.DataFrame:
     """Evaluate Spot strategies causally and record fixed-strike holding offset ranges."""
     t_exit, t_cutoff = validate_cutoffs(exit_at, square_off_cutoff)
@@ -442,7 +443,7 @@ def generate_candidate_signals(
                 params = None
             else:
                 strat_name, kind, params = spec
-            signals = _evaluate_strategy(
+            signals = evaluated_signals if evaluated_signals is not None else _evaluate_strategy(
                 kind,
                 session_spot,
                 step=step,
@@ -782,7 +783,7 @@ def build_coverage_report(
         raw["opt_type"] = raw["opt_type"].astype(str).str.upper()
         raw["strike"] = raw["strike"].astype(float)
         raw["_session_ist"] = [_ist_date_str(int(t)) for t in raw["ts"]]
-        valid_raw = raw.loc[_valid_raw_mask(raw)].copy()
+        valid_raw = raw.loc[_valid_raw_mask(raw) & (pd.to_numeric(raw["volume"], errors="coerce") > 0)].copy()
         key_cols = ["_session_ist", "underlying", "expiry_flag", "expiry_code", "strike", "opt_type", "ts"]
         deduped, conflict_keys = _split_duplicates(valid_raw, key_cols)
 
@@ -1534,6 +1535,44 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def expected_sessions(start: date, end: date) -> dict[str, range]:
+    from prism.core.reference import calendar
+
+    cal = calendar.default_calendar()
+    result = {}
+    day = start
+    while day <= end:
+        hours = cal.session("NFO", day)
+        if hours != cal.session("NSE", day):
+            raise ValueError(f"Different NSE/NFO schedules on {day}")
+        if hours:
+            grid = range(hours[0] // 10**9, hours[1] // 10**9, 60)
+            if len(grid) != 375 or _ist_hhmm(grid.start) != "09:15":
+                raise ValueError(f"Unsupported session on {day}")
+            result[day.isoformat()] = grid
+        day += timedelta(days=1)
+    return result
+
+
+def session_contracts(registry, terms, sessions):
+    """Resolve only verified near series, never substitute a later expiry for missing terms."""
+    steps = {}
+    for term in (terms or {}).values():
+        if term.underlying == "NIFTY":
+            steps.setdefault((term.session_ist, term.expiry), set()).add(term.strike_step)
+    selected = {}
+    for day in sessions:
+        near = [registry[key] for flag in ("WEEK", "MONTH")
+                if (key := (day, "NIFTY", flag, 1)) in registry]
+        if not near or any(r.verification_status != "VERIFIED" for r in near):
+            continue
+        rec = min(near, key=lambda r: r.verified_expiry)
+        values = steps.get((day, rec.verified_expiry), set())
+        if len(values) == 1:
+            selected[day] = (rec.verified_expiry, next(iter(values)), rec.expiry_flag)
+    return selected
+
+
 def prepare_dataset(
     *,
     database: Path | str,
@@ -1571,112 +1610,122 @@ def prepare_dataset(
     reg = load_expiry_registry(expiry_registry_path) if expiry_registry_path else {}
     terms = load_contract_terms(contract_terms_path) if contract_terms_path else None
 
-    start_ts = int(datetime.combine(start_dt, datetime.min.time(), tzinfo=IST).timestamp())
-    end_ts = int(datetime.combine(end_dt + timedelta(days=1), datetime.min.time(), tzinfo=IST).timestamp()) - 1
+    from dataclasses import replace
+    from prism.core.context import build_session_context
+    from prism.core.registry import resolve_rule
 
-    with duckdb.connect(str(db_path), read_only=True) as con:
-        spot_df = con.execute(
-            "SELECT ts, open, high, low, close, volume FROM index_1m "
-            "WHERE underlying = 'NIFTY' AND ts BETWEEN ? AND ? ORDER BY ts",
-            [start_ts, end_ts],
-        ).df()
-        tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-        if "opt_rolling_1m" in tables:
-            raw_opt = con.execute(
-                "SELECT underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts, "
-                "strike, spot, open, high, low, close, volume, iv, oi "
-                "FROM opt_rolling_1m WHERE underlying = 'NIFTY' AND ts BETWEEN ? AND ? ORDER BY ts",
-                [start_ts, end_ts],
-            ).df()
-        else:
-            raw_opt = pd.DataFrame()
-
-    if not raw_opt.empty and "opt_type" in raw_opt.columns:
-        raw_opt["opt_type"] = (
-            raw_opt["opt_type"].astype(str).str.strip().str.upper().replace({"CALL": "CE", "PUT": "PE"})
-        )
-
-    cand_parts: list[pd.DataFrame] = []
-    for d in cfg.strategies:
-        d_df = generate_candidate_signals(
-            spot_df,
-            strategies=[
-                (
-                    d.id,
-                    d.kind,
-                    {
-                        **d.parameters,
-                        "side_filter": d.side_filter,
-                        "strike_offset": d.strike_offset,
-                    },
-                )
-            ],
-            step=d.strike_step,
-            exit_at=d.exit_at,
-            square_off_cutoff=d.square_off_cutoff,
-            entry_until=d.entry_until,
-            expiry_registry=reg if reg else None,
-        )
-        if not d_df.empty:
-            cand_parts.append(d_df)
-    if cand_parts:
-        candidates = pd.concat(cand_parts, ignore_index=True)
-    else:
-        candidates = generate_candidate_signals(
-            pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"]),
-            strategies=[],
-            expiry_registry=reg if reg else None,
-        )
-
-    cache_status: dict[tuple[str, str, str, int, int, str], str] = {}
-    if not raw_opt.empty:
-        tmp_dates = [_ist_date_str(int(t)) for t in raw_opt["ts"]]
-        for sess, und, flag, code, rel, side in zip(
-            tmp_dates,
-            raw_opt["underlying"].astype(str).str.upper(),
-            raw_opt["expiry_flag"].astype(str).str.upper(),
-            raw_opt["expiry_code"].astype(int),
-            raw_opt["rel_strike"].astype(int),
-            raw_opt["opt_type"].astype(str).str.upper(),
-        ):
-            cache_status[(sess, und, flag, code, rel, side)] = "cached"
-
-    cov_df, cov_summary = build_coverage_report(
-        candidates, raw_opt, spot_df, expiry_registry=reg if reg else None
-    )
-    manifest_slots = build_signal_manifest(candidates, cache_status=cache_status)
-
+    sessions = expected_sessions(start_dt, end_dt)
+    if not sessions:
+        raise ValueError('No trading sessions in requested range')
+    contracts = session_contracts(reg, terms, sessions)
+    issues = {}
+    spot_rows = raw_rows = terms_missing_rows = cached = missing = 0
+    seen = set()
+    cov_summary = {"by_strategy": {}}
+    bands = {}
+    spot_frames = []
     out.mkdir(parents=True, exist_ok=False)
-    candidates.to_csv(out / "candidates.csv", index=False)
-    cov_df.to_csv(out / "coverage-detail.csv", index=False)
-    missing_slots = (
-        manifest_slots.loc[manifest_slots["cache_state"] != "cached"]
-        if not manifest_slots.empty
-        else manifest_slots
-    )
-    missing_slots.to_csv(out / "missing-requests.csv", index=False)
+    prior_count = max((resolve_rule(d).requirements.prior_trading_sessions for d in cfg.strategies), default=0)
+    warm_start = start_dt
+    for _ in range(prior_count):
+        before = expected_sessions(warm_start - timedelta(days=30), warm_start - timedelta(days=1))
+        if not before:
+            raise ValueError("Missing prior trading calendar")
+        warm_start = date.fromisoformat(max(before))
+    all_days = expected_sessions(warm_start, end_dt)
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        has_options = "opt_rolling_1m" in {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        for day, grid in all_days.items():
+            spot = con.execute(
+                "SELECT ts, open, high, low, close, volume FROM index_1m "
+                "WHERE underlying='NIFTY' AND ts>=? AND ts<? ORDER BY ts",
+                [grid.start, grid.stop],
+            ).df()
+            if spot["ts"].tolist() != list(grid):
+                issues.setdefault(day, []).append("missing_or_invalid_spot_grid")
+            else:
+                import numpy as np
+                prices = spot[["open", "high", "low", "close"]]
+                if not (np.isfinite(prices).all().all() and (prices > 0).all().all()
+                        and prices.low.eq(prices.min(axis=1)).all()
+                        and prices.high.eq(prices.max(axis=1)).all()):
+                    issues.setdefault(day, []).append("invalid_spot_prices")
+            spot_frames.append(spot)
+            spot_frames = spot_frames[-(prior_count + 1):]
+            if day not in sessions:
+                continue
+            if not spot.empty:
+                seen.add(day)
+            spot_rows += len(spot)
+            expiry, step, flag = contracts.get(day, (None, None, "WEEK"))
+            if not expiry:
+                issues.setdefault(day, []).append("missing_verified_near_expiry_or_terms")
+            raw = pd.DataFrame()
+            if has_options:
+                raw = con.execute(
+                    "SELECT * FROM opt_rolling_1m WHERE underlying='NIFTY' AND ts>=? AND ts<? "
+                    "AND expiry_flag=? AND expiry_code=1 ORDER BY ts",
+                    [grid.start, grid.stop, flag],
+                ).df()
+                raw["opt_type"] = raw["opt_type"].str.upper().replace({"CALL": "CE", "PUT": "PE"})
+            raw_rows += len(raw)
+            parts = []
+            for d in cfg.strategies:
+                effective = replace(d, strike_step=step or d.strike_step)
+                rule = resolve_rule(effective)
+                signals = []
+                if not spot.empty:
+                    ctx = build_session_context(
+                        pd.concat(spot_frames, ignore_index=True), day, as_of_ts=grid.stop,
+                        prior_trading_sessions=rule.requirements.prior_trading_sessions,
+                        strike_step=effective.strike_step,
+                    )
+                    result = rule.evaluate_context(ctx)
+                    if not result.ready:
+                        issues.setdefault(day, []).append(f"{d.id}:{result.reason}")
+                    signals = result.signal_list
+                parts.append(generate_candidate_signals(
+                    spot, strategies=[(d.id, d.kind)], step=effective.strike_step,
+                    exit_at=d.exit_at, square_off_cutoff=d.square_off_cutoff,
+                    entry_until=d.entry_until, expiry_registry=reg, expiry_flag=flag,
+                    evaluated_signals=signals,
+                ))
+            candidates = pd.concat(parts, ignore_index=True)
+            cache = {}
+            if not raw.empty:
+                for (rel, side), group in raw.groupby(["rel_strike", "opt_type"]):
+                    if group.ts.tolist() == list(grid) and _valid_raw_mask(group).all() and group.volume.gt(0).all():
+                        cache[(day, "NIFTY", flag, 1, int(rel), side)] = "cached"
+                if expiry:
+                    view, _ = build_verified_option_view(raw, spot, expiry_registry=reg,
+                                                         contract_terms=terms, strict=False)
+                    terms_missing_rows += int(view.lot_size.isna().sum())
+            detail, summary = build_coverage_report(candidates, raw, spot, expiry_registry=reg)
+            for key, value in summary.items():
+                if isinstance(value, int):
+                    cov_summary[key] = cov_summary.get(key, 0) + value
+            for name, counts in summary["by_strategy"].items():
+                accum = cov_summary["by_strategy"].setdefault(name, {})
+                for key, value in counts.items():
+                    accum[key] = accum.get(key, 0) + value
+            for band in summary["strike_band_coverage"]:
+                item = bands.setdefault(band["offset"], dict(band, candidates_covered=0))
+                item["candidates_covered"] += band["candidates_covered"]
+            slots = build_signal_manifest(candidates, cache_status=cache)
+            needed = slots.loc[slots["cache_state"] != "cached"] if len(slots) else slots
+            cached += len(slots) - len(needed)
+            missing += len(needed)
+            for name, frame in (("candidates", candidates), ("coverage-detail", detail),
+                                ("missing-requests", needed)):
+                path = out / f"{name}.csv"
+                frame.to_csv(path, mode="a", header=not path.exists(), index=False)
 
-    terms_verified = False
-    terms_missing_rows = 0
-    if expiry_registry_path and contract_terms_path and not raw_opt.empty and not spot_df.empty:
-        try:
-            view_df, _ = build_verified_option_view(
-                raw_opt, spot_df, expiry_registry=reg, contract_terms=terms, strict=False
-            )
-            if not view_df.empty:
-                terms_missing_rows = int(view_df["lot_size"].isna().sum())
-                terms_verified = terms_missing_rows == 0
-        except (UnverifiedExpiryError, ValueError):
-            terms_verified = False
-
-    evidence_complete = bool(
-        expiry_registry_path
-        and contract_terms_path
-        and cov_summary["total_candidates"] >= 0
-        and cov_summary["ready_for_backtest"] == cov_summary["total_candidates"]
-        and not spot_df.empty
-        and (cov_summary["total_candidates"] == 0 or terms_verified)
-    )
+    for item in bands.values():
+        item["pct"] = round(100 * item["candidates_covered"] / max(1, cov_summary["total_candidates"]), 1)
+    cov_summary["strike_band_coverage"] = list(bands.values())
+    terms_verified = bool(sessions and len(contracts) == len(sessions) and not terms_missing_rows)
+    evidence_complete = bool(terms_verified and not issues and
+                             cov_summary["ready_for_backtest"] == cov_summary["total_candidates"])
     if not expiry_registry_path:
         status = "DIAGNOSTIC_NO_EXPIRY_REGISTRY"
     elif not contract_terms_path:
@@ -1689,12 +1738,14 @@ def prepare_dataset(
     cov_payload = {
         **cov_summary,
         "status": status,
-        "spot_rows": int(len(spot_df)),
-        "spot_sessions": int(len({_ist_date_str(int(t)) for t in spot_df["ts"]})) if not spot_df.empty else 0,
-        "raw_option_rows": int(len(raw_opt)),
-        "missing_slots": int(len(missing_slots)),
-        "cached_slots": int((manifest_slots["cache_state"] == "cached").sum()) if not manifest_slots.empty else 0,
-        "estimated_1day_requests": int(len(missing_slots)),
+        "spot_rows": spot_rows,
+        "session_issues": issues,
+        "expected_sessions": list(sessions),
+        "spot_sessions": len(seen),
+        "raw_option_rows": raw_rows,
+        "missing_slots": missing,
+        "cached_slots": cached,
+        "estimated_1day_requests": missing,
         "has_expiry_registry": bool(expiry_registry_path),
         "has_contract_terms": bool(contract_terms_path),
         "contract_terms_rows": len(terms) if terms is not None else 0,
@@ -1714,6 +1765,8 @@ def prepare_dataset(
         "database_path": str(db_path),
         "database_sha256": _sha256_file(db_path),
         "start_date": start_dt.isoformat(),
+        "warm_start": warm_start.isoformat(),
+        "expected_sessions": list(sessions),
         "end_date": end_dt.isoformat(),
         "config_path": str(Path(config_path)),
         "config_sha256": _sha256_file(Path(config_path)),

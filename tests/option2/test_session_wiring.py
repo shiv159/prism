@@ -153,7 +153,7 @@ def test_session_closes_without_ticks(tmp_path: Path) -> None:
             },
         ],
     )
-    res = run_paper_session(eng, src, lambda: float(t_1510), DAY)
+    res = run_paper_session(eng, src, iter([t_931, t_931, t_931, t_1510, t_1510]).__next__, DAY)
     assert res["events_processed"] == 2
     assert res["outcomes"][0]["status"] == "entered"
     assert res["status"] == "COMPLETE"
@@ -227,7 +227,7 @@ def test_missing_0930_blocks_rule_delayed_1512_rejected_and_depth_normalization(
             },
         ],
     )
-    res = run_paper_session(eng, src, lambda: float(_ts(15, 12)), DAY)
+    res = run_paper_session(eng, src, iter([t_931, t_931, t_931, _ts(15, 12), _ts(15, 12)]).__next__, DAY)
     assert res["outcomes"][0]["status"] == "history_incomplete"
     assert res["outcomes"][1]["status"] == "outside_entry_window"
     assert server.count_calls("/api/v1/placeorder") == 0
@@ -305,3 +305,35 @@ def test_launch_from_package_requires_valid_scoped_auth(tmp_path: Path) -> None:
         launch_from_package(pkg, auth_path=auth_file, account="dhan_sandbox_1", session_date=DAY, now_ts=_ts(11, 0))
     ok = launch_from_package(pkg, auth_path=auth_file, account="dhan_sandbox_1", session_date=DAY, now_ts=_ts(9, 30))
     assert ok["session_started"] is False and ok["live_enabled"] is False
+
+
+def test_blocked_reader_still_enforces_deadline_without_stale_sale(tmp_path):
+    from threading import Event
+
+    server = FakeOpenAlgoServer()
+    engine = _make_engine(tmp_path, server)
+    start = _ts(9, 15)
+    release = Event()
+    now = [_ts(9, 31)]
+
+    class Blocked:
+        def backfill_bars(self, day, ts):
+            return [_bar(start + i * 60, 25000, 25002, 24998, 25000) for i in range(15)]
+
+        def iter_events(self, day):
+            yield {"spot": _bar(_ts(9, 30), 25000, 25022, 24998, 25020),
+                   "quotes": {"NIFTY10MAR2625000CE": dict(bid=109, ask=110, ltp=110, quote_ts=now[0])}}
+            assert release.wait(5), "owner waited for blocked stream"
+
+    def clock():
+        if server.net_qty("NIFTY10MAR2625000CE"):
+            now[0] = _ts(15, 10)
+        return now[0]
+
+    try:
+        result = run_paper_session(engine, Blocked(), clock, DAY)
+        assert result["deadline"]["status"] == "FREEZE"
+        assert result["status"] == "INCOMPLETE"
+        assert server.net_qty("NIFTY10MAR2625000CE") == 65
+    finally:
+        release.set()

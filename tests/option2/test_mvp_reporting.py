@@ -170,7 +170,7 @@ def test_report_computes_costs_drawdown_reject_and_candidate_never_enables_live(
     assert rep_win.performance["net_pnl"] == pytest.approx(
         rep_win.performance["gross_pnl"] - rep_win.performance["total_charges"], abs=0.02
     )
-    assert rep_win.decision_status == "CANDIDATE"
+    assert rep_win.decision_status == "INCONCLUSIVE"
     assert rep_win.live_enabled is False
     assert rep_win.risk["worst_day"] == pytest.approx(rep_win.performance["net_pnl"], abs=0.02)
     assert rep_win.risk["max_drawdown_rupees"] >= 0.0
@@ -265,9 +265,8 @@ def test_rejected_profit_cannot_win() -> None:
     }
     cmp = build_comparison_report({"breacher": r_breach, "clean": r_clean}, definitions=defs, expected_sessions=2, min_trades_for_decision=1)
     assert cmp.strategies["breacher"].decision_status == "REJECT"
-    assert cmp.strategies["clean"].decision_status == "CANDIDATE"
-    assert cmp.ranking is not None
-    assert [row["strategy"] for row in cmp.ranking] == ["clean"]
+    assert cmp.strategies["clean"].decision_status == "INCONCLUSIVE"
+    assert cmp.ranking is None
 
 
 def test_contract_note_grouping_delta_and_zero_brokerage() -> None:

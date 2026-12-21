@@ -11,20 +11,19 @@ execution:
   rest_timeout_seconds: 5.0
   max_quote_age_seconds: 5.0
 routes:
-  shadow:
-    enabled: true
-    orders_allowed: false
   analyzer:
     adapter: direct
     mode_expected: sandbox
     live_enabled: false
     max_orders_per_second: 8
     note: "Single selected strategy at a time; batch/webhook routes frozen."
+# Each strategy sets its own Spot reward multiple. rr: 2.0 means 1:2 risk/reward.
+# Target distance = rr times the distance from the signal close to its Spot stop.
 strategies:
   - id: orb_nifty_1m
     version: "1.0"
     kind: orb
-    mode: shadow
+    mode: research
     live_enabled: false
     underlying: NIFTY
     exchange: NFO
@@ -48,7 +47,7 @@ strategies:
   - id: ema_nifty_1m
     version: "1.0"
     kind: ema
-    mode: shadow
+    mode: research
     live_enabled: false
     underlying: NIFTY
     exchange: NFO
