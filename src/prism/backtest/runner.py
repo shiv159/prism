@@ -1,18 +1,14 @@
-"""Thin Spot-signal backtester addressing docs/report.md findings #1-#3."""
+"""Standalone Spot-signal backtester delegating to the unified causal portfolio engine."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Literal
 
 import pandas as pd
 from openalgo.backtest import metrics
 
-from prism.core.orb import _ts_to_ist_time, evaluate_orb, validate_cutoffs
-from prism.core.reference import option_round_trip_cost
-
-_TICK_SIZE = 0.05
+from prism.core.decisions import validate_cutoffs
 
 
 @dataclass(frozen=True)
@@ -28,40 +24,49 @@ class BacktestSummary:
     rejected_signals: list[dict] = field(default_factory=list)
     unresolved_positions: list[dict] = field(default_factory=list)
     session_incomplete: bool = False
+    data_quality: dict = field(default_factory=dict)
 
 
-def _opt_bar_map(
+def _normalize_single_contract_options(
     options_1m: pd.DataFrame,
     *,
     underlying: str | None = None,
     expiry: str | None = None,
-) -> dict[tuple[int, float, str], dict]:
-    """Index options strictly to one dated contract (underlying + expiry)."""
-    lookup: dict[tuple[int, float, str], dict] = {}
+) -> tuple[pd.DataFrame, str, str]:
+    """Validate single-contract scoping and return normalized dated options DataFrame."""
+    u_resolved = underlying.upper() if underlying is not None else "NIFTY"
+    e_resolved = str(expiry) if expiry is not None else "UNSPECIFIED"
     if options_1m.empty:
-        return lookup
+        return options_1m.copy(), u_resolved, e_resolved
 
-    df = options_1m
+    df = options_1m.copy()
     if "underlying" in df.columns:
         unique_u = sorted({str(x).upper() for x in df["underlying"].dropna().unique()})
         if underlying is not None:
-            df = df[df["underlying"].astype(str).str.upper() == underlying.upper()]
+            df = df[df["underlying"].astype(str).str.upper() == u_resolved]
         elif len(unique_u) > 1:
-            raise ValueError(f"options_1m contains multiple underlyings {unique_u}; pass underlying explicitly.")
+            raise ValueError(
+                f"options_1m contains multiple underlyings {unique_u}; pass underlying explicitly."
+            )
+        elif unique_u:
+            u_resolved = unique_u[0]
+    else:
+        df["underlying"] = u_resolved
 
     if "expiry" in df.columns:
         unique_e = sorted({str(x) for x in df["expiry"].dropna().unique()})
         if expiry is not None:
-            df = df[df["expiry"].astype(str) == str(expiry)]
+            df = df[df["expiry"].astype(str) == e_resolved]
         elif len(unique_e) > 1:
-            raise ValueError(f"options_1m contains multiple expiries {unique_e}; pass expiry explicitly.")
+            raise ValueError(
+                f"options_1m contains multiple expiries {unique_e}; pass expiry explicitly."
+            )
+        elif unique_e:
+            e_resolved = unique_e[0]
+    else:
+        df["expiry"] = e_resolved
 
-    for _, row in df.iterrows():
-        key = (int(row["ts"]), float(row["strike"]), str(row["opt_type"]).upper())
-        if key in lookup:
-            raise ValueError(f"Duplicate option bar detected for contract minute key={key}.")
-        lookup[key] = row.to_dict()
-    return lookup
+    return df, u_resolved, e_resolved
 
 
 def _trades_to_metrics_frame(trades: list[dict]) -> pd.DataFrame:
@@ -106,203 +111,49 @@ def run_spot_backtest(
     underlying: str | None = None,
     expiry: str | None = None,
 ) -> BacktestSummary:
-    """Run causal next-bar Spot-signal option backtest with capital reservation.
+    """Run causal next-open Spot-signal option backtest as a portfolio of one."""
+    from prism.backtest.portfolio import OrbStrategy, run_portfolio_backtest
 
-    - Entry signals at bar ``t`` execute at the FIRST eligible bar strictly AFTER ``t``.
-    - Required premium + slippage is checked against free cash before admitting a trade.
-    - Missing exit bars retain ``pending_exit_reason`` and surface as ``unresolved_positions``.
-    - ``real_coverage_pct`` is ``None`` when there are zero closed trades.
-    - ``metrics.analyse`` errors propagate instead of being swallowed silently.
-    """
-    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff)
+    validate_cutoffs(exit_at, square_off_cutoff)
     if capital <= 0 or lots < 1 or lot_size < 1:
         raise ValueError("capital, lots, and lot_size must be positive")
 
-    qty = int(lots) * int(lot_size)
-    slippage = float(slippage_ticks) * _TICK_SIZE
-    spot_sorted = spot_1m.sort_values("ts", kind="mergesort").reset_index(drop=True)
-    opt_map = _opt_bar_map(options_1m, underlying=underlying, expiry=expiry)
-
-    signals = evaluate_orb(
-        spot_sorted,
-        range_minutes=range_minutes,
-        rr=rr,
+    norm_opts, u_resolved, e_resolved = _normalize_single_contract_options(
+        options_1m, underlying=underlying, expiry=expiry
+    )
+    strat = OrbStrategy(
+        name="Orb",
+        underlying=u_resolved,
+        expiry=e_resolved,
+        lots=int(lots),
+        lot_size=int(lot_size),
+        range_minutes=int(range_minutes),
+        rr=float(rr),
+        side_filter=side_filter,
         exit_at=exit_at,
         square_off_cutoff=square_off_cutoff,
-        latch=None,
-        step=step,
-        strike_offset=strike_offset,
-        side_filter=side_filter,
+        step=int(step),
+        strike_offset=int(strike_offset),
     )
-    signal_by_ts = {s.ts: s for s in signals}
-
-    all_trades: list[dict] = []
-    rejected_signals: list[dict] = []
-    unresolved_positions: list[dict] = []
-    open_pos: dict | None = None
-    pending_entry: dict | None = None
-    equity_points: list[tuple[pd.Timestamp, float]] = []
-    free_cash = float(capital)
-
-    for _, srow in spot_sorted.iterrows():
-        ts = int(srow["ts"])
-        ist_time = _ts_to_ist_time(ts)
-
-        # 1. Execute queued next-bar entry strictly AFTER its decision bar.
-        if pending_entry is not None and open_pos is None and ts > pending_entry["decision_ts"]:
-            sig = pending_entry["signal"]
-            pending_entry = None
-            obar = opt_map.get((ts, float(sig.strike), sig.side))
-            if (
-                obar is None
-                or str(obar.get("fill_source")) != "REAL"
-                or bool(obar.get("estimated"))
-            ):
-                rejected_signals.append(
-                    {
-                        "decision_ts": sig.ts,
-                        "attempt_ts": ts,
-                        "strike": sig.strike,
-                        "opt_type": sig.side,
-                        "reason": "non_real_or_missing_option_bar",
-                    }
-                )
-            else:
-                fill_open = float(obar.get("open", obar["close"])) + slippage
-                required_premium = fill_open * qty
-                if required_premium > free_cash:
-                    rejected_signals.append(
-                        {
-                            "decision_ts": sig.ts,
-                            "attempt_ts": ts,
-                            "strike": sig.strike,
-                            "opt_type": sig.side,
-                            "required_premium": round(required_premium, 2),
-                            "free_cash": round(free_cash, 2),
-                            "reason": "insufficient_capital",
-                        }
-                    )
-                else:
-                    free_cash -= required_premium
-                    open_pos = {
-                        "signal": sig,
-                        "decision_ts": sig.ts,
-                        "entry_ts": ts,
-                        "entry_price": fill_open,
-                        "last_mark": fill_open,
-                        "reserved_cash": required_premium,
-                        "entry_source": "REAL",
-                        "pending_exit_reason": None,
-                    }
-
-        # 2. Check / retry exit for an open position.
-        if open_pos is not None:
-            sig = open_pos["signal"]
-            obar_now = opt_map.get((ts, float(sig.strike), sig.side))
-            if obar_now is not None:
-                open_pos["last_mark"] = float(obar_now["close"])
-
-            exit_reason = open_pos["pending_exit_reason"]
-            if exit_reason is None:
-                adverse = float(srow["low"]) if sig.direction == 1 else float(srow["high"])
-                favorable = float(srow["close"])
-                if sig.direction * (adverse - sig.stop_spot) <= 0:
-                    exit_reason = "stop"
-                elif sig.direction * (favorable - sig.target_spot) >= 0:
-                    exit_reason = "target"
-                elif ist_time >= t_exit:
-                    exit_reason = "scheduled"
-                if exit_reason is not None:
-                    open_pos["pending_exit_reason"] = exit_reason
-
-            if exit_reason is not None and obar_now is not None:
-                exit_price = max(_TICK_SIZE, float(obar_now["close"]) - slippage)
-                exit_source = str(obar_now["fill_source"])
-                exit_estimated = bool(obar_now["estimated"]) or exit_source != "REAL"
-                trade_day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-                cost = round(
-                    option_round_trip_cost(
-                        open_pos["entry_price"],
-                        exit_price,
-                        qty,
-                        trade_date=trade_day,
-                    ),
-                    2,
-                )
-                gross = round((exit_price - open_pos["entry_price"]) * qty, 2)
-                net = round(gross - cost, 2)
-                free_cash += open_pos["reserved_cash"] + net
-                all_trades.append(
-                    {
-                        "decision_ts": open_pos["decision_ts"],
-                        "entry_ts": open_pos["entry_ts"],
-                        "exit_ts": ts,
-                        "strike": sig.strike,
-                        "opt_type": sig.side,
-                        "qty": qty,
-                        "entry_price": round(open_pos["entry_price"], 4),
-                        "exit_price": round(exit_price, 4),
-                        "gross_pnl": gross,
-                        "cost": cost,
-                        "net_pnl": net,
-                        "exit_reason": exit_reason,
-                        "entry_source": open_pos["entry_source"],
-                        "exit_source": exit_source,
-                        "estimated": exit_estimated,
-                    }
-                )
-                open_pos = None
-
-        # 3. Queue new signal strictly for the NEXT bar (no same-bar close entry).
-        if open_pos is None and pending_entry is None and ts in signal_by_ts:
-            pending_entry = {"decision_ts": ts, "signal": signal_by_ts[ts]}
-
-        marked_equity = free_cash + (open_pos["last_mark"] * qty if open_pos is not None else 0.0)
-        equity_points.append((pd.Timestamp(ts, unit="s", tz="UTC"), marked_equity))
-
-    # Finding #2: never silently drop unresolved exposure at end of input.
-    if open_pos is not None:
-        sig = open_pos["signal"]
-        unresolved_positions.append(
-            {
-                "decision_ts": open_pos["decision_ts"],
-                "entry_ts": open_pos["entry_ts"],
-                "strike": sig.strike,
-                "opt_type": sig.side,
-                "qty": qty,
-                "entry_price": round(open_pos["entry_price"], 4),
-                "pending_exit_reason": open_pos["pending_exit_reason"],
-                "status": "UNRESOLVED",
-            }
-        )
-
-    session_incomplete = len(unresolved_positions) > 0
-    real_only = [t for t in all_trades if not t["estimated"]]
-    if all_trades:
-        coverage: float | None = round(len(real_only) / len(all_trades) * 100.0, 2)
-        low_coverage = session_incomplete or (coverage < 95.0)
-    else:
-        coverage = None
-        low_coverage = session_incomplete
-
-    closing_wealth = equity_points[-1][1] if equity_points else float(capital)
-    perf = None
-    if equity_points and all_trades:
-        eq = pd.Series([v for _, v in equity_points], index=[t for t, _ in equity_points], dtype=float)
-        trades_df = _trades_to_metrics_frame(all_trades)
-        # Do NOT swallow metrics.analyse errors silently!
-        perf = metrics.analyse(eq, exchanges="NFO", trades=trades_df, opening_wealth=float(capital))
-
+    res = run_portfolio_backtest(
+        spot_1m,
+        norm_opts,
+        [strat],
+        capital=float(capital),
+        slippage_ticks=int(slippage_ticks),
+    )
+    real_only = [t for t in res.all_trades if not t["estimated"]]
     return BacktestSummary(
-        all_trades=all_trades,
+        all_trades=res.all_trades,
         real_only_trades=real_only,
-        real_coverage_pct=coverage,
-        low_coverage=low_coverage,
-        net_pnl=round(closing_wealth - float(capital), 4),
-        opening_wealth=float(capital),
-        closing_wealth=round(closing_wealth, 4),
-        performance=perf,
-        rejected_signals=rejected_signals,
-        unresolved_positions=unresolved_positions,
-        session_incomplete=session_incomplete,
+        real_coverage_pct=res.real_coverage_pct,
+        low_coverage=res.low_coverage,
+        net_pnl=res.net_pnl,
+        opening_wealth=res.opening_wealth,
+        closing_wealth=res.closing_wealth,
+        performance=res.performance,
+        rejected_signals=res.rejected_signals,
+        unresolved_positions=res.unresolved_positions,
+        session_incomplete=res.session_incomplete,
+        data_quality=res.data_quality,
     )

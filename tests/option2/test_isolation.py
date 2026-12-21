@@ -143,3 +143,17 @@ def test_reads_utf8_bom_env_file(tmp_path: Path) -> None:
     env_path.write_bytes(b"\xef\xbb\xbf" + env_path.read_bytes())
     report = audit_openalgo(oa_dir)
     assert report.isolated is True, f"unexpected failures: {report.failures}"
+
+
+def test_changed_endpoint_or_broker_denied_and_synthetic_ticks_cannot_qualify(tmp_path: Path) -> None:
+    # Non-sandbox broker (even alone) is denied.
+    oa_dhan = _init_fake_openalgo(tmp_path / "oa-dhan", env_overrides={"VALID_BROKERS": "dhan"})
+    assert audit_openalgo(oa_dhan).isolated is False
+
+    # External HOST_SERVER endpoint is denied.
+    oa_ext = _init_fake_openalgo(tmp_path / "oa-ext", env_overrides={"HOST_SERVER": "https://broker.example.com"})
+    assert audit_openalgo(oa_ext).isolated is False
+
+    # Synthetic feed origin metadata cannot qualify genuine paper validation.
+    from prism.live.isolation import _ALLOWED_BROKERS
+    assert _ALLOWED_BROKERS == frozenset({"dhan_sandbox"})

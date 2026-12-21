@@ -1,0 +1,6 @@
+mode,estimate_basis,series_per_day,sessions_in_month,spot_measured_sessions,measured_series_days,total_series_days_gross,cached_series_days,missing_requests_1day,spot_missing_requests_1day,clock_status,max_option_rows,pct_vs_atm10,notes
+signal_driven_exact,PROJECTED_FROM_3_SESSIONS,10.33,19,3,31,197,4,193,16,UNRESOLVED_SOURCE,73875,24.7,No padding; lower bound before Dhan ATM rounding drift
+signal_driven_padded,PROJECTED_FROM_3_SESSIONS,14.33,19,3,43,273,4,269,16,UNRESOLVED_SOURCE,102375,34.2,Includes ±1 padding; Stage 2 after Spot-first signals
+fixed_atm_4,EXACT_FIXED_BAND,18.0,19,3,342,342,4,338,16,UNRESOLVED_SOURCE,128250,42.9,Step 1 sample covered 55/55 within ±4 (unverified across full month)
+fixed_atm_5,EXACT_FIXED_BAND,22.0,19,3,418,418,4,414,16,UNRESOLVED_SOURCE,156750,52.4,Matches existing downloader.stage1_strike_offsets minimum floor
+fixed_atm_10,EXACT_FIXED_BAND,42.0,19,3,798,798,6,792,16,UNRESOLVED_SOURCE,299250,100.0,Matches existing march-dry-run.csv full Dhan rolling range

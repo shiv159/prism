@@ -1,52 +1,69 @@
-# PRISM (Option 2)
+# Prism
 
 [![Offline checks](https://github.com/shiv159/prism/actions/workflows/checks.yml/badge.svg)](https://github.com/shiv159/prism/actions/workflows/checks.yml)
 
-Lean Spot-signal backtester and OpenAlgo Strategy RMS (`batch` mode) runner for Indian index options. **Gate 1 is on HOLD.** Live trading is disabled.
+Prism is a local workbench for intraday NIFTY option buying. Write a rule once, backtest separate strategies on verified contracts, compare after costs and hand one selected version to OpenAlgo Analyzer.
 
-> **Qualification boundary:** Current live sandbox evidence covers a single-strategy **Option 2A `batch` lifecycle smoke test** (`orb_batch_test`, `id=1`: start, run-scoped order/event check, duplicate suppression, kind guard, `close_all`). Multi-strategy portfolio replay, continuous tick-to-bar execution, live WebSocket streaming (`:8765`), server-side daily loss-cap enforcement, and SL cancellation timing remain unverified.
+**[Start with the Option B Lite implementation guide](docs/superpowers/plans/2026-12-21-option-b-lite.md).** This is the only active design and task list. It includes the flow diagrams, exact rules, migration order, acceptance tests and decisions that still need evidence.
 
-The previous mock web prototype is preserved in Git at tag `archive/mock-ui-v0`.
+**Gate 1 remains on HOLD.** No verified five-year result or qualified paper session exists. Live execution stays disabled. The commands in the guide marked *target* are future interfaces.
 
-## Architecture
+| Current command | What it does today |
+|---|---|
+| `./start.ps1` | Syncs the locked environment and prints help. Use the existing interpreter below for offline verification |
+| `data prepare` | Read-only DuckDB planning manifest, coverage report, and missing-window estimate (returns exit 1 when diagnostic-only / incomplete) |
+| `backtest` | Replays supplied CSV files with a single expiry. A manual date cannot prove rolling contract identity |
+| `compare` | Prints `comparison.json` from a completed run directory |
+| `export` | Exports one selected tested strategy into a fresh immutable release directory offline (no secrets, DB, or network) |
+| `shadow` | Retired in Option B Lite (exits 2 pointing to offline `backtest` replay). `live/shadow_runner.py` deleted after caller migration |
+| `paper` | Audits sandbox isolation only. Even with its authorization flag it cannot start a session |
 
-1. **`src/prism/lock.py` & `src/prism/credentials.py`** — Non-unlinking OS advisory lock (`msvcrt.locking` / `fcntl.flock`) and redacted external credentials loader rejecting repo, OneDrive, and `PRISM_DATA_DIR` paths.
-2. **`src/prism/data/`** — Read-only Dhan v2 historical probe (`dhan_manifest.py`, `downloader.py`: hard-capped 10-request ledger, zero retries, UTC epoch timestamps in `market.duckdb`) and causal Black-76 option reconstructor (`rebuild_options.py`: no `CARRY_1_2M` lookahead).
-3. **`src/prism/core/` & `src/prism/backtest/`** — Pure Spot rules (`strike.py` with fixed `+` OTM formula, `orb.py` enforcing `exit_at <= 15:05` and `square_off_cutoff <= 15:10`), public-API wrappers (`reference.py`, `indicators.py`), and causal backtest runner (`runner.py`). Zero private `openalgo.*._*` imports.
-4. **`src/prism/live/`** — Static OpenAlgo isolation auditor (`isolation.py`), sole `openalgo.api` / Strategy RMS gateway (`oa.py`: read-only `analyzerstatus()` check, never toggles mode, redacts webhook tokens), thin Spot-signal dispatcher (`signal_runner.py`), and 12-check (`A1–A5`) sandbox qualification suite (`qualify.py`).
+## Run the offline checks
 
-## Offline Verification
+Use Python 3.12 and the locked dependencies. From the repository root in PowerShell, prepare the environment if needed.
 
 ```powershell
-$env:PRISM_DATA_DIR = 'C:\trading\prism-data'
-$env:UV_PROJECT_ENVIRONMENT = "$env:PRISM_DATA_DIR\venv"
+$env:UV_PROJECT_ENVIRONMENT = 'C:\trading\prism-data\venv'
 uv sync --frozen --python 3.12
-uv run --frozen pytest tests/option2 tests/probes -q
-uv run --frozen python scripts/validate_dhan.py --mock
-uv run --frozen python scripts/validate_dhan.py --dry-run
-uv run --frozen python scripts/qualify_openalgo.py --mock
 ```
 
-## Local Qualification (Non-Live)
+The following runs the tests with a fresh short path to avoid Windows Git path limits. Adjust the interpreter and writable temporary parent for your machine.
 
-1. **Secrets folder (outside repo/OneDrive):**
-   ```powershell
-   .\scripts\setup_secrets.ps1
-   ```
-2. **Isolated OpenAlgo Server (`VALID_BROKERS='dhan_sandbox'`, loopback-only):**
-   ```powershell
-   .\scripts\setup_openalgo.ps1
-   .\scripts\start_openalgo.ps1
-   ```
-   Open `http://127.0.0.1:5000`, enable **Analyzer / Sandbox Mode**, generate your API key at `/apikey`, and store it in `C:\trading\prism-secrets\openalgo.env`.
-   ```powershell
-   uv run --frozen python scripts/qualify_openalgo.py --check-config
-   uv run --frozen python scripts/qualify_openalgo.py --read-only
-   uv run --frozen python scripts/qualify_openalgo.py --run-authorized --authorize-sandbox-orders
-   ```
-3. **Read-only Dhan Historical Probe (up to 10 requests):**
-   Store `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in `C:\trading\prism-secrets\dhan.env`.
-   ```powershell
-   uv run --frozen python scripts/validate_dhan.py --check-config
-   uv run --frozen python scripts/validate_dhan.py --run-authorized --confirm-read-only-budget 10
-   ```
+```powershell
+$py = 'C:\trading\prism-data\venv\Scripts\python.exe'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PRISM_DATA_DIR = Join-Path $env:TEMP ('prism-check-' + [guid]::NewGuid())
+$env:NUMBA_CACHE_DIR = Join-Path $env:TEMP 'prism-review-numba'
+$base = 'C:\workspace\p-' + [guid]::NewGuid().ToString().Substring(0,10)
+if (Test-Path -LiteralPath $base) { throw 'Choose a fresh test directory' }
+& $py -m pytest tests/option2 tests/probes -q -p no:cacheprovider --basetemp=$base
+```
+
+Optional checks in the same shell use mock transports and an offline manifest. No broker credentials are needed.
+
+```powershell
+& $py scripts/validate_dhan.py --mock
+& $py scripts/validate_dhan.py --dry-run
+& $py scripts/qualify_openalgo.py --mock
+```
+
+## Inspect historical coverage
+
+With an existing Prism market cache, this command reads DuckDB in read-only mode and writes a fresh report under the temporary directory. It does not download data. Without an independent expiry registry, verified reconstruction stays blocked.
+
+```powershell
+$py = 'C:\trading\prism-data\venv\Scripts\python.exe'
+$env:PYTHONUTF8 = '1'
+$env:NUMBA_CACHE_DIR = Join-Path $env:TEMP 'prism-review-numba'
+$out = Join-Path $env:TEMP ('prism-march-' + [guid]::NewGuid())
+& $py scripts/plan_phase1.py 'C:\trading\prism-data\market.duckdb' $out
+if ($LASTEXITCODE -ne 0) { throw 'Planner failed' }
+Write-Output $out
+```
+
+The [March files](docs/evidence/march-2026/README.md) are an older snapshot. Use the fresh output for local coverage. The [Dhan reference](docs/reference/dhan-api-docs.md#historical-rolling-options-data) describes the vendor format only.
+
+## External operations
+
+Keep credentials outside the repository, OneDrive and the research store. Test with fixtures and mocks. Downloads, credential or environment changes, market connections, hosting and sandbox actions need separate authorization. Do not enable live mode. See the [deployment status](deploy/README.md) before touching any service files.

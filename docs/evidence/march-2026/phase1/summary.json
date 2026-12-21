@@ -1,0 +1,115 @@
+{
+  "start": "2026-03-01",
+  "end": "2026-03-31",
+  "session_count": 19,
+  "spot_sessions": [
+    "2026-03-09",
+    "2026-03-10",
+    "2026-03-11"
+  ],
+  "overlap_sessions": [
+    "2026-03-09",
+    "2026-03-10"
+  ],
+  "coverage_summary": {
+    "total_candidates": 75,
+    "by_strategy": {
+      "EMA": {
+        "candidates": 70,
+        "entry_available": 46,
+        "entry_and_exit_fill_available": 9,
+        "continuous_available": 0,
+        "ready_for_backtest": 0
+      },
+      "ORB": {
+        "candidates": 5,
+        "entry_available": 2,
+        "entry_and_exit_fill_available": 0,
+        "continuous_available": 0,
+        "ready_for_backtest": 0
+      }
+    },
+    "entry_available": 48,
+    "entry_and_exit_signal_available": 9,
+    "entry_and_exit_fill_available": 9,
+    "continuous_available": 0,
+    "ready_for_backtest": 0,
+    "total_missing_entry": 27,
+    "total_missing_exit_fill": 66,
+    "total_missing_intermediate": 3118,
+    "total_spot_missing_bars": 0,
+    "strike_band_coverage": [
+      {
+        "offset": 0,
+        "band": "ATM\u00b10",
+        "candidates_covered": 0,
+        "pct": 0.0
+      },
+      {
+        "offset": 1,
+        "band": "ATM\u00b11",
+        "candidates_covered": 36,
+        "pct": 48.0
+      },
+      {
+        "offset": 2,
+        "band": "ATM\u00b12",
+        "candidates_covered": 64,
+        "pct": 85.3
+      },
+      {
+        "offset": 3,
+        "band": "ATM\u00b13",
+        "candidates_covered": 72,
+        "pct": 96.0
+      },
+      {
+        "offset": 4,
+        "band": "ATM\u00b14",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 5,
+        "band": "ATM\u00b15",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 6,
+        "band": "ATM\u00b16",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 7,
+        "band": "ATM\u00b17",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 8,
+        "band": "ATM\u00b18",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 9,
+        "band": "ATM\u00b19",
+        "candidates_covered": 75,
+        "pct": 100.0
+      },
+      {
+        "offset": 10,
+        "band": "ATM\u00b110",
+        "candidates_covered": 75,
+        "pct": 100.0
+      }
+    ]
+  },
+  "reconstruction": {
+    "status": "SKIPPED_NO_EXPIRY_REGISTRY"
+  },
+  "clock_status": "UNRESOLVED_SOURCE",
+  "gate_1": "HOLD"
+}

@@ -1,4 +1,4 @@
-"""Tests for multi-session, multi-strategy portfolio replay (docs/report.md build steps #1-#2)."""
+"""Regression coverage for multi-session, multi-strategy portfolio replay."""
 
 from __future__ import annotations
 
@@ -149,3 +149,63 @@ def test_core_ema_uses_indicators_wrapper_only() -> None:
                 assert not a.name.startswith("openalgo"), f"Direct openalgo import {a.name} in core/ema.py"
         if isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith("openalgo"), f"Direct openalgo import {node.module} in core/ema.py"
+
+
+def test_one_lot_affordability_fails_with_100_rupees_and_no_future_cash() -> None:
+    closes = [25000.0] * 15 + [25020.0, 25025.0, 25030.0, 25035.0, 25040.0]
+    spot = _session("2026-03-09", closes)
+    opts = _opts(spot, 25000.0, "CE", price=100.0)
+    orb = OrbStrategy(name="orb_poor", underlying="NIFTY", expiry="2026-03-10", exit_at="09:34")
+    res = run_portfolio_backtest(spot, opts, [orb], capital=100.0, slippage_ticks=0)
+    assert res.all_trades == []
+    assert any(r["reason"] == "insufficient_capital" for r in res.rejected_signals)
+    assert res.closing_wealth == 100.0
+
+
+def test_dated_lot_and_tick_from_option_rows() -> None:
+    closes = [25000.0] * 15 + [25020.0, 25020.0, 25020.0, 25020.0, 25020.0]
+    spot = _session("2026-03-09", closes)
+    spot.loc[16, "low"] = 24990.0
+    opts = _opts(spot, 25000.0, "CE", price=100.0)
+    opts["open"] = 110.0
+    opts["high"] = 112.0
+    opts["low"] = 108.0
+    opts["close"] = 110.0
+    opts.loc[17, ["open", "high", "low", "close"]] = [105.0, 106.0, 104.0, 105.0]
+    opts["lot_size"] = 50
+    opts["tick_size"] = 0.10
+    orb = OrbStrategy(name="orb_dated", underlying="NIFTY", expiry="2026-03-10", lot_size=65)
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=2)
+    assert len(res.all_trades) == 1
+    t = res.all_trades[0]
+    assert t["qty"] == 50
+    assert t["entry_price"] == pytest.approx(110.20)
+    assert t["exit_price"] == pytest.approx(104.80)
+    assert t["gross_pnl"] == pytest.approx((104.80 - 110.20) * 50)
+    assert res.daily_reconciliation[0]["residual"] == 0.0
+    assert res.decisions[0]["decision_id"]
+
+
+def test_missing_mark_emits_unknown_equity_and_fee_reservation_enforced() -> None:
+    closes = [25000.0] * 15 + [25020.0, 25020.0, 25020.0, 25020.0, 25020.0]
+    spot = _session("2026-03-09", closes)
+    spot.loc[18, "low"] = 24990.0
+    opts = _opts(spot, 25000.0, "CE", price=100.0)
+    opts["open"] = 100.0
+    opts["high"] = 102.0
+    opts["low"] = 98.0
+    opts["close"] = 100.0
+    # Drop bar 17 mark while holding (entered bar 16, exit bar 19).
+    opts_gap = opts.drop(index=17).reset_index(drop=True)
+    orb = OrbStrategy(name="orb_mark", underlying="NIFTY", expiry="2026-03-10", exit_at="09:34")
+    res = run_portfolio_backtest(spot, opts_gap, [orb], capital=50000.0, slippage_ticks=0)
+    missing_rows = [r for r in res.equity_rows if r["mark_missing"]]
+    assert len(missing_rows) >= 1
+    assert missing_rows[0]["equity"] is None
+    assert missing_rows[0]["marked_open"] is None
+    assert res.data_quality["missing_marks"] >= 1
+
+    # Capital fits exact premium (100 * 65 = 6500) but NOT premium + entry fee (~6526) -> rejected!
+    res_tight = run_portfolio_backtest(spot, opts, [orb], capital=6500.0, slippage_ticks=0)
+    assert res_tight.all_trades == []
+    assert any(r["reason"] == "insufficient_capital" and r.get("estimated_fees", 0) > 0 for r in res_tight.rejected_signals)

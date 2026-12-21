@@ -1,0 +1,285 @@
+"""Tests for unified Prism MVP CLI (backtest, zero-order shadow, guarded sandbox paper)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from prism.app import build_parser, main
+
+IST = timezone(timedelta(hours=5, minutes=30))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _write_csv_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
+    base = int(datetime(2026, 3, 9, 9, 15, tzinfo=IST).timestamp())
+    closes = [25000.0] * 15 + [25020.0 + i * 2.0 for i in range(15)]
+    spot_rows = []
+    opt_rows = []
+    events_lines = []
+    prev = closes[0]
+    for i, c in enumerate(closes):
+        ts = base + i * 60
+        spot_bar = {
+            "ts": ts,
+            "open": prev,
+            "high": max(prev, c) + 2.0,
+            "low": min(prev, c) - 2.0,
+            "close": c,
+            "volume": 100.0,
+        }
+        spot_rows.append(spot_bar)
+        for strike, px in ((25000.0, 100.0 + i * 0.5), (25050.0, 80.0 + i * 0.5)):
+            opt_rows.append(
+                {
+                    "ts": ts,
+                    "underlying": "NIFTY",
+                    "expiry": "2026-03-10",
+                    "open": px,
+                    "high": px + 2.0,
+                    "low": max(0.05, px - 2.0),
+                    "close": px,
+                    "volume": 50.0,
+                    "strike": strike,
+                    "opt_type": "CE",
+                    "fill_source": "REAL",
+                    "estimated": False,
+                }
+            )
+        events_lines.append(
+            json.dumps(
+                {
+                    "spot": spot_bar,
+                    "options": {
+                        "NIFTY10MAR2625000CE": {
+                            "ts": ts,
+                            "open": 100.0 + i * 0.5,
+                            "high": 102.0 + i * 0.5,
+                            "low": 98.0 + i * 0.5,
+                            "close": 100.0 + i * 0.5,
+                            "volume": 50.0,
+                            "fill_source": "REAL",
+                            "estimated": False,
+                        }
+                    },
+                    "quotes": {
+                        "NIFTY10MAR2625000CE": {
+                            "bid": 99.5 + i * 0.5,
+                            "ask": 100.5 + i * 0.5,
+                            "ltp": 100.0 + i * 0.5,
+                            "quote_ts": ts + 60,
+                        }
+                    },
+                    "now_ts": ts + 60,
+                }
+            )
+        )
+        prev = c
+
+    spot_csv = tmp_path / "spot.csv"
+    opts_csv = tmp_path / "opts.csv"
+    events_jsonl = tmp_path / "events.jsonl"
+    pd.DataFrame(spot_rows).to_csv(spot_csv, index=False)
+    pd.DataFrame(opt_rows).to_csv(opts_csv, index=False)
+    events_jsonl.write_text("\n".join(events_lines) + "\n", encoding="utf-8")
+    return spot_csv, opts_csv, events_jsonl
+
+
+def test_cli_backtest_writes_independent_comparison_json(tmp_path: Path) -> None:
+    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    out_json = tmp_path / "report.json"
+    rc = main(
+        [
+            "backtest",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--spot-csv",
+            str(spot_csv),
+            "--options-csv",
+            str(opts_csv),
+            "--expiry",
+            "2026-03-10",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["live_enabled"] is False
+    assert set(payload["strategies"].keys()) == {"orb_nifty_1m", "ema_nifty_1m"}
+
+
+def test_cli_shadow_retired_with_migration_error(tmp_path: Path, capsys) -> None:
+    _, _, events_jsonl = _write_csv_fixtures(tmp_path)
+    out_json = tmp_path / "shadow.json"
+    rc = main(
+        [
+            "shadow",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--events-jsonl",
+            str(events_jsonl),
+            "--expiry",
+            "2026-03-10",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc == 2
+    assert not out_json.exists()
+    err = capsys.readouterr().err.lower()
+    assert "retired" in err and "backtest" in err
+
+
+def test_cli_paper_has_no_live_flag_and_requires_explicit_authorization(capsys) -> None:
+    parser = build_parser()
+    # Ensure NO --live flag exists anywhere on the paper subparser!
+    with pytest.raises(SystemExit):
+        parser.parse_args(["paper", "--live"])
+
+    rc = main(
+        [
+            "paper",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--strategy-id",
+            "orb_nifty_1m",
+            "--expiry",
+            "2026-03-10",
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err.lower()
+    assert "authorize-sandbox-orders" in err
+
+
+def test_cli_compare_and_duplicate_run_dir_refused(tmp_path: Path, capsys) -> None:
+    from prism.backtest.portfolio import OrbStrategy, run_independent_backtests
+    from prism.backtest.reporting import build_comparison_report, write_run_artifacts
+
+    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    spot = pd.read_csv(spot_csv)
+    opts = pd.read_csv(opts_csv)
+    orb = OrbStrategy("orb_nifty_1m", "NIFTY", "2026-03-10", exit_at="09:44")
+    summaries = run_independent_backtests(spot, opts, [orb], capital=50000.0, slippage_ticks=2)
+    report = build_comparison_report(summaries, expected_sessions=1, min_trades_for_decision=1)
+
+    run_dir = tmp_path / "run_001"
+    write_run_artifacts(run_dir, report, manifest={"schema_version": 1, "run_id": "run_001"}, summaries=summaries)
+    for fname in ("manifest.json", "decisions.jsonl", "trades.csv", "coverage.json", "equity.csv", "daily.csv", "comparison.json"):
+        assert (run_dir / fname).is_file()
+
+    with pytest.raises(FileExistsError):
+        write_run_artifacts(run_dir, report, manifest={"schema_version": 1, "run_id": "run_001"})
+
+    rc = main(["compare", "--run", str(run_dir)])
+    assert rc == 0
+    table_out = capsys.readouterr().out
+    assert "orb_nifty_1m" in table_out and "Ranking:" in table_out
+
+    rc_json = main(["compare", "--run", str(run_dir), "--json"])
+    assert rc_json == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["live_enabled"] is False
+    assert "orb_nifty_1m" in out["strategies"]
+
+    # Verify new CSV columns exist.
+    trades_hdr = (run_dir / "trades.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "decision_id" in trades_hdr and "order_link" in trades_hdr
+    daily_hdr = (run_dir / "daily.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "residual" in daily_hdr and "note_grouping_delta" in daily_hdr
+    eq_hdr = (run_dir / "equity.csv").read_text(encoding="utf-8").splitlines()[0]
+    for col in ("cash", "reserved", "marked_open", "accrued_charges", "peak", "drawdown_rupees", "mark_missing"):
+        assert col in eq_hdr
+
+
+def test_cli_backtest_prepared_and_mixed_input_refusal(tmp_path: Path) -> None:
+    import duckdb
+
+    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    spot = pd.read_csv(spot_csv)
+    db_path = tmp_path / "m.duckdb"
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE TABLE index_1m AS SELECT 'NIFTY' AS underlying, * FROM spot")
+
+    prep_dir = tmp_path / "prep"
+    rc_prep = main(
+        [
+            "data",
+            "prepare",
+            "--database",
+            str(db_path),
+            "--start",
+            "2026-03-09",
+            "--end",
+            "2026-03-09",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--out",
+            str(prep_dir),
+        ]
+    )
+    assert rc_prep == 1
+    prep_manifest = json.loads((prep_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert prep_manifest["code_fingerprint"]
+    assert prep_manifest["source_files"]
+
+    # Mixing --prepared and --spot-csv is refused with exit 2.
+    assert (
+        main(
+            [
+                "backtest",
+                "--prepared",
+                str(prep_dir / "manifest.json"),
+                "--spot-csv",
+                str(spot_csv),
+                "--out",
+                str(tmp_path / "mixed_out"),
+            ]
+        )
+        == 2
+    )
+
+    # Diagnostic prepared manifest runs and writes INCOMPLETE run dir (exit 1, never ranks).
+    run_dir = tmp_path / "run_prep"
+    rc_bt = main(
+        [
+            "backtest",
+            "--prepared",
+            str(prep_dir / "manifest.json"),
+            "--strategies",
+            "orb_nifty_1m",
+            "--out",
+            str(run_dir),
+        ]
+    )
+    assert rc_bt == 1
+    cmp_payload = json.loads((run_dir / "comparison.json").read_text(encoding="utf-8"))
+    assert list(cmp_payload["strategies"].keys()) == ["orb_nifty_1m"]
+    assert cmp_payload["ranking"] is None
+    assert cmp_payload["live_enabled"] is False
+    assert (run_dir / "manifest.json").is_file()
+    run_man = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert run_man["offline_only"] is True
+    assert run_man["monthly_sql_reads"] is True
+    assert run_man["months_queried"] == 1
+
+    # Existing --out dir refused with exit 2.
+    assert (
+        main(
+            [
+                "backtest",
+                "--prepared",
+                str(prep_dir / "manifest.json"),
+                "--strategies",
+                "orb_nifty_1m",
+                "--out",
+                str(run_dir),
+            ]
+        )
+        == 2
+    )

@@ -1,26 +1,73 @@
-# PRISM Option 2 configuration (Gate 1: HOLD — sandbox only)
+# Prism MVP configuration (Gate 1: HOLD -- sandbox only, live disabled)
 mode_expected: sandbox
 account:
-  capital: 100000
+  capital: 50000
 execution:
   brokerage_per_order: 20
   slippage_ticks: 2
+  entry_until: "15:00"
   exit_at: "15:05"
   square_off_cutoff: "15:10"
   rest_timeout_seconds: 5.0
+  max_quote_age_seconds: 5.0
+routes:
+  shadow:
+    enabled: true
+    orders_allowed: false
+  analyzer:
+    adapter: direct
+    mode_expected: sandbox
+    live_enabled: false
+    max_orders_per_second: 8
+    note: "Single selected strategy at a time; batch/webhook routes frozen."
 strategies:
-  - id: orb_signal_test
-    kind: signal
+  - id: orb_nifty_1m
+    version: "1.0"
+    kind: orb
     mode: shadow
     live_enabled: false
     underlying: NIFTY
     exchange: NFO
+    interval: "1m"
+    product: MIS
+    parameters:
+      range_minutes: 15
+      rr: 2.0
+    side_filter: BOTH
     strike_step: 50
     strike_offset: 0
+    expiry_policy: nearest_verified
+    lots: 1
     lot_size: 65
-  - id: orb_batch_test
-    kind: batch
+    entry_until: "15:00"
+    exit_at: "15:05"
+    square_off_cutoff: "15:10"
+    risk:
+      max_daily_loss: 5000
+      max_trades_per_day: 5
+  - id: ema_nifty_1m
+    version: "1.0"
+    kind: ema
     mode: shadow
     live_enabled: false
     underlying: NIFTY
     exchange: NFO
+    interval: "1m"
+    product: MIS
+    parameters:
+      fast: 5
+      slow: 15
+      rr: 2.0
+      stop_pct: 0.002
+    side_filter: BOTH
+    strike_step: 50
+    strike_offset: 0
+    expiry_policy: nearest_verified
+    lots: 1
+    lot_size: 65
+    entry_until: "15:00"
+    exit_at: "15:05"
+    square_off_cutoff: "15:10"
+    risk:
+      max_daily_loss: 5000
+      max_trades_per_day: 10

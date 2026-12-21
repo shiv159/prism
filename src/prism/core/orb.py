@@ -2,53 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal
 
 import pandas as pd
 
+from .decisions import (
+    _IST,
+    MAX_EXIT_AT,
+    MAX_SQUARE_OFF_CUTOFF,
+    SpotSignal,
+    parse_hhmm as _parse_hhmm,
+    ts_to_ist_time as _ts_to_ist_time,
+    validate_cutoffs,
+)
 from .strike import resolve_option_strike
-
-_IST = timezone(timedelta(hours=5, minutes=30))
-MAX_EXIT_AT = time(15, 5)
-MAX_SQUARE_OFF_CUTOFF = time(15, 10)
-
-
-@dataclass(frozen=True)
-class SpotSignal:
-    ts: int
-    direction: int
-    side: Literal["CE", "PE"]
-    strike: int
-    decision_close: float
-    stop_spot: float
-    target_spot: float
-    reason: str = "orb_breakout"
-
-
-def _parse_hhmm(value: str, label: str) -> time:
-    try:
-        parsed = datetime.strptime(value, "%H:%M").time()
-    except ValueError as exc:
-        raise ValueError(f"{label} must be HH:MM, got {value!r}") from exc
-    return parsed
-
-
-def validate_cutoffs(exit_at: str, square_off_cutoff: str) -> tuple[time, time]:
-    t_exit = _parse_hhmm(exit_at, "exit_at")
-    t_cutoff = _parse_hhmm(square_off_cutoff, "square_off_cutoff")
-    if t_exit > MAX_EXIT_AT:
-        raise ValueError(f"exit_at must be <= 15:05 IST (got {exit_at})")
-    if t_cutoff > MAX_SQUARE_OFF_CUTOFF:
-        raise ValueError(f"square_off_cutoff must be <= 15:10 IST (got {square_off_cutoff})")
-    if t_exit > t_cutoff:
-        raise ValueError(f"exit_at ({exit_at}) must not exceed square_off_cutoff ({square_off_cutoff})")
-    return t_exit, t_cutoff
-
-
-def _ts_to_ist_time(ts: int) -> time:
-    return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone(_IST).time()
 
 
 def evaluate_orb(

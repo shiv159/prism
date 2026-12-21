@@ -1,4 +1,4 @@
-"""Option 2A live dispatcher addressing docs/report.md findings #4 and #5.
+"""Legacy batch dispatcher addressing findings #4 and #5 in docs/superpowers/plans/2026-12-21-option-b-lite.md.
 
 Each PRISM strategy owns a unique OpenAlgo ``batch`` Strategy RMS ID (no sharing).
 Intents are atomically persisted under FileLock BEFORE submission so restarts,

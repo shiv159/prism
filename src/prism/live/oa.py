@@ -36,8 +36,11 @@ def normalize_ws_tick(msg: dict) -> dict:
     if symbol is None or ltp_raw is None or ts_raw is None:
         raise ValueError("WebSocket tick missing required symbol, ltp, or timestamp field")
 
-    if isinstance(ts_raw, (int, float)):
+    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
         ts_epoch = float(ts_raw)
+        if ts_epoch > 1e11:
+            # Normalize epoch milliseconds once at the feed boundary.
+            ts_epoch /= 1000.0
     elif isinstance(ts_raw, str):
         parsed = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
@@ -68,6 +71,7 @@ class OpenAlgoGateway:
         isolation: IsolationReport,
         expected_mode: Literal["sandbox"] = "sandbox",
         timeout: float = 5.0,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         if expected_mode != "sandbox":
             raise SandboxBlockedError(f"Option 2 qualification only permits sandbox mode, got {expected_mode!r}")
@@ -75,6 +79,7 @@ class OpenAlgoGateway:
         self.isolation = isolation
         self.expected_mode = expected_mode
         self.timeout = float(timeout)
+        self._transport = transport
         self._sdk_client = None
 
     def _http_post(
@@ -91,7 +96,12 @@ class OpenAlgoGateway:
             payload["apikey"] = self.creds.api_key
         url = f"{self.creds.host}{path}"
         try:
-            with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout) as client:
+            with httpx.Client(
+                transport=self._transport,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=self.timeout,
+            ) as client:
                 resp = client.post(url, json=payload)
         except httpx.HTTPError as exc:
             raise RuntimeError(f"OpenAlgo transport error ({type(exc).__name__}) on {display_path}") from None
@@ -205,6 +215,125 @@ class OpenAlgoGateway:
             include_apikey=False,
             redacted_path="/strategy/webhook/<redacted>",
         )
+
+    # --- Direct sandbox-only order & book REST surface (no closeposition/cancelallorder) ---
+
+    def _post_allow_status(self, path: str, body: dict) -> tuple[int, dict]:
+        payload = dict(body)
+        payload["apikey"] = self.creds.api_key
+        url = f"{self.creds.host}{path}"
+        try:
+            with httpx.Client(
+                transport=self._transport,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=self.timeout,
+            ) as client:
+                resp = client.post(url, json=payload)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"OpenAlgo transport error ({type(exc).__name__}) on {path}") from None
+        try:
+            parsed = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"OpenAlgo non-JSON HTTP {resp.status_code} on {path}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"OpenAlgo invalid JSON envelope on {path}")
+        return resp.status_code, parsed
+
+    def place_order(
+        self,
+        *,
+        strategy: str,
+        symbol: str,
+        exchange: str,
+        action: str,
+        quantity: int,
+        pricetype: str,
+        product: str,
+        price: float = 0.0,
+        trigger_price: float = 0.0,
+        disclosed_quantity: int = 0,
+    ) -> tuple[int, dict]:
+        _assert_fno_safe(exchange, product)
+        if pricetype not in ("MARKET", "LIMIT", "SL", "SL-M"):
+            raise ValueError(f"Unsupported pricetype: {pricetype!r}")
+        self.require_mode()
+        return self._post_allow_status(
+            "/api/v1/placeorder",
+            {
+                "strategy": str(strategy),
+                "exchange": str(exchange).upper(),
+                "symbol": str(symbol).upper(),
+                "action": str(action).upper(),
+                "quantity": int(quantity),
+                "pricetype": str(pricetype),
+                "product": str(product).upper(),
+                "price": float(price),
+                "trigger_price": float(trigger_price),
+                "disclosed_quantity": int(disclosed_quantity),
+            },
+        )
+
+    def modify_order(
+        self,
+        *,
+        order_id: str,
+        strategy: str,
+        symbol: str,
+        exchange: str,
+        action: str,
+        quantity: int,
+        pricetype: str,
+        product: str,
+        price: float,
+        trigger_price: float = 0.0,
+        disclosed_quantity: int = 0,
+    ) -> tuple[int, dict]:
+        _assert_fno_safe(exchange, product)
+        if pricetype not in ("MARKET", "LIMIT", "SL", "SL-M"):
+            raise ValueError(f"Unsupported pricetype: {pricetype!r}")
+        self.require_mode()
+        return self._post_allow_status(
+            "/api/v1/modifyorder",
+            {
+                "orderid": str(order_id),
+                "strategy": str(strategy),
+                "exchange": str(exchange).upper(),
+                "symbol": str(symbol).upper(),
+                "action": str(action).upper(),
+                "quantity": int(quantity),
+                "pricetype": str(pricetype),
+                "product": str(product).upper(),
+                "price": float(price),
+                "trigger_price": float(trigger_price),
+                "disclosed_quantity": int(disclosed_quantity),
+            },
+        )
+
+    def cancel_order(self, *, order_id: str, strategy: str) -> tuple[int, dict]:
+        self.require_mode()
+        return self._post_allow_status(
+            "/api/v1/cancelorder",
+            {"orderid": str(order_id), "strategy": str(strategy)},
+        )
+
+    def order_status(self, *, order_id: str, strategy: str) -> dict:
+        return self._http_post(
+            "/api/v1/orderstatus",
+            {"orderid": str(order_id), "strategy": str(strategy)},
+        )
+
+    def orderbook(self) -> dict:
+        return self._http_post("/api/v1/orderbook", {})
+
+    def tradebook(self) -> dict:
+        return self._http_post("/api/v1/tradebook", {})
+
+    def positionbook(self) -> dict:
+        return self._http_post("/api/v1/positionbook", {})
+
+    def funds(self) -> dict:
+        return self._http_post("/api/v1/funds", {})
 
     # --- Read-only market/reference helpers via official SDK ---
 

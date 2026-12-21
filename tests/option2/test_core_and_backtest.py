@@ -101,16 +101,17 @@ def test_backtest_rejects_entry_on_b76_synth_and_flags_synthetic_exit() -> None:
     assert len(summary_blocked.all_trades) == 0
     assert len(summary_blocked.rejected_signals) == 1
 
-    # Entry bar 16 is REAL, exit bar 24 is B76_SYNTH -> trade allowed, flagged estimated=True, real_coverage_pct < 95.
+    # Entry bar 16 is REAL, exit bar 24 is B76_SYNTH -> MVP forbids synthetic fills, so exit stays unresolved.
     opt_synth_exit = _make_options_for_spot(spot, strike, "CE", entry_source="REAL", exit_source="B76_SYNTH", entry_idx=16, exit_idx=24)
     summary_est = run_spot_backtest(
         spot, opt_synth_exit, capital=100000.0, lots=1, lot_size=65, rr=2.0, side_filter="BOTH", exit_at="09:39", square_off_cutoff="15:10", range_minutes=15
     )
-    assert len(summary_est.all_trades) == 1
-    assert summary_est.all_trades[0]["estimated"] is True
-    assert len(summary_est.real_only_trades) == 0
-    assert summary_est.real_coverage_pct < 95.0
+    assert len(summary_est.all_trades) == 0
+    assert len(summary_est.unresolved_positions) == 1
+    assert summary_est.session_incomplete is True
+    assert summary_est.real_coverage_pct is None
     assert summary_est.low_coverage is True
+    assert summary_est.data_quality["synthetic_exclusions"] >= 1
 
 
 def test_option_round_trip_cost_uses_contract_note() -> None:

@@ -1,4 +1,4 @@
-"""Regression tests reproducing every finding (#1-#6) in docs/report.md."""
+"""Regression tests for findings #1-#6 in docs/superpowers/plans/2026-12-21-option-b-lite.md."""
 
 from __future__ import annotations
 
