@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -308,6 +308,147 @@ def run_probe(
     return summary
 
 
+def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS index_1m (
+            underlying VARCHAR NOT NULL,
+            ts BIGINT NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            open_interest DOUBLE NOT NULL,
+            PRIMARY KEY (underlying, ts)
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS opt_rolling_1m (
+            underlying VARCHAR NOT NULL,
+            expiry_flag VARCHAR NOT NULL,
+            expiry_code INTEGER NOT NULL,
+            rel_strike INTEGER NOT NULL,
+            opt_type VARCHAR NOT NULL,
+            ts BIGINT NOT NULL,
+            open DOUBLE NOT NULL,
+            high DOUBLE NOT NULL,
+            low DOUBLE NOT NULL,
+            close DOUBLE NOT NULL,
+            volume DOUBLE NOT NULL,
+            strike DOUBLE NOT NULL,
+            spot DOUBLE NOT NULL,
+            iv DOUBLE NOT NULL,
+            oi DOUBLE NOT NULL,
+            PRIMARY KEY (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts)
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS download_log (
+            endpoint VARCHAR NOT NULL,
+            params_hash VARCHAR NOT NULL,
+            rows INTEGER NOT NULL,
+            recorded_at BIGINT NOT NULL,
+            PRIMARY KEY (endpoint, params_hash)
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS download_windows (
+            window_start VARCHAR NOT NULL,
+            window_end VARCHAR NOT NULL,
+            underlying VARCHAR NOT NULL,
+            strike_band INTEGER NOT NULL,
+            status VARCHAR NOT NULL,
+            requests_ok INTEGER NOT NULL,
+            requests_total INTEGER NOT NULL,
+            updated_at BIGINT NOT NULL,
+            PRIMARY KEY (window_start, window_end, underlying, strike_band)
+        )
+        """
+    )
+
+
+def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None:
+    now_epoch = int(datetime.now(timezone.utc).timestamp())
+    for item in results:
+        case = item["case"]
+        endpoint = item["endpoint"]
+        params = item["params"]
+        req_hash = item.get("params_hash") or _params_hash(endpoint, params)
+        row = item["row"]
+        times = _normalize_ts_list(row["timestamp"])
+
+        if case["route"] == "intraday":
+            ois = row.get("open_interest") or [0.0] * len(times)
+            records = [
+                (
+                    case["underlying"],
+                    ts,
+                    float(row["open"][i]),
+                    float(row["high"][i]),
+                    float(row["low"][i]),
+                    float(row["close"][i]),
+                    float(row["volume"][i]),
+                    float(ois[i]),
+                )
+                for i, ts in enumerate(times)
+            ]
+            con.executemany(
+                """
+                INSERT OR IGNORE INTO index_1m
+                (underlying, ts, open, high, low, close, volume, open_interest)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                records,
+            )
+        elif case["route"] == "rollingoption":
+            records = [
+                (
+                    case["underlying"],
+                    case["expiry"],
+                    int(case["code"]),
+                    int(case["offset"]),
+                    case["side"],
+                    ts,
+                    float(row["open"][i]),
+                    float(row["high"][i]),
+                    float(row["low"][i]),
+                    float(row["close"][i]),
+                    float(row["volume"][i]),
+                    float(row["strike"][i]),
+                    float(row["spot"][i]),
+                    float(row["iv"][i]),
+                    float(row["oi"][i]),
+                )
+                for i, ts in enumerate(times)
+            ]
+            con.executemany(
+                """
+                INSERT OR IGNORE INTO opt_rolling_1m
+                (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
+                 open, high, low, close, volume, strike, spot, iv, oi)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                records,
+            )
+        else:
+            raise ValueError(f"Unsupported route for DuckDB storage: {case['route']}")
+
+        con.execute(
+            """
+            INSERT OR IGNORE INTO download_log (endpoint, params_hash, rows, recorded_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (endpoint, req_hash, len(times), now_epoch),
+        )
+
+
 def store_raw_duckdb(db_path: Path | str, results: list[dict]) -> None:
     """Persist validated Dhan raw rows using UTC epoch integer timestamps under FileLock."""
     target = Path(db_path)
@@ -316,125 +457,231 @@ def store_raw_duckdb(db_path: Path | str, results: list[dict]) -> None:
 
     with FileLock(lock_path):
         with duckdb.connect(str(target)) as con:
+            _ensure_tables(con)
+            _insert_results(con, results)
+            con.execute("CHECKPOINT")
+
+
+def plan_download_windows(
+    start_date: str | date,
+    end_date: str | date,
+    *,
+    window_days: int = 30,
+) -> list[tuple[str, str]]:
+    """Split inclusive ISO date range into contiguous windows of at most ``window_days`` days."""
+    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
+        raise ValueError(f"window_days must be a positive int, got {window_days!r}")
+    start_dt = start_date if isinstance(start_date, date) else date.fromisoformat(str(start_date))
+    end_dt = end_date if isinstance(end_date, date) else date.fromisoformat(str(end_date))
+    if end_dt < start_dt:
+        raise ValueError(f"end_date {end_dt} precedes start_date {start_dt}")
+    windows: list[tuple[str, str]] = []
+    cursor = start_dt
+    while cursor <= end_dt:
+        w_end = min(end_dt, cursor + timedelta(days=window_days - 1))
+        windows.append((cursor.isoformat(), w_end.isoformat()))
+        cursor = w_end + timedelta(days=1)
+    return windows
+
+
+def _window_cases(
+    window_start: str,
+    window_end: str,
+    *,
+    underlying: str,
+    strike_band: int,
+) -> list[dict]:
+    from prism.core.reference import calendar
+
+    cal = calendar.default_calendar()
+    start_dt = date.fromisoformat(window_start)
+    end_dt = date.fromisoformat(window_end)
+    cases: list[dict] = [
+        {
+            "route": "intraday",
+            "day": window_start,
+            "end": (end_dt + timedelta(days=1)).isoformat(),
+            "underlying": underlying,
+        }
+    ]
+    day = start_dt
+    while day <= end_dt:
+        if cal.session("NFO", day):
+            d_iso = day.isoformat()
+            d_next = (day + timedelta(days=1)).isoformat()
+            for expiry_flag in ("WEEK", "MONTH"):
+                for side in ("CE", "PE"):
+                    for offset in range(-strike_band, strike_band + 1):
+                        cases.append(
+                            {
+                                "route": "rollingoption",
+                                "day": d_iso,
+                                "end": d_next,
+                                "underlying": underlying,
+                                "expiry": expiry_flag,
+                                "code": 1,
+                                "offset": offset,
+                                "side": side,
+                            }
+                        )
+        day += timedelta(days=1)
+    return cases
+
+
+def download_history(
+    creds: DhanCreds,
+    db_path: Path | str,
+    start_date: str | date,
+    end_date: str | date,
+    *,
+    strike_band: int = 10,
+    underlying: str = "NIFTY",
+    window_days: int = 30,
+    max_retries: int = 2,
+    min_spacing_s: float = MIN_SPACING_SECONDS,
+    transport: httpx.BaseTransport | None = None,
+    check_market_hours: bool = True,
+    now_ist: datetime | None = None,
+    allow_market_hours: bool = False,
+    pause_fn=time_mod.sleep,
+) -> dict:
+    """Download 1m Spot and WEEK/MONTH rolling options in resumable 30-day windows.
+
+    Defers daily candles. Resumes strictly by skipping windows recorded as COMPLETE.
+    """
+    if isinstance(strike_band, bool) or not isinstance(strike_band, int) or not (0 <= strike_band <= 10):
+        raise ValueError(f"strike_band must be an int in 0..10, got {strike_band!r}")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative int, got {max_retries!r}")
+
+    _check_market_hours(now_ist, allow_market_hours=allow_market_hours if check_market_hours else True)
+    u_norm = str(underlying).strip().upper()
+    windows = plan_download_windows(start_date, end_date, window_days=window_days)
+
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name("prism.lock")
+
+    windows_completed = 0
+    windows_skipped = 0
+    retries_used = 0
+    requests_sent = 0
+    stopped_reason: str | None = None
+
+    with (
+        FileLock(lock_path),
+        duckdb.connect(str(target)) as con,
+        httpx.Client(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=15.0,
+        ) as client,
+    ):
+        _ensure_tables(con)
+
+        for w_start, w_end in windows:
+            existing = con.execute(
+                """
+                SELECT status FROM download_windows
+                WHERE window_start = ? AND window_end = ? AND underlying = ? AND strike_band = ?
+                """,
+                [w_start, w_end, u_norm, strike_band],
+            ).fetchone()
+            if existing and existing[0] == "COMPLETE":
+                windows_skipped += 1
+                continue
+
+            cases = _window_cases(w_start, w_end, underlying=u_norm, strike_band=strike_band)
+            now_epoch = int(datetime.now(timezone.utc).timestamp())
             con.execute(
                 """
-                CREATE TABLE IF NOT EXISTS index_1m (
-                    underlying VARCHAR NOT NULL,
-                    ts BIGINT NOT NULL,
-                    open DOUBLE NOT NULL,
-                    high DOUBLE NOT NULL,
-                    low DOUBLE NOT NULL,
-                    close DOUBLE NOT NULL,
-                    volume DOUBLE NOT NULL,
-                    open_interest DOUBLE NOT NULL,
-                    PRIMARY KEY (underlying, ts)
-                )
-                """
+                INSERT OR REPLACE INTO download_windows
+                (window_start, window_end, underlying, strike_band, status, requests_ok, requests_total, updated_at)
+                VALUES (?, ?, ?, ?, 'INCOMPLETE', 0, ?, ?)
+                """,
+                [w_start, w_end, u_norm, strike_band, len(cases), now_epoch],
             )
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS opt_rolling_1m (
-                    underlying VARCHAR NOT NULL,
-                    expiry_flag VARCHAR NOT NULL,
-                    expiry_code INTEGER NOT NULL,
-                    rel_strike INTEGER NOT NULL,
-                    opt_type VARCHAR NOT NULL,
-                    ts BIGINT NOT NULL,
-                    open DOUBLE NOT NULL,
-                    high DOUBLE NOT NULL,
-                    low DOUBLE NOT NULL,
-                    close DOUBLE NOT NULL,
-                    volume DOUBLE NOT NULL,
-                    strike DOUBLE NOT NULL,
-                    spot DOUBLE NOT NULL,
-                    iv DOUBLE NOT NULL,
-                    oi DOUBLE NOT NULL,
-                    PRIMARY KEY (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts)
-                )
-                """
-            )
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS download_log (
-                    endpoint VARCHAR NOT NULL,
-                    params_hash VARCHAR NOT NULL,
-                    rows INTEGER NOT NULL,
-                    recorded_at BIGINT NOT NULL,
-                    PRIMARY KEY (endpoint, params_hash)
-                )
-                """
-            )
+            con.execute("CHECKPOINT")
+
+            requests_ok = 0
+            window_failed = False
+            for idx, case in enumerate(cases):
+                endpoint, body = dhan_manifest.request(case)
+                if endpoint not in ALLOWED_ENDPOINTS:
+                    raise ValueError(f"Blocked non-historical endpoint: {endpoint}")
+                req_hash = _params_hash(endpoint, body)
+
+                succeeded = False
+                for attempt in range(max_retries + 1):
+                    if (requests_sent > 0 or attempt > 0) and min_spacing_s > 0:
+                        pause_fn(min_spacing_s * (attempt + 1))
+                    if attempt > 0:
+                        retries_used += 1
+                    requests_sent += 1
+                    try:
+                        response = client.post(
+                            endpoint,
+                            json=body,
+                            headers={"access-token": creds.access_token},
+                        )
+                    except httpx.HTTPError as exc:
+                        stopped_reason = f"transport error: {type(exc).__name__}"
+                        continue
+
+                    if response.status_code == 200:
+                        try:
+                            payload = response.json()
+                            is_rolling = case["route"] == "rollingoption"
+                            row = payload["data"][case["side"].lower()] if is_rolling else payload
+                            if row is None:
+                                raise ValueError("rollingoption side payload is null")
+                            dhan_manifest.validate(row, is_rolling)
+                            _normalize_ts_list(row["timestamp"])
+                        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                            stopped_reason = f"schema mismatch: {type(exc).__name__}"
+                            break
+                        _insert_results(
+                            con,
+                            [{"case": case, "endpoint": endpoint, "params": body, "params_hash": req_hash, "row": row}],
+                        )
+                        requests_ok += 1
+                        succeeded = True
+                        stopped_reason = None
+                        break
+
+                    err_code, err_msg = _extract_error_info(response, creds)
+                    mapped = map_dhan_error(err_code, fallback=f"HTTP {response.status_code}")
+                    stopped_reason = f"HTTP {response.status_code}: {mapped}" + (f" [{err_msg}]" if err_msg else "")
+                    if response.status_code not in (429, 500, 502, 503, 504):
+                        break
+
+                if not succeeded:
+                    window_failed = True
+                    break
 
             now_epoch = int(datetime.now(timezone.utc).timestamp())
-            for item in results:
-                case = item["case"]
-                endpoint = item["endpoint"]
-                params = item["params"]
-                req_hash = item.get("params_hash") or _params_hash(endpoint, params)
-                row = item["row"]
-                times = _normalize_ts_list(row["timestamp"])
-
-                if case["route"] == "intraday":
-                    ois = row.get("open_interest") or [0.0] * len(times)
-                    records = [
-                        (
-                            case["underlying"],
-                            ts,
-                            float(row["open"][i]),
-                            float(row["high"][i]),
-                            float(row["low"][i]),
-                            float(row["close"][i]),
-                            float(row["volume"][i]),
-                            float(ois[i]),
-                        )
-                        for i, ts in enumerate(times)
-                    ]
-                    con.executemany(
-                        """
-                        INSERT OR IGNORE INTO index_1m
-                        (underlying, ts, open, high, low, close, volume, open_interest)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        records,
-                    )
-                elif case["route"] == "rollingoption":
-                    records = [
-                        (
-                            case["underlying"],
-                            case["expiry"],
-                            int(case["code"]),
-                            int(case["offset"]),
-                            case["side"],
-                            ts,
-                            float(row["open"][i]),
-                            float(row["high"][i]),
-                            float(row["low"][i]),
-                            float(row["close"][i]),
-                            float(row["volume"][i]),
-                            float(row["strike"][i]),
-                            float(row["spot"][i]),
-                            float(row["iv"][i]),
-                            float(row["oi"][i]),
-                        )
-                        for i, ts in enumerate(times)
-                    ]
-                    con.executemany(
-                        """
-                        INSERT OR IGNORE INTO opt_rolling_1m
-                        (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
-                         open, high, low, close, volume, strike, spot, iv, oi)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        records,
-                    )
-                else:
-                    raise ValueError(f"Unsupported route for DuckDB storage: {case['route']}")
-
-                con.execute(
-                    """
-                    INSERT OR IGNORE INTO download_log (endpoint, params_hash, rows, recorded_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (endpoint, req_hash, len(times), now_epoch),
-                )
+            final_status = "INCOMPLETE" if window_failed else "COMPLETE"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO download_windows
+                (window_start, window_end, underlying, strike_band, status, requests_ok, requests_total, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [w_start, w_end, u_norm, strike_band, final_status, requests_ok, len(cases), now_epoch],
+            )
             con.execute("CHECKPOINT")
+            if window_failed:
+                break
+            windows_completed += 1
+
+    return {
+        "status": "COMPLETE" if stopped_reason is None else "INCOMPLETE",
+        "windows_total": len(windows),
+        "windows_completed": windows_completed,
+        "windows_skipped": windows_skipped,
+        "requests_sent": requests_sent,
+        "retries_used": retries_used,
+        "strike_band": strike_band,
+        "stopped_reason": stopped_reason,
+    }

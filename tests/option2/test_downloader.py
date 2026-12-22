@@ -280,3 +280,121 @@ def test_map_dhan_error_codes() -> None:
     assert "auth" in map_dhan_error("807").lower()
     assert "rate limit" in map_dhan_error("RL001").lower()
     assert "static IP" in map_dhan_error("DH-911")
+
+
+def test_download_history_windows_resume_retries_and_band(tmp_path: Path) -> None:
+    from prism.data.downloader import download_history, plan_download_windows
+
+    # 30-day windows: 45-day span yields 2 windows (30d + 15d).
+    windows = plan_download_windows("2026-03-01", "2026-04-14", window_days=30)
+    assert len(windows) == 2
+    assert windows[0] == ("2026-03-01", "2026-03-30")
+    assert windows[1] == ("2026-03-31", "2026-04-14")
+
+    db_path = tmp_path / "hist.duckdb"
+    requests_seen: list[tuple[str, dict]] = []
+    sleeps: list[float] = []
+    fail_once = {"flag": True}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        url = str(req.url)
+        requests_seen.append((url, body))
+        # Fail first rolling request once with 429 to verify bounded retry.
+        if "rollingoption" in url and fail_once["flag"]:
+            fail_once["flag"] = False
+            return httpx.Response(429, json={"errorCode": "RL001", "errorMessage": "throttle"})
+        if "intraday" in url:
+            return httpx.Response(200, json=_intraday_payload([1774410300, 1774410360]))
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [1774410300, 1774410360]))
+
+    summary = download_history(
+        _creds(),
+        db_path,
+        "2026-03-25",
+        "2026-03-25",
+        strike_band=1,
+        transport=_mock_transport(handler),
+        check_market_hours=False,
+        min_spacing_s=0.1,
+        max_retries=2,
+        pause_fn=sleeps.append,
+    )
+    # 1 intraday + 2 sides * 3 offsets (-1,0,+1) * 2 expiry flags (WEEK, MONTH) = 13 logical calls (+1 retry).
+    urls = [u for u, _ in requests_seen]
+    assert all("daily" not in u for u in urls)
+    assert any(b.get("expiryFlag") == "WEEK" for _, b in requests_seen)
+    assert any(b.get("expiryFlag") == "MONTH" for _, b in requests_seen)
+    assert summary["status"] == "COMPLETE"
+    assert summary["windows_completed"] == 1
+    assert summary["retries_used"] == 1
+    assert len(sleeps) >= 1
+
+    # Resume must skip already-completed window!
+    requests_seen.clear()
+    summary2 = download_history(
+        _creds(),
+        db_path,
+        "2026-03-25",
+        "2026-03-25",
+        strike_band=1,
+        transport=_mock_transport(handler),
+        check_market_hours=False,
+        min_spacing_s=0.0,
+        max_retries=2,
+        pause_fn=sleeps.append,
+    )
+    assert requests_seen == []
+    assert summary2["windows_skipped"] == 1
+    assert summary2["status"] == "COMPLETE"
+
+    # Interrupted download marks window incomplete and DOES resume it on retry.
+    db_path2 = tmp_path / "interrupted.duckdb"
+    call_count = {"n": 0}
+
+    def flaky(req: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        if call_count["n"] >= 3:
+            return httpx.Response(500, json={"errorCode": "DH-904", "errorMessage": "boom"})
+        body = json.loads(req.content.decode("utf-8"))
+        if "intraday" in str(req.url):
+            return httpx.Response(200, json=_intraday_payload([1774410300]))
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [1774410300]))
+
+    res_fail = download_history(
+        _creds(),
+        db_path2,
+        "2026-03-25",
+        "2026-03-25",
+        strike_band=1,
+        transport=_mock_transport(flaky),
+        check_market_hours=False,
+        min_spacing_s=0.0,
+        max_retries=1,
+        pause_fn=lambda _: None,
+    )
+    assert res_fail["status"] == "INCOMPLETE"
+    assert res_fail["windows_completed"] == 0
+    assert call_count["n"] == 4  # 2 ok + 1 fail + 1 bounded retry fail
+    # Second run MUST NOT skip the incomplete window.
+    res_ok = download_history(
+        _creds(),
+        db_path2,
+        "2026-03-25",
+        "2026-03-25",
+        strike_band=1,
+        transport=_mock_transport(handler),
+        check_market_hours=False,
+        min_spacing_s=0.0,
+        max_retries=1,
+        pause_fn=lambda _: None,
+    )
+    assert res_ok["status"] == "COMPLETE"
+    assert res_ok["windows_skipped"] == 0
+    assert res_ok["windows_completed"] == 1
+
+    # Default strike_band covers ATM +-10 (21 strikes * 2 sides).
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute("SELECT COUNT(*) FROM download_windows WHERE status = 'COMPLETE'").fetchone()[0] == 1
