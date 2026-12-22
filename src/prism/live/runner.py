@@ -5,14 +5,50 @@ Session orchestration (``run_strategy_session``) is layered onto this module in 
 
 from __future__ import annotations
 
-from datetime import datetime, time, timezone
+from collections.abc import Callable, Iterable
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+import json
 import math
-from typing import Iterable
+import os
+from pathlib import Path
+import queue
+from typing import Any
+from uuid import uuid4
 
 import pandas as pd
 
-from prism.core.decisions import IST, MINUTE_SECONDS, ts_to_ist_date
-from prism.live.bar_builder import CompletedBar
+from prism.core.context import compute_decision_id, strategy_fingerprint
+from prism.core.decisions import (
+    IST,
+    MINUTE_SECONDS,
+    is_entry_window_open,
+    parse_hhmm,
+    ts_to_ist_date,
+    ts_to_ist_time,
+)
+from prism.core.registry import (
+    StrategyDefinition,
+    build_strategy_instance,
+    can_enter,
+    load_strategy_registry,
+)
+from prism.live.bar_builder import CompletedBar, MinuteBarBuilder
+from prism.live.rms_client import (
+    RmsClient,
+    RmsError,
+    RmsOwnershipError,
+    RmsValidationError,
+    classify_order,
+    validate_pair_config,
+    verify_started_run,
+)
+from prism.live.state import (
+    DuplicateIntentError,
+    IntentKey,
+    SessionStateStore,
+    StateCorruptionError,
+)
 
 _SESSION_OPEN_IST = time(9, 15)
 
@@ -177,10 +213,510 @@ class FeedSilenceWatchdog:
         return self.silence_seconds(now_ts) >= self.max_silence_seconds
 
 
+def reconcile_positions_and_fills(
+    orders: Iterable[dict[str, Any]],
+    positions: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    """Verify open orders == 0 and net fills agree with positions at zero PER (symbol, product)."""
+    open_orders = 0
+    fill_net: dict[str, int] = {}
+    pos_net: dict[str, int] = {}
+
+    for order in orders:
+        cls = classify_order(order)
+        if cls in ("PENDING", "PARTIAL", "UNKNOWN"):
+            open_orders += 1
+        filled = int(order.get("filled_quantity", 0) or 0)
+        if filled > 0:
+            sym = str(order.get("symbol", "")).strip().upper()
+            prod = str(order.get("product", "")).strip().upper()
+            key = f"{sym}:{prod}"
+            action = str(order.get("action", "")).strip().upper()
+            sign = 1 if action == "BUY" else (-1 if action == "SELL" else 0)
+            if sign == 0 or not sym or not prod:
+                open_orders += 1
+            else:
+                fill_net[key] = fill_net.get(key, 0) + sign * filled
+
+    for pos in positions:
+        sym = str(pos.get("symbol", "")).strip().upper()
+        prod = str(pos.get("product", "")).strip().upper()
+        qty = int(pos.get("quantity", 0) or 0)
+        if sym or prod or qty:
+            key = f"{sym}:{prod}"
+            pos_net[key] = pos_net.get(key, 0) + qty
+
+    all_keys = sorted(set(fill_net.keys()) | set(pos_net.keys()))
+    non_zero = [k for k in all_keys if fill_net.get(k, 0) != 0 or pos_net.get(k, 0) != 0]
+    mismatches = [k for k in all_keys if fill_net.get(k, 0) != pos_net.get(k, 0)]
+    ok = (open_orders == 0) and (not non_zero) and (not mismatches)
+    return {
+        "ok": ok,
+        "open_orders": open_orders,
+        "fill_net_by_contract": fill_net,
+        "position_net_by_contract": pos_net,
+        "non_zero_contracts": non_zero,
+        "mismatches": mismatches,
+    }
+
+
+def _redact(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for sec in secrets:
+            if sec:
+                out = out.replace(sec, "<redacted>")
+        return out
+    if isinstance(value, dict):
+        return {k: _redact(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, secrets) for v in value]
+    return value
+
+
+def _write_session_artifacts(
+    session_dir: Path,
+    *,
+    spot_bars: list[dict[str, Any]],
+    audit_events: list[dict[str, Any]],
+    rms_orders: dict[str, Any],
+    rms_runs: dict[str, Any],
+    reconciliation: dict[str, Any],
+    qualification: dict[str, Any],
+    heartbeat: dict[str, Any],
+    secrets: tuple[str, ...],
+) -> None:
+    session_dir.mkdir(parents=True, exist_ok=True)
+    spot_cols = ["ts", "open", "high", "low", "close", "volume"]
+    pd.DataFrame(spot_bars, columns=spot_cols).to_csv(session_dir / "recorded_spot_1m.csv", index=False)
+    audit_lines = [json.dumps(_redact(ev, secrets), sort_keys=True, default=str) for ev in audit_events]
+    (session_dir / "session_audit.jsonl").write_text("\n".join(audit_lines) + ("\n" if audit_lines else ""), encoding="utf-8")
+    (session_dir / "rms_orders.json").write_text(json.dumps(_redact(rms_orders, secrets), indent=2, sort_keys=True, default=str), encoding="utf-8")
+    (session_dir / "rms_runs.json").write_text(json.dumps(_redact(rms_runs, secrets), indent=2, sort_keys=True, default=str), encoding="utf-8")
+    (session_dir / "reconciliation.json").write_text(json.dumps(_redact(reconciliation, secrets), indent=2, sort_keys=True, default=str), encoding="utf-8")
+    (session_dir / "qualification.json").write_text(json.dumps(_redact(qualification, secrets), indent=2, sort_keys=True, default=str), encoding="utf-8")
+    (session_dir / "heartbeat.json").write_text(json.dumps(_redact(heartbeat, secrets), indent=2, sort_keys=True, default=str), encoding="utf-8")
+
+
+def run_strategy_session(
+    config_path: Path | str,
+    strategy_id: str,
+    ce_rms_id: int,
+    pe_rms_id: int,
+    mode: str = "sandbox",
+    *,
+    data_dir: Path | str | None = None,
+    rms_client: RmsClient | None = None,
+    history_frame: pd.DataFrame | None = None,
+    events: Iterable[dict[str, Any]] | None = None,
+    session_date: str | None = None,
+    start_now_ts: float | None = None,
+    expected_expiry: date | None = None,
+    alert_fn: Callable[[str], None] | None = None,
+    max_silence_seconds: float = 180.0,
+    max_bar_age_seconds: float = 5.0,
+    account_alias: str = "sandbox",
+) -> int:
+    """Run one sandbox-only strategy session orchestrating CE/PE Strategy RMS IDs.
+
+    Returns 0 strictly when both RMS runs are inactive, zero open orders remain,
+    per-(symbol, product) fills and positions agree at zero, and no halt or
+    critical recovery error occurred. Otherwise writes incident artifacts, alerts,
+    and returns 2.
+    """
+    if str(mode).strip().lower() != "sandbox":
+        return 2
+
+    reg = load_strategy_registry(config_path)
+    matches = [s for s in reg.strategies if s.id == strategy_id]
+    if len(matches) != 1:
+        return 2
+    cfg: StrategyDefinition = matches[0]
+    if cfg.live_enabled:
+        return 2
+
+    base_dir = Path(data_dir) if data_dir is not None else Path(os.environ.get("PRISM_DATA_DIR", "prism-runtime"))
+    now_ts = float(start_now_ts) if start_now_ts is not None else datetime.now(timezone.utc).timestamp()
+    sess_date = str(session_date) if session_date is not None else ts_to_ist_date(int(now_ts))
+    pair_key = f"{int(ce_rms_id)}:{int(pe_rms_id)}"
+    session_dir = base_dir / "sessions" / f"{sess_date}-{uuid4().hex[:8]}"
+    audit: list[dict[str, Any]] = []
+    secret_vals: tuple[str, ...] = (getattr(rms_client, "_api_key", ""),) if rms_client is not None else ()
+
+    def emit_alert(message: str) -> None:
+        red = str(_redact(message, secret_vals))
+        audit.append({"event": "alert", "message": red, "ts": now_ts})
+        if alert_fn is not None:
+            alert_fn(red)
+
+    if rms_client is None:
+        emit_alert("rms_client_not_configured")
+        return 2
+
+    state_path = base_dir / "state.sqlite"
+    lock_path = base_dir / "runner.lock"
+    cfg_fp = strategy_fingerprint(cfg, reg.execution)
+    entry_until = parse_hhmm(cfg.entry_until, "entry_until")
+    exit_at = parse_hhmm(cfg.exit_at, "exit_at")
+    cutoff_at = parse_hhmm(cfg.square_off_cutoff, "square_off_cutoff")
+    bound = build_strategy_instance(cfg, expected_expiry.isoformat() if expected_expiry else "UNSPECIFIED")
+
+    rms_runs_snapshot: dict[str, Any] = {"ce": [], "pe": []}
+    rms_orders_snapshot: dict[str, Any] = {"ce": [], "pe": []}
+    all_orders_flat: list[dict[str, Any]] = []
+    positions_snapshot: list[dict[str, Any]] = []
+    critical_errors: list[str] = []
+    config_snapshot: dict[str, Any] = {}
+    builder = MinuteBarBuilder()
+    watchdog = FeedSilenceWatchdog(max_silence_seconds=max_silence_seconds, started_ts=now_ts)
+    last_bar_q: queue.SimpleQueue[tuple[CompletedBar, float]] = queue.SimpleQueue()
+    hist_bars: list[dict[str, Any]] = []
+
+    try:
+        store = SessionStateStore(state_path, lock_path=lock_path, lock_timeout=0.5).acquire()
+    except (TimeoutError, StateCorruptionError) as exc:
+        emit_alert(f"state_acquire_failed:{type(exc).__name__}")
+        return 2
+
+    try:
+        recovery = store.recover_on_startup(sess_date)
+        audit.append({"event": "startup_recovery", "recovery": recovery, "ts": now_ts})
+        if recovery["unknown_intents"] or recovery["halted"]:
+            emit_alert(f"recovery_halted:{recovery.get('halt_reason') or 'unknown_intents'}")
+
+        # Validate both RMS definitions before warm-up or starting anything.
+        try:
+            ce_st = rms_client.status(int(ce_rms_id))
+            pe_st = rms_client.status(int(pe_rms_id))
+            require_idle = not bool(recovery["unresolved_exposure"])
+            config_snapshot = validate_pair_config(
+                ce_st,
+                pe_st,
+                cfg,
+                ce_rms_id=int(ce_rms_id),
+                pe_rms_id=int(pe_rms_id),
+                require_idle=require_idle,
+            )
+            audit.append({"event": "rms_config_validated", "snapshot": config_snapshot, "ts": now_ts})
+        except (RmsError, RmsValidationError, RmsOwnershipError) as exc:
+            err_msg = f"rms_config_invalid:{exc}"
+            critical_errors.append(err_msg)
+            store.set_halt(sess_date, err_msg)
+            emit_alert(err_msg)
+            qual = {"passed": False, "reason": err_msg, "live_enabled": False, "session_date": sess_date}
+            _write_session_artifacts(
+                session_dir,
+                spot_bars=[],
+                audit_events=audit,
+                rms_orders=rms_orders_snapshot,
+                rms_runs=rms_runs_snapshot,
+                reconciliation={"ok": False, "reason": err_msg},
+                qualification=qual,
+                heartbeat={"ts": now_ts, "status": "halted", "reason": err_msg},
+                secrets=secret_vals,
+            )
+            return 2
+
+        # History backfill (failure never abandons unresolved exposure).
+        try:
+            raw_hist = normalize_history(history_frame, now_ts=now_ts, symbol=cfg.underlying) if history_frame is not None else []
+            ok_hist, hist_reason = validate_history_availability(
+                raw_hist,
+                session_date=sess_date,
+                now_ts=now_ts,
+                require_prior_session=bool(bound.requirements.prior_trading_sessions > 0),
+            )
+            if not ok_hist:
+                raise ValueError(hist_reason)
+            bf_rep = builder.apply_backfill(cfg.underlying, raw_hist, now_ts=now_ts)
+            hist_bars, merge_conflicts = merge_history_and_closed(raw_hist, bf_rep["newly_closed_bars"])
+            if merge_conflicts or bf_rep["missing_bars"] or bf_rep["conflicting_bars"]:
+                store.set_halt(sess_date, "history_gap_or_conflict")
+                emit_alert("history_gap_or_conflict")
+            audit.append({"event": "history_loaded", "bars": len(hist_bars), "ts": now_ts})
+        except Exception as exc:
+            err_msg = f"history_unavailable:{type(exc).__name__}:{exc}"
+            critical_errors.append(err_msg)
+            store.set_halt(sess_date, err_msg)
+            emit_alert(err_msg)
+
+        # Ingest event stream; queue closed bars for single decision worker outside tick callbacks.
+        squareoff_checked = False
+
+        def process_closed_queue(current_now: float) -> None:
+            while not last_bar_q.empty():
+                cb, _ = last_bar_q.get()
+                if not builder.is_live_emittable(cb.ts, symbol=cb.symbol):
+                    continue
+                builder.mark_emitted(cb.symbol, cb.ts)
+
+                if builder.has_gap_or_conflict(cb.symbol):
+                    store.set_halt(sess_date, "intraday_gap_or_conflict")
+                    emit_alert("intraday_gap_or_conflict")
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "intraday_gap_or_conflict"})
+                    continue
+
+                if watchdog.is_silent(current_now):
+                    store.set_halt(sess_date, "feed_silence")
+                    emit_alert("feed_silence")
+                    continue
+
+                if not is_bar_fresh(cb.ts, now_ts=current_now, max_age_seconds=max_bar_age_seconds):
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "stale_or_future_bar"})
+                    continue
+
+                if not is_entry_window_open(cb.ts + MINUTE_SECONDS, entry_until):
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "outside_entry_window"})
+                    continue
+
+                if not store.can_dispatch_new_intent(sess_date):
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "session_halted_or_unresolved"})
+                    continue
+
+                summ = store.get_session_summary(sess_date)
+                net_pnl_dec = Decimal(summ["net_pnl_paise"]) / Decimal("100")
+                if not can_enter(net_pnl_dec, summ["starts"], cfg):
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "daily_budget_or_trade_cap"})
+                    continue
+
+                frame = builder.history_frame(cfg.underlying)
+                sigs = bound.evaluate_session(frame)
+                matching = [s for s in sigs if int(s.ts) == int(cb.ts)]
+                if not matching:
+                    continue
+                sig = matching[-1]
+                target_rms_id = int(ce_rms_id) if sig.side == "CE" else int(pe_rms_id)
+                dec_id = compute_decision_id(
+                    session_date=sess_date,
+                    strategy_id=cfg.id,
+                    strategy_version=cfg.version,
+                    config_fingerprint=cfg_fp,
+                    underlying=cfg.underlying,
+                    bar_ts=cb.ts,
+                    direction=sig.direction,
+                )
+                ikey = IntentKey(
+                    account_alias=account_alias,
+                    mode="sandbox",
+                    session_date=sess_date,
+                    strategy_pair=pair_key,
+                    signal_bar_ts=cb.ts,
+                )
+                exp_sym = f"{cfg.underlying}{expected_expiry:%d%b%y}{sig.strike}{sig.side}".upper() if expected_expiry else f"{cfg.underlying}:{sig.strike}{sig.side}"
+
+                # Final pre-send freshness & RMS pair idle check (strictly outside locks/callbacks).
+                if not is_bar_fresh(cb.ts, now_ts=current_now, max_age_seconds=max_bar_age_seconds):
+                    audit.append({"event": "signal_rejected", "bar_ts": cb.ts, "reason": "stale_before_send"})
+                    continue
+                try:
+                    ce_cur = rms_client.status(int(ce_rms_id))
+                    pe_cur = rms_client.status(int(pe_rms_id))
+                    validate_pair_config(
+                        ce_cur,
+                        pe_cur,
+                        cfg,
+                        ce_rms_id=int(ce_rms_id),
+                        pe_rms_id=int(pe_rms_id),
+                        require_idle=True,
+                    )
+                except (RmsError, RmsValidationError) as exc:
+                    msg = f"pre_start_check_failed:{exc}"
+                    store.set_halt(sess_date, msg)
+                    critical_errors.append(msg)
+                    emit_alert(msg)
+                    continue
+
+                # Commit unique intent BEFORE calling RMS start!
+                try:
+                    store.record_intent(
+                        ikey,
+                        direction=sig.direction,
+                        decision_id=dec_id,
+                        expected_contract=exp_sym,
+                        rms_strategy_id=target_rms_id,
+                    )
+                except DuplicateIntentError:
+                    audit.append({"event": "duplicate_intent_blocked", "bar_ts": cb.ts, "decision_id": dec_id})
+                    continue
+
+                audit.append({"event": "intent_committed", "bar_ts": cb.ts, "decision_id": dec_id, "rms_id": target_rms_id, "side": sig.side})
+                try:
+                    run_payload = rms_client.start(target_rms_id, mode="sandbox")
+                except (RmsError, RmsValidationError, RmsOwnershipError) as exc:
+                    msg = f"rms_start_uncertain:{type(exc).__name__}"
+                    store.mark_unknown(ikey, reason=msg)
+                    critical_errors.append(msg)
+                    emit_alert(msg)
+                    continue
+
+                run_id = run_payload.get("run_id")
+                if run_id is None:
+                    msg = "rms_start_missing_run_id"
+                    store.mark_unknown(ikey, reason=msg)
+                    critical_errors.append(msg)
+                    emit_alert(msg)
+                    continue
+
+                store.transition(ikey, "ACTIVE", rms_run_id=int(run_id))
+                if expected_expiry is not None:
+                    ver = verify_started_run(
+                        run_payload,
+                        expected_expiry=expected_expiry,
+                        expected_strike=int(sig.strike),
+                        expected_side=sig.side,
+                        expected_qty=int(cfg.lots * cfg.lot_size),
+                        strike_step=int(cfg.strike_step),
+                        decision_spot=float(sig.decision_close),
+                        fill_spot=float(cb.close),
+                    )
+                    audit.append({"event": "run_verified", "decision_id": dec_id, "verification": ver})
+                    if not ver["ok"]:
+                        msg = f"run_mismatch:{ver['reason']}"
+                        store.mark_unknown(ikey, reason=msg)
+                        critical_errors.append(msg)
+                        emit_alert(msg)
+                        try:
+                            rms_client.stop_owned(target_rms_id, int(run_id), mode="sandbox")
+                            audit.append({"event": "stop_owned_requested", "rms_id": target_rms_id, "run_id": int(run_id)})
+                        except (RmsError, RmsOwnershipError) as stop_exc:
+                            emit_alert(f"stop_owned_failed:{stop_exc}")
+                        continue
+
+                # If venue already completed/flattened the run (e.g., sandbox synchronous fill/exit), reconcile to FLAT.
+                try:
+                    post_st = rms_client.status(target_rms_id)
+                    run_orders = rms_client.orders(target_rms_id, int(run_id))
+                    pos_now = rms_client.positionbook()
+                    recon_now = reconcile_positions_and_fills(run_orders, pos_now)
+                    if post_st.get("active_run_id") is None and recon_now["ok"]:
+                        store.transition(ikey, "EXIT_PENDING")
+                        store.transition(ikey, "FLAT", net_pnl_paise=0)
+                        audit.append({"event": "run_reconciled_flat", "rms_id": target_rms_id, "run_id": int(run_id)})
+                except (RmsError, RmsValidationError) as exc:
+                    msg = f"post_start_reconcile_failed:{exc}"
+                    store.mark_unknown(ikey, reason=msg)
+                    critical_errors.append(msg)
+                    emit_alert(msg)
+
+        for ev in events or ():
+            ev_now = float(ev.get("now_ts", now_ts))
+            now_ts = ev_now
+            if ev.get("kind") == "tick":
+                watchdog.record_tick(ev_now)
+                closed = builder.on_tick(
+                    cfg.underlying,
+                    float(ev["price"]),
+                    float(ev["ts"]),
+                    volume=float(ev.get("volume", 0.0)),
+                    receipt_ts=ev_now,
+                )
+                if builder.has_gap_or_conflict(cfg.underlying):
+                    store.set_halt(sess_date, "intraday_gap_or_conflict")
+                    emit_alert("intraday_gap_or_conflict")
+                for cb in closed:
+                    last_bar_q.put((cb, ev_now))
+                process_closed_queue(ev_now)
+            elif ev.get("kind") == "timer":
+                if watchdog.is_silent(ev_now) and ts_to_ist_time(int(ev_now)) < exit_at:
+                    if not store.get_session_summary(sess_date)["halted"]:
+                        store.set_halt(sess_date, "feed_silence")
+                        emit_alert("feed_silence")
+
+            now_t = ts_to_ist_time(int(ev_now))
+            if now_t >= exit_at and not squareoff_checked:
+                squareoff_checked = True
+                audit.append({"event": "squareoff_cutoff_reached", "ts": ev_now})
+                # Request stop ONLY for confirmed owned active runs.
+                for item in store.unresolved_intents():
+                    if item["status"] == "ACTIVE" and item["rms_run_id"] is not None:
+                        try:
+                            rms_client.stop_owned(int(item["rms_strategy_id"]), int(item["rms_run_id"]), mode="sandbox")
+                            audit.append({"event": "squareoff_stop_owned", "rms_id": item["rms_strategy_id"], "run_id": item["rms_run_id"]})
+                        except (RmsError, RmsOwnershipError) as exc:
+                            msg = f"squareoff_stop_failed:{exc}"
+                            critical_errors.append(msg)
+                            emit_alert(msg)
+            if now_t >= cutoff_at:
+                break
+
+        # Final closure reconciliation across both RMS IDs and positionbook.
+        both_inactive = True
+        try:
+            for label, sid in (("ce", int(ce_rms_id)), ("pe", int(pe_rms_id))):
+                st_end = rms_client.status(sid)
+                if st_end.get("active_run_id") is not None or str(st_end.get("status", "")).lower() not in ("idle", "stopped", "flat", "completed"):
+                    both_inactive = False
+                runs_list = rms_client.runs(sid)
+                rms_runs_snapshot[label] = runs_list
+                orders_for_sid: list[dict[str, Any]] = []
+                for run_obj in runs_list:
+                    rid = run_obj.get("run_id")
+                    if rid is not None:
+                        r_orders = rms_client.orders(sid, int(rid))
+                        orders_for_sid.extend(r_orders)
+                        all_orders_flat.extend(r_orders)
+                rms_orders_snapshot[label] = orders_for_sid
+            positions_snapshot = rms_client.positionbook()
+        except (RmsError, RmsValidationError) as exc:
+            err_msg = f"closure_reconcile_error:{exc}"
+            critical_errors.append(err_msg)
+            store.set_halt(sess_date, err_msg)
+            emit_alert(err_msg)
+            both_inactive = False
+
+        recon = reconcile_positions_and_fills(all_orders_flat, positions_snapshot)
+        summ_end = store.get_session_summary(sess_date)
+        passed = bool(
+            both_inactive
+            and recon["ok"]
+            and not summ_end["halted"]
+            and summ_end["unresolved_count"] == 0
+            and not critical_errors
+        )
+        if not passed:
+            emit_alert(
+                f"qualification_failed:inactive={both_inactive}:recon_ok={recon['ok']}:"
+                f"halted={summ_end['halted']}:unresolved={summ_end['unresolved_count']}"
+            )
+        qualification = {
+            "passed": passed,
+            "session_date": sess_date,
+            "strategy_id": cfg.id,
+            "ce_rms_id": int(ce_rms_id),
+            "pe_rms_id": int(pe_rms_id),
+            "both_inactive": both_inactive,
+            "reconciliation_ok": recon["ok"],
+            "halted": summ_end["halted"],
+            "halt_reason": summ_end["halt_reason"],
+            "starts": summ_end["starts"],
+            "unresolved_count": summ_end["unresolved_count"],
+            "critical_errors": critical_errors,
+            "config_snapshot": config_snapshot,
+            "live_enabled": False,
+        }
+        recorded_spot = builder.history_frame(cfg.underlying).to_dict(orient="records")
+        _write_session_artifacts(
+            session_dir,
+            spot_bars=recorded_spot,
+            audit_events=audit,
+            rms_orders=rms_orders_snapshot,
+            rms_runs=rms_runs_snapshot,
+            reconciliation=recon,
+            qualification=qualification,
+            heartbeat={"ts": now_ts, "status": "closed" if passed else "incident", "live_enabled": False},
+            secrets=secret_vals,
+        )
+        return 0 if passed else 2
+    finally:
+        store.close()
+
+
 __all__ = [
     "FeedSilenceWatchdog",
     "is_bar_fresh",
     "merge_history_and_closed",
     "normalize_history",
+    "reconcile_positions_and_fills",
+    "run_strategy_session",
     "validate_history_availability",
 ]
