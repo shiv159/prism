@@ -58,6 +58,9 @@ class MinuteBarBuilder:
         self._history: dict[str, dict[int, dict]] = {}
         self._seen_ticks: set[tuple[str, float, float, float]] = set()
         self._buffered: dict[str, list[tuple[float, float, float, float]]] = {}
+        self._backfill_boundary_ts: dict[str, int] = {}
+        self._last_closed_ts: dict[str, int] = {}
+        self._emitted_bars: dict[str, set[int]] = {}
         self._live_watermark_ts: dict[str, int] = {}
         self.late_ticks_ignored: int = 0
         self.duplicate_ticks_ignored: int = 0
@@ -104,8 +107,10 @@ class MinuteBarBuilder:
         self._seen_ticks.add(tick_key)
 
         bar_ts = _minute_open(t_val)
-        watermark = self._live_watermark_ts.get(sym)
-        if watermark is not None and bar_ts <= watermark:
+        bf_wm = self._backfill_boundary_ts.get(sym)
+        lc_wm = self._last_closed_ts.get(sym)
+        closed_floor = max(x for x in (bf_wm, lc_wm) if x is not None) if (bf_wm is not None or lc_wm is not None) else None
+        if closed_floor is not None and bar_ts <= closed_floor:
             self.late_ticks_ignored += 1
             return []
 
@@ -122,7 +127,6 @@ class MinuteBarBuilder:
                 while missing_ts < bar_ts:
                     self.missing_bars.append((sym, missing_ts))
                     missing_ts += MINUTE_SECONDS
-            self._live_watermark_ts[sym] = max(watermark or -1, cur.ts)
             closed.append(finished)
             cur = None
 
@@ -180,7 +184,7 @@ class MinuteBarBuilder:
                 "source": "live",
             },
         )
-        self._live_watermark_ts[sym] = cur.ts
+        self._last_closed_ts[sym] = max(self._last_closed_ts.get(sym, -1), cur.ts)
         return finished
 
     def _record_bar(self, sym: str, bar: dict) -> bool:
@@ -246,7 +250,8 @@ class MinuteBarBuilder:
                     missing.append(cursor)
                     self.missing_bars.append((sym, cursor))
                 cursor += MINUTE_SECONDS
-            self._live_watermark_ts[sym] = max(self._live_watermark_ts.get(sym, -1), max_ts)
+            self._backfill_boundary_ts[sym] = max(self._backfill_boundary_ts.get(sym, -1), max_ts)
+            self._live_watermark_ts[sym] = self._backfill_boundary_ts[sym]
 
         newly_closed: list[CompletedBar] = []
         buffered = self._buffered.pop(sym, [])
@@ -256,21 +261,48 @@ class MinuteBarBuilder:
         return {
             "symbol": sym,
             "backfilled_bars": stored,
-            "live_watermark_ts": self._live_watermark_ts.get(sym),
+            "live_watermark_ts": self._backfill_boundary_ts.get(sym),
             "missing_bars": missing,
             "conflicting_bars": conflicts,
             "newly_closed_bars": newly_closed,
         }
 
+    def mark_emitted(self, symbol: str, bar_ts: int) -> bool:
+        """Record a live completed bar as emitted; returns False if historical or already emitted."""
+        sym = str(symbol).upper()
+        ts = int(bar_ts)
+        if not self.is_live_emittable(ts, symbol=sym):
+            return False
+        self._emitted_bars.setdefault(sym, set()).add(ts)
+        return True
+
     def is_live_emittable(self, bar_ts: int, *, symbol: str | None = None) -> bool:
-        """Return False for bars at or before the backfill watermark (prevents stale entries)."""
+        """Return False for historical backfill bars or bars already emitted once.
+
+        Never compares against ``_last_closed_ts`` so newly closed live bars remain
+        emittable until explicitly marked emitted.
+        """
+        ts = int(bar_ts)
         if symbol is not None:
-            wm = self._live_watermark_ts.get(symbol.upper())
-            return wm is None or int(bar_ts) > wm
-        if not self._live_watermark_ts:
-            return True
-        max_wm = max(self._live_watermark_ts.values())
-        return int(bar_ts) > max_wm
+            sym = symbol.upper()
+            wm = self._backfill_boundary_ts.get(sym)
+            if wm is not None and ts <= wm:
+                return False
+            return ts not in self._emitted_bars.get(sym, set())
+        if self._backfill_boundary_ts:
+            max_wm = max(self._backfill_boundary_ts.values())
+            if ts <= max_wm:
+                return False
+        return all(ts not in emitted for emitted in self._emitted_bars.values())
+
+    def has_gap_or_conflict(self, symbol: str | None = None) -> bool:
+        """Return True once any intraday gap or OHLC conflict has been observed."""
+        if symbol is None:
+            return bool(self.missing_bars or self.conflicting_bars)
+        sym = str(symbol).upper()
+        return any(s == sym for s, _ in self.missing_bars) or any(
+            s == sym for s, _ in self.conflicting_bars
+        )
 
     def history_frame(self, symbol: str) -> pd.DataFrame:
         """Return ordered completed bars as a DataFrame ready for pure strategy evaluators."""

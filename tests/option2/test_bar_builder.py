@@ -96,3 +96,114 @@ def test_late_start_1100_backfill_merges_detects_gaps_conflicts_and_skips_old_si
     assert int(hist["ts"].max()) == int(_ts(10, 59))
     assert builder.is_live_emittable(int(_ts(9, 30))) is False
     assert builder.is_live_emittable(int(_ts(11, 0))) is True
+
+
+def test_two_live_closes() -> None:
+    builder = MinuteBarBuilder()
+    # Two consecutive completed live minutes (09:30 and 09:31) must both reach consumer exactly once.
+    builder.on_tick("NIFTY", 25000.0, _ts(9, 30, 10), receipt_ts=_ts(9, 30, 10))
+    c1 = builder.on_tick("NIFTY", 25010.0, _ts(9, 31, 1), receipt_ts=_ts(9, 31, 1))
+    assert len(c1) == 1 and c1[0].ts == int(_ts(9, 30))
+    assert builder.is_live_emittable(c1[0].ts, symbol="NIFTY") is True
+    assert builder.mark_emitted("NIFTY", c1[0].ts) is True
+    assert builder.is_live_emittable(c1[0].ts, symbol="NIFTY") is False
+    assert builder.mark_emitted("NIFTY", c1[0].ts) is False
+
+    c2 = builder.on_tick("NIFTY", 25020.0, _ts(9, 32, 1), receipt_ts=_ts(9, 32, 1))
+    assert len(c2) == 1 and c2[0].ts == int(_ts(9, 31))
+    assert builder.is_live_emittable(c2[0].ts, symbol="NIFTY") is True
+    assert builder.mark_emitted("NIFTY", c2[0].ts) is True
+    assert builder.is_live_emittable(c2[0].ts, symbol="NIFTY") is False
+
+
+def test_history_overlap_once() -> None:
+    import pandas as pd
+    from prism.live.runner import is_bar_fresh, merge_history_and_closed, normalize_history
+
+    # Subscribe before history fetch: buffer ticks covering 09:59 (closes during startup!) and 10:00.
+    builder = MinuteBarBuilder()
+    builder.buffer_tick("NIFTY", 25050.0, _ts(9, 59, 20), receipt_ts=_ts(9, 59, 20))
+    builder.buffer_tick("NIFTY", 25055.0, _ts(10, 0, 2), receipt_ts=_ts(10, 0, 2))
+
+    # SDK history frame with timezone-aware index includes 09:58, overlapping 09:59, AND a forming 10:00 bar!
+    idx = pd.to_datetime(
+        ["2026-03-09 09:58:00+05:30", "2026-03-09 09:59:00+05:30", "2026-03-09 10:00:00+05:30"]
+    )
+    frame = pd.DataFrame(
+        {
+            "open": [25040.0, 25050.0, 25055.0],
+            "high": [25045.0, 25052.0, 25060.0],
+            "low": [25038.0, 25048.0, 25054.0],
+            "close": [25044.0, 25050.0, 25058.0],
+            "volume": [10.0, 10.0, 5.0],
+        },
+        index=idx,
+    )
+    hist_bars = normalize_history(frame, now_ts=_ts(10, 0, 3))
+    # Forming 10:00 bar MUST be excluded!
+    assert [b["ts"] for b in hist_bars] == [int(_ts(9, 58)), int(_ts(9, 59))]
+
+    report = builder.apply_backfill("NIFTY", hist_bars, now_ts=_ts(10, 0, 3))
+    merged, conflicts = merge_history_and_closed(hist_bars, report["newly_closed_bars"])
+    assert conflicts == []
+    # 09:59 appears strictly once!
+    ts_list = [b["ts"] for b in merged]
+    assert ts_list.count(int(_ts(9, 59))) == 1
+    assert builder.is_live_emittable(int(_ts(9, 59)), symbol="NIFTY") is False
+
+    # Freshness: max 5s since candle close; rejects future and stale bars.
+    assert is_bar_fresh(int(_ts(9, 59)), now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is True
+    assert is_bar_fresh(int(_ts(9, 59)), now_ts=_ts(10, 0, 6), max_age_seconds=5.0) is False
+    assert is_bar_fresh(int(_ts(10, 0)), now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is False
+    assert is_bar_fresh(int(_ts(9, 59)) + 15, now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is False
+
+
+def test_late_start() -> None:
+    from prism.live.runner import validate_history_availability
+
+    # Legitimate pre-open start (09:05 IST) allows empty current-day history.
+    ok_pre, reason_pre = validate_history_availability([], session_date="2026-03-09", now_ts=_ts(9, 5, 0))
+    assert ok_pre is True and reason_pre == "pre_open"
+
+    # After open (10:00 IST), empty history or missing 09:15 open is unavailable.
+    ok_empty, reason_empty = validate_history_availability([], session_date="2026-03-09", now_ts=_ts(10, 0, 2))
+    assert ok_empty is False and reason_empty == "history_empty"
+
+    missing_open = [{"ts": int(_ts(9, 16)), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}]
+    ok_open, reason_open = validate_history_availability(missing_open, session_date="2026-03-09", now_ts=_ts(10, 0, 2))
+    assert ok_open is False and reason_open == "missing_opening_bar"
+
+    # Valid late start with 09:15..09:59 contiguous -> ready, prior history still optional unless required.
+    bars = [
+        {"ts": int(_ts(9, 15)) + i * 60, "open": 25000.0, "high": 25002.0, "low": 24998.0, "close": 25000.0, "volume": 1.0}
+        for i in range(45)
+    ]
+    ok_late, reason_late = validate_history_availability(bars, session_date="2026-03-09", now_ts=_ts(10, 0, 2))
+    assert ok_late is True and reason_late == "ok"
+
+    ok_prior, reason_prior = validate_history_availability(
+        bars, session_date="2026-03-09", now_ts=_ts(10, 0, 2), require_prior_session=True
+    )
+    assert ok_prior is False and reason_prior == "missing_prior_session"
+
+
+def test_gap_persists() -> None:
+    from prism.live.runner import FeedSilenceWatchdog
+
+    builder = MinuteBarBuilder()
+    builder.on_tick("NIFTY", 25000.0, _ts(9, 30, 5), receipt_ts=_ts(9, 30, 5))
+    # Jump straight to 09:32 -> 09:31 is confirmed intraday gap!
+    builder.on_tick("NIFTY", 25005.0, _ts(9, 32, 1), receipt_ts=_ts(9, 32, 1))
+    assert ("NIFTY", int(_ts(9, 31))) in builder.missing_bars
+    assert builder.has_gap_or_conflict("NIFTY") is True
+
+    # Even after subsequent clean minutes, gap flag remains latched for the session.
+    builder.on_tick("NIFTY", 25006.0, _ts(9, 33, 1), receipt_ts=_ts(9, 33, 1))
+    assert builder.has_gap_or_conflict("NIFTY") is True
+
+    # FeedSilenceWatchdog detects 3 minutes (180s) of silence independently of ticks.
+    wd = FeedSilenceWatchdog(max_silence_seconds=180.0, started_ts=_ts(9, 30, 0))
+    assert wd.is_silent(_ts(9, 32, 59)) is False
+    assert wd.is_silent(_ts(9, 33, 0)) is True
+    wd.record_tick(_ts(9, 33, 1))
+    assert wd.is_silent(_ts(9, 34, 0)) is False
