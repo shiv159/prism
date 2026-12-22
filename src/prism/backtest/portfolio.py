@@ -463,7 +463,7 @@ def run_portfolio_backtest(
                     if reason in ("missing_entry_minute", "expired_contract"):
                         gaps += 1
                     continue
-                if exit_mode == "premium":
+                if exit_mode in ("premium", "dual"):
                     cfg_def = _as_strategy_def(s)
                     if not can_enter(Decimal(str(round(realized[s.name], 2))), counts[s.name], cfg_def):
                         rejected_signals.append(
@@ -758,7 +758,10 @@ def run_portfolio_backtest(
                 if option_bar_error(obar_now) is None and obar_now is not None:
                     pos["last_mark"] = float(obar_now["close"])
                     pos["mark_missing"] = False
-                    if exit_mode in ("premium", "dual"):
+                    if (
+                        exit_mode in ("premium", "dual")
+                        and ts_to_ist_time(ts) <= validate_cutoffs(s.exit_at, s.square_off_cutoff)[1]
+                    ):
                         prem_hit = _eval_premium_exit(
                             pos,
                             obar_now,
@@ -1084,6 +1087,7 @@ def run_independent_backtests(
     slippage_ticks: int = 2,
     lot_sizes_by_date: dict[str, int] | None = None,
     run_id: str = "",
+    session_terms: dict[str, tuple[str, int]] | None = None,
     exit_mode: Literal["premium", "spot", "dual"] = "premium",
     fill_priority: Literal["stop_first", "target_first"] = "stop_first",
 ) -> dict[str, PortfolioSummary]:
@@ -1104,6 +1108,7 @@ def run_independent_backtests(
             slippage_ticks=slippage_ticks,
             lot_sizes_by_date=lot_sizes_by_date,
             run_id=s_run_id,
+            session_terms=session_terms,
             exit_mode=exit_mode,
             fill_priority=fill_priority,
         )
@@ -1119,6 +1124,7 @@ def compare_exit_modes(
     slippage_ticks: int = 2,
     lot_sizes_by_date: dict[str, int] | None = None,
     run_id: str = "",
+    session_terms: dict[str, tuple[str, int]] | None = None,
 ) -> dict[str, dict[str, PortfolioSummary]]:
     """Compare premium-only, Spot baseline, dual-exit, and target-first sensitivity on identical data."""
     scenarios: dict[str, tuple[Literal["premium", "spot", "dual"], Literal["stop_first", "target_first"], int]] = {
@@ -1137,6 +1143,7 @@ def compare_exit_modes(
             slippage_ticks=slip,
             lot_sizes_by_date=lot_sizes_by_date,
             run_id=f"{run_id}:{label}" if run_id else label,
+            session_terms=session_terms,
             exit_mode=mode,
             fill_priority=prio,
         )
@@ -1208,6 +1215,9 @@ def _merge_partition_summaries(
     dq_totals["unresolved_count"] = len(unresolved_positions)
     dq_totals["real_closed_coverage_pct"] = coverage
     dq_totals["entry_coverage_pct"] = entry_coverage
+    if parts:
+        dq_totals["exit_mode"] = parts[-1].data_quality.get("exit_mode", "premium")
+        dq_totals["fill_priority"] = parts[-1].data_quality.get("fill_priority", "stop_first")
 
     closing_wealth = equity_curve[-1][1] if equity_curve else float(capital)
     low_coverage = session_incomplete or bool(dq_totals["coverage_gaps"] or dq_totals["missed_entries"]) or (

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, time
+import math
 from typing import Iterable
 
 import pandas as pd
 
-from prism.core.decisions import MINUTE_SECONDS
+from prism.core.decisions import IST, MINUTE_SECONDS, ts_to_ist_date
 
 
 @dataclass(frozen=True)
@@ -97,8 +99,10 @@ class MinuteBarBuilder:
         t_val = float(ts)
         vol = float(volume)
         r_ts = t_val if receipt_ts is None else float(receipt_ts)
-        if px <= 0.0:
-            raise ValueError(f"Tick price must be positive for {sym}, got {price!r}")
+        if not math.isfinite(px) or px <= 0.0:
+            raise ValueError(f"Tick price must be positive and finite for {sym}, got {price!r}")
+        if not math.isfinite(t_val) or not math.isfinite(vol) or vol < 0.0 or not math.isfinite(r_ts):
+            raise ValueError(f"Tick timestamp/volume must be finite for {sym}")
 
         tick_key = (sym, px, t_val, vol)
         if tick_key in self._seen_ticks:
@@ -242,14 +246,19 @@ class MinuteBarBuilder:
         hist = self._history.get(sym, {})
         missing: list[int] = []
         if hist:
-            min_ts = min(hist)
+            by_day: dict[str, list[int]] = {}
+            for bar_ts in sorted(hist):
+                by_day.setdefault(ts_to_ist_date(bar_ts), []).append(bar_ts)
+            for day_ts_list in by_day.values():
+                cursor = day_ts_list[0]
+                end_ts = day_ts_list[-1]
+                present = set(day_ts_list)
+                while cursor <= end_ts:
+                    if cursor not in present:
+                        missing.append(cursor)
+                        self.missing_bars.append((sym, cursor))
+                    cursor += MINUTE_SECONDS
             max_ts = max(hist)
-            cursor = min_ts
-            while cursor <= max_ts:
-                if cursor not in hist:
-                    missing.append(cursor)
-                    self.missing_bars.append((sym, cursor))
-                cursor += MINUTE_SECONDS
             self._backfill_boundary_ts[sym] = max(self._backfill_boundary_ts.get(sym, -1), max_ts)
             self._live_watermark_ts[sym] = self._backfill_boundary_ts[sym]
 

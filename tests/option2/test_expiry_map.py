@@ -131,3 +131,30 @@ def test_expiry_map_build_option_view_dedup_conflicts_spikes_and_band_coverage()
     assert cov["missing_ts"] == [t1, t2]
     assert cov["complete"] is False
     assert cov["substituted"] is False
+
+
+def test_review_fixes_missing_session_and_duplicate_index_in_option_view() -> None:
+    contracts = session_contracts("2026-03-25", "2026-03-30")
+    records = pd.DataFrame(
+        [
+            {"session_ist": "2026-03-25", "underlying": "NIFTY", "expiry_flag": "MONTH", "expiry_code": 1, "verified_expiry": "2026-03-30", "verification_status": "VERIFIED", "evidence_source": "nse_bhavcopy", "evidence_ref": "sha256:a"},
+            {"session_ist": "2026-03-27", "underlying": "NIFTY", "expiry_flag": "MONTH", "expiry_code": 1, "verified_expiry": "2026-03-30", "verification_status": "VERIFIED", "evidence_source": "nse_bhavcopy", "evidence_ref": "sha256:b"},
+            {"session_ist": "2026-03-30", "underlying": "NIFTY", "expiry_flag": "MONTH", "expiry_code": 1, "verified_expiry": "2026-03-30", "verification_status": "VERIFIED", "evidence_source": "nse_bhavcopy", "evidence_ref": "sha256:c"},
+        ]
+    )
+    checked = cross_check_contracts(contracts, records)
+    t0 = _ts("2026-03-30", 9, 15)
+    spot = pd.DataFrame([{"ts": t0, "open": 25000.0, "high": 25002.0, "low": 24998.0, "close": 25000.0, "volume": 100.0}])
+    # Provide rows ONLY for 2026-03-30 (missing 03-25 and 03-27 completely!) with duplicate index label 0.
+    raw = pd.DataFrame(
+        [
+            {"underlying": "NIFTY", "expiry_flag": "MONTH", "expiry_code": 1, "rel_strike": 0, "opt_type": "CE", "ts": t0, "strike": 25000.0, "spot": 25000.0, "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 50.0, "iv": 15.0, "oi": 1000.0},
+            {"underlying": "NIFTY", "expiry_flag": "WEEK", "expiry_code": 1, "rel_strike": 0, "opt_type": "CE", "ts": t0, "strike": 25000.0, "spot": 25000.0, "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 50.0, "iv": 15.0, "oi": 1000.0},
+        ],
+        index=[0, 0],
+    )
+    view, audit = build_option_view(raw, spot, checked)
+    assert len(view) == 1
+    assert audit["verified"] is False
+    assert "2026-03-25" in audit["missing_sessions"]
+    assert "2026-03-27" in audit["missing_sessions"]

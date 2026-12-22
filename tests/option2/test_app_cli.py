@@ -447,3 +447,95 @@ def test_cli_phase1_four_commands_help_defaults_and_live_refusal(tmp_path: Path,
     proc = subprocess.run([sys.executable, "-m", "prism.app", "--help"], capture_output=True, text=True, env=env)
     assert proc.returncode == 0
     assert "download" in proc.stdout and "run" in proc.stdout
+
+
+def test_review_fixes_backtest_db_multi_expiry_dual_flag_and_run_refuses_unattached(tmp_path: Path) -> None:
+    import duckdb
+    import yaml
+
+    # Critical #2: multi-expiry DB holding BOTH WEEK and MONTH rows (like download_history writes)
+    # plus an external expiry registry must produce exit 0 and trades across BOTH expiries!
+    db_path = tmp_path / "dual_exp.duckdb"
+    reg_csv = tmp_path / "reg.csv"
+    cfg_path = tmp_path / "cfg_one.yaml"
+    cfg_data = yaml.safe_load((REPO_ROOT / "config" / "strategies.yaml").read_text(encoding="utf-8"))
+    cfg_data["strategies"] = cfg_data["strategies"][:1]
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+
+    spots, opts, regs = [], [], []
+    for day, active_flag, other_flag, expiry in (
+        ("2026-03-24", "WEEK", "MONTH", "2026-03-24"),
+        ("2026-03-25", "MONTH", "WEEK", "2026-03-30"),
+    ):
+        regs.append(
+            {
+                "session_ist": day,
+                "underlying": "NIFTY",
+                "expiry_flag": active_flag,
+                "expiry_code": 1,
+                "verified_expiry": expiry,
+                "verification_status": "VERIFIED",
+                "evidence_source": "nse_bhavcopy",
+                "evidence_ref": f"sha256:{day}",
+            }
+        )
+        y, m, d = map(int, day.split("-"))
+        base = int(datetime(y, m, d, 9, 15, tzinfo=IST).timestamp())
+        for i in range(375):
+            t = base + i * 60
+            px = 25000.0 if i < 15 else 25015.0
+            spots.append(("NIFTY", t, px, px + 1.0, px - 1.0, px, 100.0))
+            # Active series AND non-active series (just like download_history stores!).
+            opts.append(("NIFTY", active_flag, 1, 0, "CE", t, 25000.0, px, 100.0, 102.0, 98.0, 100.0, 50.0, 15.0, 100.0))
+            opts.append(("NIFTY", other_flag, 1, 0, "CE", t, 25000.0, px, 300.0, 302.0, 298.0, 300.0, 50.0, 15.0, 100.0))
+
+    pd.DataFrame(regs).to_csv(reg_csv, index=False)
+    spot_df = pd.DataFrame(spots, columns="underlying ts open high low close volume".split())
+    opts_df = pd.DataFrame(opts, columns="underlying expiry_flag expiry_code rel_strike opt_type ts strike spot open high low close volume iv oi".split())
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE TABLE index_1m AS SELECT * FROM spot_df")
+        con.execute("CREATE TABLE opt_rolling_1m AS SELECT * FROM opts_df")
+
+    out_dir = tmp_path / "bt_verified_multi"
+    rc = main(
+        [
+            "backtest",
+            "--config",
+            str(cfg_path),
+            "--db",
+            str(db_path),
+            "--start",
+            "2026-03-24",
+            "--end",
+            "2026-03-25",
+            "--expiry-registry",
+            str(reg_csv),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    trades = pd.read_csv(out_dir / "trades.csv")
+    assert sorted(trades["expiry"].unique().tolist()) == ["2026-03-24", "2026-03-30"]
+    run_man = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert "strategies" in run_man and "execution" in run_man and "source_files" in run_man
+
+    # Important #6: `prism run` must refuse with exit 2 while live feed adapter is unattached (never false exit 0).
+    rc_unattached = main(
+        [
+            "run",
+            "--config",
+            str(cfg_path),
+            "--strategy",
+            "orb_nifty_1m",
+            "--ce-rms-id",
+            "10",
+            "--pe-rms-id",
+            "11",
+            "--mode",
+            "sandbox",
+            "--expiry",
+            "2026-03-30",
+        ]
+    )
+    assert rc_unattached == 2

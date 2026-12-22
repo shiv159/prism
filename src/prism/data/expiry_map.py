@@ -210,12 +210,13 @@ def build_option_view(
                 "invalid_rows_quarantined": 0,
                 "conflict_keys": [],
                 "quarantined_rows": pd.DataFrame(),
+                "missing_sessions": sorted(contracts_by_day.keys()),
                 "verified": False,
             },
         )
 
     raw_count = int(len(raw_rolling_df))
-    work = raw_rolling_df.copy()
+    work = raw_rolling_df.copy().reset_index(drop=True)
     work["underlying"] = work["underlying"].astype(str).str.strip().str.upper()
     work["expiry_flag"] = work["expiry_flag"].astype(str).str.strip().str.upper()
     work["expiry_code"] = work["expiry_code"].astype(int)
@@ -277,6 +278,7 @@ def build_option_view(
                 "invalid_rows_quarantined": 0,
                 "conflict_keys": [],
                 "quarantined_rows": q_all,
+                "missing_sessions": sorted(contracts_by_day.keys()),
                 "verified": False,
             },
         )
@@ -361,8 +363,10 @@ def build_option_view(
         view = pd.DataFrame(columns=_VIEW_COLS)
 
     q_all = pd.concat(quarantined_parts, ignore_index=True) if quarantined_parts else pd.DataFrame()
+    missing_sessions = sorted(set(contracts_by_day.keys()) - matched_sessions)
     all_verified = bool(
         matched_sessions
+        and not missing_sessions
         and all(contracts_by_day[s].verified for s in matched_sessions)
         and conflicts_quarantined == 0
         and unmapped_count == 0
@@ -378,6 +382,7 @@ def build_option_view(
         "invalid_rows_quarantined": invalid_count,
         "conflict_keys": conflict_keys,
         "quarantined_rows": q_all,
+        "missing_sessions": missing_sessions,
         "verified": all_verified,
     }
     return view, audit

@@ -207,3 +207,26 @@ def test_gap_persists() -> None:
     assert wd.is_silent(_ts(9, 33, 0)) is True
     wd.record_tick(_ts(9, 33, 1))
     assert wd.is_silent(_ts(9, 34, 0)) is False
+
+
+def test_review_fixes_multisession_backfill_and_nonfinite_ticks() -> None:
+    builder = MinuteBarBuilder()
+    # Non-finite prices and timestamps rejected.
+    with pytest.raises(ValueError):
+        builder.on_tick("NIFTY", float("nan"), _ts(9, 30, 0))
+    with pytest.raises(ValueError):
+        builder.on_tick("NIFTY", float("inf"), _ts(9, 30, 0))
+    with pytest.raises(ValueError):
+        builder.on_tick("NIFTY", 25000.0, float("nan"))
+
+    # Two consecutive trading days (Fri 09:15..15:29, Mon 09:15..09:20) must NOT report overnight weekend minutes as missing!
+    bars = []
+    fri_start = int(_ts(9, 15, 0, day="2026-03-06"))
+    for i in range(375):
+        bars.append({"ts": fri_start + i * 60, "open": 25000.0, "high": 25002.0, "low": 24998.0, "close": 25000.0, "volume": 1.0})
+    mon_start = int(_ts(9, 15, 0, day="2026-03-09"))
+    for i in range(6):
+        bars.append({"ts": mon_start + i * 60, "open": 25000.0, "high": 25002.0, "low": 24998.0, "close": 25000.0, "volume": 1.0})
+    rep = builder.apply_backfill("NIFTY", bars, now_ts=_ts(9, 21, 1, day="2026-03-09"))
+    assert rep["missing_bars"] == []
+    assert builder.has_gap_or_conflict("NIFTY") is False

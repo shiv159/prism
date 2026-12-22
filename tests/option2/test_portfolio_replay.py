@@ -436,3 +436,45 @@ def test_replay_uses_can_enter_budget() -> None:
     assert len(res.all_trades) == 1
     assert res.all_trades[0]["net_pnl"] < -3100.0
     assert any(r["reason"] == "daily_budget_exhausted" for r in res.rejected_signals)
+
+
+def test_review_fixes_dual_budget_cutoff_and_partition_metadata() -> None:
+    from decimal import Decimal
+    from prism.backtest.portfolio import run_partitioned_backtest
+
+    # Dual mode must also enforce can_enter daily budget.
+    closes = [25000.0] * 15 + [25020.0, 25020.0, 25020.0, 24999.0, 25020.0, 25020.0, 25020.0]
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    opts.loc[17, ["open", "high", "low", "close"]] = [50.0, 52.0, 48.0, 50.0]
+    orb = OrbStrategy(
+        name="orb_dual_budget",
+        underlying="NIFTY",
+        expiry="2026-03-10",
+        exit_at="15:05",
+        max_daily_loss=5000.0,
+        max_trades_per_day=2,
+        overall_sl_mtm=Decimal("2400"),
+        fee_reserve=Decimal("100"),
+        slippage_reserve=Decimal("0"),
+    )
+    r_dual = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="dual")
+    assert len(r_dual.all_trades) == 1
+    assert any(r["reason"] == "daily_budget_exhausted" for r in r_dual.rejected_signals)
+
+    # Partition merge must retain exit_mode and fill_priority.
+    r_part = run_partitioned_backtest(
+        spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium", fill_priority="target_first"
+    )
+    assert r_part.data_quality["exit_mode"] == "premium"
+    assert r_part.data_quality["fill_priority"] == "target_first"
+
+    # Past 15:10 cutoff, missing earlier exit bars cannot be silently closed by Step 3 premium exits!
+    spot_late = _session_at("2026-03-09", (9, 15), 357, [25000.0] * 15 + [25020.0] * (357 - 15))  # through 15:11
+    opts_late = _flat_opts(spot_late, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    # Drop 15:05..15:10 (indices 350..355), hit premium stop at 15:11 (index 356)!
+    opts_late = opts_late.drop(index=list(range(350, 356))).reset_index(drop=True)
+    opts_late.loc[len(opts_late) - 1, ["open", "high", "low", "close"]] = [70.0, 72.0, 68.0, 70.0]
+    r_late = run_portfolio_backtest(spot_late, opts_late, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert r_late.session_incomplete is True
+    assert len(r_late.unresolved_positions) == 1

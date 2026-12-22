@@ -502,3 +502,146 @@ def test_q06_q08_fill_outcomes_distinct_and_session_refuses_1500_cutoff(tmp_path
     )
     assert venue.starts == []
     assert rc == 0
+
+
+def test_review_fixes_realized_loss_budget_stuck_1510_expiry_and_reconcile(tmp_path: Path) -> None:
+    # Critical #1 & Q09: Trade #1 realizes -3,250 loss (BUY 100, SELL 50, qty 65) -> Trade #2 MUST be blocked!
+    venue_loss = _FakeVenue()
+    orig_handler = venue_loss.transport()
+
+    def loss_transport(req: httpx.Request) -> httpx.Response:
+        resp = orig_handler.handle_request(req)
+        if req.url.path == "/api/v1/strategy/orders" and resp.status_code == 200:
+            payload = json.loads(resp.content.decode("utf-8"))
+            for o in payload["data"]["orders"]:
+                if o.get("action") == "SELL":
+                    o["average_price"] = 50.0  # (50 - 100) * 65 = -3250!
+            return httpx.Response(200, json=payload)
+        return resp
+
+    events_two = [
+        {"kind": "tick", "ts": _ts(9, 30, 10), "price": 25015.0, "now_ts": _ts(9, 30, 10)},
+        {"kind": "tick", "ts": _ts(9, 31, 1), "price": 25000.0, "now_ts": _ts(9, 31, 1)},  # closes 09:30 -> CE #1 (-3250!)
+        {"kind": "tick", "ts": _ts(9, 32, 1), "price": 24985.0, "now_ts": _ts(9, 32, 1)},  # closes 09:31 inside
+        {"kind": "tick", "ts": _ts(9, 33, 1), "price": 25000.0, "now_ts": _ts(9, 33, 1)},  # closes 09:32 -> PE #2 BLOCKED!
+    ]
+    t_cur = int(_ts(9, 34, 1))
+    while t_cur <= int(_ts(15, 5, 1)):
+        events_two.append({"kind": "tick", "ts": float(t_cur), "price": 25000.0, "now_ts": float(t_cur)})
+        t_cur += 60
+    events_two.append({"kind": "timer", "now_ts": _ts(15, 10, 0)})
+
+    loss_client = RmsClient(
+        host="http://127.0.0.1:5000",
+        api_key="CANARY_SECRET_KEY_999",
+        timeout_seconds=1.0,
+        transport=httpx.MockTransport(loss_transport),
+    )
+    rc_loss = run_strategy_session(
+        CONFIG_PATH,
+        "orb_nifty_1m",
+        10,
+        11,
+        mode="sandbox",
+        data_dir=tmp_path / "rev_q09_loss",
+        rms_client=loss_client,
+        history_frame=_make_spot_history(15),
+        events=events_two,
+        session_date="2026-03-09",
+        start_now_ts=_ts(9, 30, 1),
+        expected_expiry=date(2026, 3, 10),
+    )
+    assert venue_loss.starts == [10]  # Second trade blocked by realized loss budget!
+    assert rc_loss == 0
+
+    # Critical #3: omitting expected_expiry must NOT silently bypass verify_started_run!
+    venue_no_exp = _FakeVenue()
+    venue_no_exp.start_qty = 130  # Wrong qty!
+    events_one = [
+        {"kind": "tick", "ts": _ts(9, 30, 10), "price": 25015.0, "now_ts": _ts(9, 30, 10)},
+        {"kind": "tick", "ts": _ts(9, 31, 1), "price": 25018.0, "now_ts": _ts(9, 31, 1)},
+        {"kind": "timer", "now_ts": _ts(15, 10, 0)},
+    ]
+    rc_no_exp = run_strategy_session(
+        CONFIG_PATH,
+        "orb_nifty_1m",
+        10,
+        11,
+        mode="sandbox",
+        data_dir=tmp_path / "rev_no_exp",
+        rms_client=_client_for(venue_no_exp),
+        history_frame=_make_spot_history(15),
+        events=events_one,
+        session_date="2026-03-09",
+        start_now_ts=_ts(9, 30, 1),
+        expected_expiry=None,
+    )
+    assert rc_no_exp == 2  # Must fail closed / detect mismatch via session_contracts expiry!
+
+    # Critical #4 & Q10: stuck exit at 15:10 fails closure (exit 2), alerts, writes incident files.
+    venue_stuck = _FakeVenue()
+    venue_stuck.auto_flat_at_1505 = False
+    alerts_stuck: list[str] = []
+    rc_stuck = run_strategy_session(
+        CONFIG_PATH,
+        "orb_nifty_1m",
+        10,
+        11,
+        mode="sandbox",
+        data_dir=tmp_path / "rev_stuck",
+        rms_client=_client_for(venue_stuck),
+        history_frame=_make_spot_history(15),
+        events=events_two,
+        session_date="2026-03-09",
+        start_now_ts=_ts(9, 30, 1),
+        expected_expiry=date(2026, 3, 10),
+        alert_fn=alerts_stuck.append,
+    )
+    assert rc_stuck == 2
+    assert len(alerts_stuck) >= 1
+    assert 10 in venue_stuck.stops  # 15:05 attempted stop_owned!
+    sdirs = list((tmp_path / "rev_stuck" / "sessions").iterdir())
+    assert (sdirs[0] / "qualification.json").is_file()
+    assert json.loads((sdirs[0] / "qualification.json").read_text(encoding="utf-8"))["passed"] is False
+
+    # Important #14: malformed numeric filled_quantity must NOT crash reconcile_positions_and_fills!
+    bad_recon = reconcile_positions_and_fills(
+        [{"order_id": "1", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "BUY", "status": "OPEN", "quantity": 65, "filled_quantity": "bad"}],
+        [],
+    )
+    assert bad_recon["ok"] is False
+    assert bad_recon["open_orders"] >= 1
+
+    # Important #7: pre-send freshness rechecked against clock_fn after status() HTTP calls!
+    now_box = {"t": _ts(9, 31, 1)}
+    venue_clk = _FakeVenue()
+    orig_clk_t = venue_clk.transport()
+
+    def slow_status_transport(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v1/strategy/status" and venue_clk.starts == []:
+            now_box["t"] += 10.0  # Simulate slow HTTP pushing candle past 5s freshness window!
+        return orig_clk_t.handle_request(req)
+
+    rc_stale = run_strategy_session(
+        CONFIG_PATH,
+        "orb_nifty_1m",
+        10,
+        11,
+        mode="sandbox",
+        data_dir=tmp_path / "rev_stale_clk",
+        rms_client=RmsClient(host="http://127.0.0.1:5000", api_key="KEY", timeout_seconds=1.0, transport=httpx.MockTransport(slow_status_transport)),
+        history_frame=_make_spot_history(15),
+        events=[
+            {"kind": "tick", "ts": _ts(9, 30, 10), "price": 25015.0, "now_ts": _ts(9, 30, 10)},
+            {"kind": "tick", "ts": _ts(9, 31, 1), "price": 25018.0, "now_ts": _ts(9, 31, 1)},
+            {"kind": "timer", "now_ts": _ts(15, 10, 0)},
+        ],
+        session_date="2026-03-09",
+        start_now_ts=_ts(9, 30, 1),
+        expected_expiry=date(2026, 3, 10),
+        clock_fn=lambda: now_box["t"],
+    )
+    assert venue_clk.starts == []  # Freshness recheck caught slow status()!
+    assert rc_stale == 0
+    stale_sdir = next((tmp_path / "rev_stale_clk" / "sessions").iterdir())
+    assert "stale_before_send" in (stale_sdir / "session_audit.jsonl").read_text(encoding="utf-8")

@@ -611,6 +611,13 @@ def download_history(
                 if endpoint not in ALLOWED_ENDPOINTS:
                     raise ValueError(f"Blocked non-historical endpoint: {endpoint}")
                 req_hash = _params_hash(endpoint, body)
+                already = con.execute(
+                    "SELECT rows FROM download_log WHERE endpoint = ? AND params_hash = ?",
+                    [endpoint, req_hash],
+                ).fetchone()
+                if already and int(already[0]) > 0:
+                    requests_ok += 1
+                    continue
 
                 succeeded = False
                 for attempt in range(max_retries + 1):

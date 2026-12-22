@@ -66,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--start", default=None, help="Inclusive IST start date (YYYY-MM-DD) for --db mode.")
     p_bt.add_argument("--end", default=None, help="Inclusive IST end date (YYYY-MM-DD) for --db mode.")
     p_bt.add_argument(
+        "--expiry-registry",
+        default=None,
+        help="Optional independent dated expiry registry CSV to cross-check --db runs.",
+    )
+    p_bt.add_argument(
         "--exit-mode",
         choices=("premium", "spot", "dual"),
         default="premium",
@@ -361,6 +366,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     initial_peak=running_peak[d.id],
                     prior_spot_history=prior_spot_tail[d.id],
                     session_terms=dated if evidence_ok else None,
+                    exit_mode=args.exit_mode,
                 )
                 parts_by_id[d.id].append(part)
                 running_cash[d.id] = float(part.closing_wealth)
@@ -481,8 +487,8 @@ def _cmd_download(args: argparse.Namespace) -> int:
 def _cmd_backtest_db(args: argparse.Namespace) -> int:
     from datetime import datetime, timedelta
     import duckdb
-    from prism.core.decisions import IST
-    from prism.data.expiry_map import build_option_view, session_contracts
+    from prism.core.decisions import IST, ts_to_ist_date
+    from prism.data.expiry_map import build_option_view, cross_check_contracts, session_contracts
 
     if args.prepared or args.spot_csv or args.options_csv or args.expiry:
         print("Cannot mix --db with --prepared or CSV options.", file=sys.stderr)
@@ -516,6 +522,9 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         if args.slippage_ticks is not None
         else int(cfg.execution.get("slippage_ticks", 2))
     )
+    if not math.isfinite(capital) or capital <= 0 or slippage_ticks < 0:
+        print("Invalid capital or slippage override.", file=sys.stderr)
+        return 2
     brokerage = float(cfg.execution.get("brokerage_per_order", 20))
     start_ts = int(datetime.combine(start_dt, datetime.min.time(), tzinfo=IST).timestamp())
     end_ts = int(datetime.combine(end_dt + timedelta(days=1), datetime.min.time(), tzinfo=IST).timestamp()) - 1
@@ -543,21 +552,37 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         )
 
     contracts = session_contracts(start_dt, end_dt)
-    opts_view, opt_audit = build_option_view(raw_opt, spot_df, contracts)
+    reg_sha: str | None = None
+    if args.expiry_registry:
+        reg_path = Path(args.expiry_registry)
+        if not reg_path.is_file():
+            print(f"Expiry registry not found: {reg_path}", file=sys.stderr)
+            return 2
+        try:
+            contracts = cross_check_contracts(contracts, pd.read_csv(reg_path))
+        except ValueError as exc:
+            print(f"Expiry registry verification failed: {exc}", file=sys.stderr)
+            return 2
+        reg_sha = _sha256_file(reg_path)
+
+    # Pre-filter dual WEEK/MONTH downloads to active expiry_code=1 & session's active flag.
+    active_opt = raw_opt
+    non_active_rows = 0
+    if not raw_opt.empty and contracts:
+        flag_map = {d: sc.expiry_flag for d, sc in contracts.items()}
+        sess_series = raw_opt["ts"].map(lambda t: ts_to_ist_date(int(t)))
+        active_flag_series = sess_series.map(flag_map)
+        keep_mask = (raw_opt["expiry_code"].astype(int) == 1) & (
+            raw_opt["expiry_flag"].astype(str).str.upper() == active_flag_series
+        )
+        non_active_rows = int((~keep_mask).sum())
+        active_opt = raw_opt.loc[keep_mask].reset_index(drop=True)
+
+    opts_view, opt_audit = build_option_view(active_opt, spot_df, contracts)
+    opt_audit["non_active_series_rows_filtered"] = non_active_rows
+    session_terms = {d: (sc.expiry.isoformat(), sc.strike_step) for d, sc in contracts.items()}
     default_expiry = next(iter(contracts.values())).expiry.isoformat() if contracts else "UNSPECIFIED"
     strategies = [_build_strategy_instance(d, default_expiry, brokerage) for d in cfg.strategies]
-    summaries = run_independent_backtests(
-        spot_df,
-        opts_view,
-        strategies,
-        capital=capital,
-        slippage_ticks=slippage_ticks,
-        exit_mode=args.exit_mode,
-    )
-    if not opt_audit.get("verified"):
-        for summ in summaries.values():
-            summ.data_quality["coverage_gaps"] = summ.data_quality.get("coverage_gaps", 0) + 1
-
     sens_raw = compare_exit_modes(
         spot_df,
         opts_view,
@@ -565,7 +590,18 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         capital=capital,
         slippage_ticks=slippage_ticks,
         run_id=out_dir.name,
+        session_terms=session_terms,
     )
+    primary_key = {
+        "premium": "premium_stop_first",
+        "spot": "spot_baseline",
+        "dual": "dual_exit_research",
+    }[args.exit_mode]
+    summaries = sens_raw[primary_key]
+    if not opt_audit.get("verified"):
+        for summ in summaries.values():
+            summ.data_quality["coverage_gaps"] = summ.data_quality.get("coverage_gaps", 0) + 1
+
     sensitivity = {
         label: {
             name: {
@@ -588,12 +624,31 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         slippage_ticks=slippage_ticks,
     )
     src_meta = source_revision_and_hashes()
+    effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
+    db_sha = _sha256_file(db_path)
+    cfg_sha = _sha256_file(cfg_path)
     run_manifest = {
         "schema_version": 2,
         "run_id": out_dir.name,
         "config_path": str(cfg_path),
-        "config_sha256": _sha256_file(cfg_path),
-        "database_sha256": _sha256_file(db_path),
+        "config_sha256": cfg_sha,
+        "database_sha256": db_sha,
+        "expiry_registry_sha256": reg_sha,
+        "input_fingerprints": {
+            "database_sha256": db_sha,
+            "config_sha256": cfg_sha,
+            "expiry_registry_sha256": reg_sha,
+        },
+        "execution": effective_execution,
+        "strategies": [
+            {
+                "id": d.id,
+                "version": d.version,
+                "kind": d.kind,
+                "fingerprint": strategy_fingerprint(d, effective_execution),
+            }
+            for d in cfg.strategies
+        ],
         "start_date": args.start,
         "end_date": args.end,
         "capital": capital,
@@ -603,6 +658,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         "evidence_verified": bool(opt_audit.get("verified")),
         "git_revision": src_meta["git_revision"],
         "code_fingerprint": src_meta["code_fingerprint"],
+        "source_files": src_meta["source_files"],
         "offline_only": True,
         "live_enabled": False,
     }
@@ -646,6 +702,7 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         strategies,
         capital=capital,
         slippage_ticks=slippage_ticks,
+        exit_mode=args.exit_mode,
     )
     report = build_comparison_report(
         summaries,
@@ -763,39 +820,25 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from prism.credentials import CredentialError, load_openalgo
-    from prism.live.rms_client import RmsClient
-    from prism.live.runner import run_strategy_session
-
     if str(args.mode).strip().lower() != "sandbox":
         print(f"Refusing non-sandbox mode {args.mode!r}: live execution is disabled.", file=sys.stderr)
         return 2
     if int(args.ce_rms_id) <= 0 or int(args.pe_rms_id) <= 0 or int(args.ce_rms_id) == int(args.pe_rms_id):
         print("Invalid RMS IDs: --ce-rms-id and --pe-rms-id must be distinct positive integers.", file=sys.stderr)
         return 2
-    exp_date: date | None = None
-    if args.expiry:
-        try:
-            exp_date = date.fromisoformat(args.expiry)
-        except ValueError as exc:
-            print(f"Invalid --expiry: {exc}", file=sys.stderr)
-            return 2
-    try:
-        creds = load_openalgo()
-    except CredentialError as exc:
-        print(f"run failed: {exc}", file=sys.stderr)
+    if not args.expiry:
+        print("run refused: --expiry YYYY-MM-DD is required for post-start contract verification.", file=sys.stderr)
         return 2
-    client = RmsClient(host=creds.host, api_key=creds.api_key)
-    return run_strategy_session(
-        args.config,
-        args.strategy,
-        int(args.ce_rms_id),
-        int(args.pe_rms_id),
-        mode="sandbox",
-        data_dir=args.data_dir,
-        rms_client=client,
-        expected_expiry=exp_date,
+    try:
+        date.fromisoformat(args.expiry)
+    except ValueError as exc:
+        print(f"Invalid --expiry: {exc}", file=sys.stderr)
+        return 2
+    print(
+        "Refusing unattached sandbox run: live market-data feed adapter and clock are pending Gate 4B.",
+        file=sys.stderr,
     )
+    return 2
 
 
 def _cmd_data_prepare(args: argparse.Namespace) -> int:

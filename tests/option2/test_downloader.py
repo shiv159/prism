@@ -398,3 +398,30 @@ def test_download_history_windows_resume_retries_and_band(tmp_path: Path) -> Non
     # Default strike_band covers ATM +-10 (21 strikes * 2 sides).
     with duckdb.connect(str(db_path), read_only=True) as con:
         assert con.execute("SELECT COUNT(*) FROM download_windows WHERE status = 'COMPLETE'").fetchone()[0] == 1
+
+    # Resuming an INCOMPLETE window skips already-confirmed requests in download_log (does not re-send 1..2).
+    resumed_urls: list[str] = []
+
+    def track_resume(req: httpx.Request) -> httpx.Response:
+        resumed_urls.append(str(req.url))
+        body = json.loads(req.content.decode("utf-8"))
+        if "intraday" in str(req.url):
+            return httpx.Response(200, json=_intraday_payload([1774410300]))
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [1774410300]))
+
+    db_path3 = tmp_path / "skip_logged.duckdb"
+    n3 = {"n": 0}
+
+    def fail_fourth(req: httpx.Request) -> httpx.Response:
+        n3["n"] += 1
+        if n3["n"] >= 3:
+            return httpx.Response(500, json={"errorCode": "DH-904", "errorMessage": "boom"})
+        return track_resume(req)
+
+    assert download_history(_creds(), db_path3, "2026-03-25", "2026-03-25", strike_band=1, transport=_mock_transport(fail_fourth), check_market_hours=False, min_spacing_s=0.0, max_retries=0, pause_fn=lambda _: None)["status"] == "INCOMPLETE"
+    resumed_urls.clear()
+    res3 = download_history(_creds(), db_path3, "2026-03-25", "2026-03-25", strike_band=1, transport=_mock_transport(track_resume), check_market_hours=False, min_spacing_s=0.0, max_retries=0, pause_fn=lambda _: None)
+    assert res3["status"] == "COMPLETE"
+    # 13 total - 2 already confirmed = 11 requests sent on resume!
+    assert len(resumed_urls) == 11

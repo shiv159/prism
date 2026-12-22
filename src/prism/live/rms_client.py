@@ -77,6 +77,18 @@ def filter_runs_by_ist_date(
     return out
 
 
+def _check_finite_num(raw: Any, label: str) -> float:
+    if isinstance(raw, bool) or raw is None:
+        raise RmsValidationError(f"{label} must be a finite number, got {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise RmsValidationError(f"{label} must be numeric, got {raw!r}") from exc
+    if not math.isfinite(val):
+        raise RmsValidationError(f"{label} must be finite, got {raw!r}")
+    return val
+
+
 def validate_pair_config(
     ce_status: dict[str, Any],
     pe_status: dict[str, Any],
@@ -109,11 +121,11 @@ def validate_pair_config(
             raise RmsValidationError(f"{label} RMS live_enabled must be false")
         if st.get("schedule_enabled") is not False:
             raise RmsValidationError(f"{label} RMS schedule_enabled must be false")
-        if st.get("external_trigger_enabled") is True:
+        if st.get("external_trigger_enabled") is not False:
             raise RmsValidationError(f"{label} RMS external_trigger_enabled must be false")
-        if st.get("trailing_enabled") is True:
+        if st.get("trailing_enabled") is not False:
             raise RmsValidationError(f"{label} RMS trailing_enabled must be false")
-        if st.get("reentry_enabled") is True:
+        if st.get("reentry_enabled") is not False:
             raise RmsValidationError(f"{label} RMS reentry_enabled must be false")
         if str(st.get("underlying", "")).upper() != cfg.underlying.upper():
             raise RmsValidationError(f"{label} RMS underlying mismatch: {st.get('underlying')!r}")
@@ -124,8 +136,8 @@ def validate_pair_config(
         if str(st.get("exit_time", "")).strip() != str(cfg.exit_at):
             raise RmsValidationError(f"{label} RMS exit_time mismatch: {st.get('exit_time')!r} != {cfg.exit_at!r}")
 
-        overall = st.get("overall_sl_mtm")
-        if overall is None or not math.isfinite(float(overall)) or abs(float(overall) - expected_mtm) > 1e-6:
+        overall = _check_finite_num(st.get("overall_sl_mtm"), f"{label} RMS overall_sl_mtm")
+        if abs(overall - expected_mtm) > 1e-6:
             raise RmsValidationError(f"{label} RMS overall_sl_mtm mismatch: {overall!r} != {expected_mtm}")
 
         legs = st.get("legs")
@@ -146,11 +158,11 @@ def validate_pair_config(
             )
         if int(leg.get("lots", 0)) != 1:
             raise RmsValidationError(f"{label} RMS leg lots must be 1, got {leg.get('lots')!r}")
-        leg_sl = leg.get("sl_pct")
-        leg_tgt = leg.get("target_pct")
-        if leg_sl is None or abs(float(leg_sl) - expected_sl) > 1e-6:
+        leg_sl = _check_finite_num(leg.get("sl_pct"), f"{label} RMS sl_pct")
+        leg_tgt = _check_finite_num(leg.get("target_pct"), f"{label} RMS target_pct")
+        if abs(leg_sl - expected_sl) > 1e-6:
             raise RmsValidationError(f"{label} RMS sl_pct mismatch: {leg_sl!r} != {expected_sl}")
-        if leg_tgt is None or abs(float(leg_tgt) - expected_tgt) > 1e-6:
+        if abs(leg_tgt - expected_tgt) > 1e-6:
             raise RmsValidationError(f"{label} RMS target_pct mismatch: {leg_tgt!r} != {expected_tgt}")
 
         if require_idle:
@@ -181,6 +193,7 @@ def verify_started_run(
     expected_side: Literal["CE", "PE"],
     expected_qty: int,
     strike_step: int,
+    expected_underlying: str | None = None,
     decision_spot: float | None = None,
     fill_spot: float | None = None,
     latency_ms: float | None = None,
@@ -219,6 +232,10 @@ def verify_started_run(
         parsed = reference.parse_symbol(symbol, "NFO")
     except Exception as exc:
         result["reason"] = f"invalid_symbol:{type(exc).__name__}"
+        return result
+
+    if expected_underlying is not None and str(parsed.underlying).upper() != str(expected_underlying).strip().upper():
+        result["reason"] = f"underlying_mismatch:{parsed.underlying}!={expected_underlying}"
         return result
 
     exp_str = str(leg.get("expiry", "")).strip()
@@ -341,10 +358,10 @@ class RmsClient:
             raise RmsValidationError("RMS runs history hit limit (possibly truncated)")
         return items
 
-    def orders(self, strategy_id: int, run_id: int) -> list[dict[str, Any]]:
+    def orders(self, strategy_id: int, run_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
         reply = self._post(
             "/api/v1/strategy/orders",
-            {"strategy_id": int(strategy_id), "run_id": int(run_id)},
+            {"strategy_id": int(strategy_id), "run_id": int(run_id), "limit": int(limit)},
         )
         data = reply["data"]
         items = data.get("orders") if isinstance(data, dict) else data
@@ -352,6 +369,8 @@ class RmsClient:
             raise RmsValidationError("RMS orders history truncated")
         if not isinstance(items, list) or not all(isinstance(r, dict) for r in items):
             raise RmsValidationError("RMS orders response must contain a list of order objects")
+        if len(items) >= int(limit):
+            raise RmsValidationError("RMS orders history hit limit (possibly truncated)")
         return items
 
     def events(self, strategy_id: int, run_id: int, *, limit: int = 500) -> list[dict[str, Any]]:

@@ -281,3 +281,59 @@ def test_rms_client_fill_classification_and_run_verification() -> None:
     )
     assert exp_res["ok"] is False
     assert "expiry" in exp_res["reason"]
+
+
+def test_review_fixes_rms_fail_open_underlying_and_orders_truncation() -> None:
+    cfg = _cfg()
+    pe = _status_payload(11, "PE")["data"]
+
+    # Missing/non-false safety flags must fail closed.
+    for flag in ("external_trigger_enabled", "trailing_enabled", "reentry_enabled"):
+        bad = _status_payload(10, "CE")["data"]
+        bad[flag] = "true"
+        with pytest.raises(RmsValidationError):
+            validate_pair_config(bad, pe, cfg, ce_rms_id=10, pe_rms_id=11)
+        bad_missing = _status_payload(10, "CE")["data"]
+        del bad_missing[flag]
+        with pytest.raises(RmsValidationError):
+            validate_pair_config(bad_missing, pe, cfg, ce_rms_id=10, pe_rms_id=11)
+
+    # NaN sl_pct / target_pct must fail closed.
+    bad_nan = _status_payload(10, "CE", sl_pct=float("nan"))["data"]
+    with pytest.raises(RmsValidationError):
+        validate_pair_config(bad_nan, pe, cfg, ce_rms_id=10, pe_rms_id=11)
+
+    # Wrong underlying with matching strike/expiry/side/qty must fail verify_started_run.
+    wrong_u = verify_started_run(
+        {
+            "run_id": 77,
+            "mode": "sandbox",
+            "status": "active",
+            "legs": [
+                {
+                    "symbol": "BANKNIFTY10MAR2625000CE",
+                    "expiry": "2026-03-10",
+                    "strike": 25000,
+                    "option_type": "CE",
+                    "action": "BUY",
+                    "product": "MIS",
+                    "quantity": 65,
+                }
+            ],
+        },
+        expected_expiry=date(2026, 3, 10),
+        expected_strike=25000,
+        expected_side="CE",
+        expected_qty=65,
+        strike_step=50,
+        expected_underlying="NIFTY",
+    )
+    assert wrong_u["ok"] is False
+    assert "underlying" in wrong_u["reason"]
+
+    # orders() hitting limit must raise truncation error.
+    def trunc_orders(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "success", "data": {"orders": [{"order_id": "1"}, {"order_id": "2"}]}})
+
+    with pytest.raises(RmsValidationError, match="truncat"):
+        _client(trunc_orders).orders(10, 77, limit=2)
