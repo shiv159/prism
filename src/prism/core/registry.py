@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +26,19 @@ from prism.core.ema import evaluate_ema_crossover
 from prism.core.orb import evaluate_orb
 
 ALLOWED_STRIKE_OFFSETS = frozenset({-2, -1, 0, 1, 2})
+PHASE1_MAX_TRADES_PER_DAY = 2
+PHASE1_LOTS = 1
+_REQUIRED_RISK_KEYS = frozenset(
+    {
+        "max_daily_loss",
+        "max_trades_per_day",
+        "option_sl_pct",
+        "option_target_pct",
+        "overall_sl_mtm",
+        "fee_reserve",
+        "slippage_reserve",
+    }
+)
 _ALLOWED_ROOT_KEYS = frozenset({"mode_expected", "account", "execution", "routes", "strategies"})
 _ALLOWED_STRATEGY_KEYS = frozenset(
     {
@@ -316,9 +330,70 @@ class StrategyDefinition:
     exit_at: str = "15:05"
     square_off_cutoff: str = "15:10"
     max_daily_loss: float = 5000.0
-    max_trades_per_day: int = 10
+    max_trades_per_day: int = 2
+    option_sl_pct: Decimal = Decimal("0.20")
+    option_target_pct: Decimal = Decimal("0.40")
+    overall_sl_mtm: Decimal = Decimal("2400")
+    fee_reserve: Decimal = Decimal("100")
+    slippage_reserve: Decimal = Decimal("0")
     mode: str = "research"
     live_enabled: bool = False
+
+
+def _parse_risk_decimal(raw: Any, label: str, *, allow_zero: bool = False, max_exclusive: Decimal | None = None) -> Decimal:
+    if isinstance(raw, bool) or raw is None or isinstance(raw, str):
+        raise ValueError(f"risk.{label} must be a numeric value, got {raw!r}")
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"risk.{label} must be a valid decimal, got {raw!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"risk.{label} must be finite, got {raw!r}")
+    if allow_zero:
+        if dec < Decimal("0"):
+            raise ValueError(f"risk.{label} must be >= 0, got {dec}")
+    elif dec <= Decimal("0"):
+        raise ValueError(f"risk.{label} must be > 0, got {dec}")
+    if max_exclusive is not None and dec >= max_exclusive:
+        raise ValueError(f"risk.{label} must be < {max_exclusive}, got {dec}")
+    return dec
+
+
+def can_enter(net_pnl: Decimal, starts: int, cfg: StrategyDefinition) -> bool:
+    """Phase 1 daily budget and trade-count gate shared by replay and live runner.
+
+    Profits never expand the original daily budget. Unresolved attempts must be
+    counted in ``starts``.
+    """
+    if isinstance(net_pnl, bool) or not isinstance(net_pnl, Decimal) or not net_pnl.is_finite():
+        raise ValueError(f"net_pnl must be a finite Decimal, got {net_pnl!r}")
+    if isinstance(starts, bool) or not isinstance(starts, int) or starts < 0:
+        raise ValueError(f"starts must be a non-negative int, got {starts!r}")
+    if cfg.live_enabled or cfg.lots != PHASE1_LOTS:
+        return False
+    if starts >= min(int(cfg.max_trades_per_day), PHASE1_MAX_TRADES_PER_DAY):
+        return False
+    budget = Decimal(str(cfg.max_daily_loss))
+    effective_loss = min(Decimal("0"), net_pnl)
+    remaining = budget + effective_loss
+    required = cfg.overall_sl_mtm + cfg.fee_reserve + cfg.slippage_reserve
+    return remaining >= required
+
+
+def to_rms_percent(fraction: Decimal) -> Decimal:
+    """Convert a validated fractional option threshold (e.g. 0.20) to RMS percent (20)."""
+    if isinstance(fraction, bool) or not isinstance(fraction, Decimal) or not fraction.is_finite() or fraction <= 0:
+        raise ValueError(f"fraction must be a positive finite Decimal, got {fraction!r}")
+    pct = fraction * Decimal("100")
+    return Decimal("0") if pct == 0 else Decimal(format(pct.normalize(), "f"))
+
+
+def optimization_parameters(defn: StrategyDefinition, *, exit_mode: str = "premium") -> dict[str, Any]:
+    """Return active optimizable rule parameters, excluding inactive Spot rr in premium-only mode."""
+    params = dict(defn.parameters or {})
+    if exit_mode == "premium":
+        params.pop("rr", None)
+    return params
 
 
 @dataclass(frozen=True)
@@ -407,6 +482,26 @@ class BoundStrategy:
         return self.resolved.definition.max_trades_per_day
 
     @property
+    def option_sl_pct(self) -> Decimal:
+        return self.resolved.definition.option_sl_pct
+
+    @property
+    def option_target_pct(self) -> Decimal:
+        return self.resolved.definition.option_target_pct
+
+    @property
+    def overall_sl_mtm(self) -> Decimal:
+        return self.resolved.definition.overall_sl_mtm
+
+    @property
+    def fee_reserve(self) -> Decimal:
+        return self.resolved.definition.fee_reserve
+
+    @property
+    def slippage_reserve(self) -> Decimal:
+        return self.resolved.definition.slippage_reserve
+
+    @property
     def requirements(self) -> DataRequirements:
         return self.resolved.requirements
 
@@ -440,8 +535,8 @@ def resolve_rule(defn: StrategyDefinition) -> ResolvedRule:
         )
     if defn.strike_step <= 0:
         raise ValueError(f"strike_step must be positive (id={defn.id!r}, got {defn.strike_step!r})")
-    if defn.lots < 1 or defn.lot_size < 1:
-        raise ValueError(f"lots and lot_size must be positive integers (id={defn.id!r})")
+    if defn.lots != PHASE1_LOTS or defn.lot_size < 1:
+        raise ValueError(f"Phase 1 requires lots={PHASE1_LOTS} and positive lot_size (id={defn.id!r})")
     if defn.side_filter not in ("BOTH", "CE", "PE"):
         raise ValueError(f"Invalid side_filter {defn.side_filter!r} (id={defn.id!r})")
     validate_cutoffs(defn.exit_at, defn.square_off_cutoff, entry_until=defn.entry_until)
@@ -561,16 +656,30 @@ def load_strategy_registry(path: Path | str) -> RegistryConfig:
         sq_cutoff = str(entry.get("square_off_cutoff", execution.get("square_off_cutoff", "15:10")))
         validate_cutoffs(exit_at, sq_cutoff, entry_until=entry_until)
 
-        risk = entry.get("risk") or {}
+        risk = entry.get("risk")
         if not isinstance(risk, dict):
-            raise ValueError(f"risk must be a mapping for strategy {sid!r}")
-        max_loss = float(risk.get("max_daily_loss", entry.get("max_daily_loss", 5000.0)))
-        max_trades_raw = risk.get("max_trades_per_day", entry.get("max_trades_per_day", 10))
+            raise ValueError(f"risk mapping is required for strategy {sid!r}")
+        missing_risk = _REQUIRED_RISK_KEYS - set(risk.keys())
+        if missing_risk:
+            raise ValueError(f"Missing required risk key(s) {sorted(missing_risk)} for strategy {sid!r}")
+        unknown_risk = set(risk.keys()) - _REQUIRED_RISK_KEYS
+        if unknown_risk:
+            raise ValueError(f"Unknown risk key(s) {sorted(unknown_risk)} for strategy {sid!r}")
+        max_loss_dec = _parse_risk_decimal(risk["max_daily_loss"], "max_daily_loss")
+        max_loss = float(max_loss_dec)
+        max_trades_raw = risk["max_trades_per_day"]
         if isinstance(max_trades_raw, bool) or not isinstance(max_trades_raw, int):
             raise ValueError(f"max_trades_per_day must be an integer for strategy {sid!r}")
         max_trades = int(max_trades_raw)
-        if not math.isfinite(max_loss) or max_loss <= 0 or max_trades < 1:
-            raise ValueError(f"Invalid risk limits for strategy {sid!r}")
+        if max_trades < 1 or max_trades > PHASE1_MAX_TRADES_PER_DAY:
+            raise ValueError(
+                f"Phase 1 max_trades_per_day must be 1..{PHASE1_MAX_TRADES_PER_DAY} for strategy {sid!r}, got {max_trades}"
+            )
+        option_sl_pct = _parse_risk_decimal(risk["option_sl_pct"], "option_sl_pct", max_exclusive=Decimal("1"))
+        option_target_pct = _parse_risk_decimal(risk["option_target_pct"], "option_target_pct")
+        overall_sl_mtm = _parse_risk_decimal(risk["overall_sl_mtm"], "overall_sl_mtm")
+        fee_reserve = _parse_risk_decimal(risk["fee_reserve"], "fee_reserve", allow_zero=True)
+        slippage_reserve = _parse_risk_decimal(risk["slippage_reserve"], "slippage_reserve", allow_zero=True)
 
         side_filter = str(entry.get("side_filter", "BOTH")).strip().upper()
         if side_filter not in ("BOTH", "CE", "PE"):
@@ -586,8 +695,8 @@ def load_strategy_registry(path: Path | str) -> RegistryConfig:
 
         lots = entry.get("lots", 1)
         lot_size = entry.get("lot_size", 65)
-        if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
-            raise ValueError(f"Invalid lots {lots!r} for strategy {sid!r}")
+        if isinstance(lots, bool) or not isinstance(lots, int) or lots != PHASE1_LOTS:
+            raise ValueError(f"Phase 1 requires lots={PHASE1_LOTS} for strategy {sid!r}, got {lots!r}")
         if isinstance(lot_size, bool) or not isinstance(lot_size, int) or lot_size < 1:
             raise ValueError(f"Invalid lot_size {lot_size!r} for strategy {sid!r}")
 
@@ -615,6 +724,11 @@ def load_strategy_registry(path: Path | str) -> RegistryConfig:
             square_off_cutoff=sq_cutoff,
             max_daily_loss=max_loss,
             max_trades_per_day=max_trades,
+            option_sl_pct=option_sl_pct,
+            option_target_pct=option_target_pct,
+            overall_sl_mtm=overall_sl_mtm,
+            fee_reserve=fee_reserve,
+            slippage_reserve=slippage_reserve,
             mode=str(entry.get("mode", "research")).strip().lower(),
             live_enabled=False,
         )
@@ -662,19 +776,24 @@ def evaluate_definition(defn: StrategyDefinition, session_spot: pd.DataFrame) ->
 
 __all__ = [
     "ALLOWED_STRIKE_OFFSETS",
+    "PHASE1_LOTS",
+    "PHASE1_MAX_TRADES_PER_DAY",
     "BoundStrategy",
     "CustomPythonStrategy",
     "RegistryConfig",
     "ResolvedRule",
     "StrategyDefinition",
     "build_strategy_instance",
+    "can_enter",
     "canonical_strategy_config",
     "evaluate_context",
     "evaluate_definition",
     "load_strategy_registry",
+    "optimization_parameters",
     "registered_rule_kinds",
     "resolve_rule",
     "strategy_fingerprint",
+    "to_rms_percent",
     "verify_causal_context_rule",
     "verify_causal_rule",
 ]

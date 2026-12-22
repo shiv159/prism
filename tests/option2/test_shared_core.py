@@ -291,6 +291,11 @@ strategies:
     risk:
       max_daily_loss: 2500
       max_trades_per_day: 2
+      option_sl_pct: 0.20
+      option_target_pct: 0.40
+      overall_sl_mtm: 2400
+      fee_reserve: 100
+      slippage_reserve: 0
   - id: ema_custom
     version: "2.0"
     kind: ema
@@ -308,7 +313,12 @@ strategies:
     square_off_cutoff: "14:50"
     risk:
       max_daily_loss: 3000
-      max_trades_per_day: 3
+      max_trades_per_day: 2
+      option_sl_pct: 0.20
+      option_target_pct: 0.40
+      overall_sl_mtm: 2400
+      fee_reserve: 100
+      slippage_reserve: 0
 """,
         encoding="utf-8",
     )
@@ -371,8 +381,139 @@ strategies:
 def test_strategy_yaml_requires_explicit_spot_reward_multiple(tmp_path, kind):
     path = tmp_path / "missing_rr.yaml"
     path.write_text(
-        f"mode_expected: sandbox\naccount: {{capital: 50000}}\nstrategies: [{{id: test, kind: {kind}}}]",
+        f"mode_expected: sandbox\naccount: {{capital: 50000}}\nstrategies: [{{id: test, kind: {kind}, "
+        "risk: {max_daily_loss: 5000, max_trades_per_day: 2, option_sl_pct: 0.20, "
+        "option_target_pct: 0.40, overall_sl_mtm: 2400, fee_reserve: 100, slippage_reserve: 0}}]",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match=r"parameters\.rr"):
         load_strategy_registry(path)
+
+
+def test_phase1_limits() -> None:
+    from prism.core.registry import can_enter, optimization_parameters, to_rms_percent
+
+    cfg = load_strategy_registry(REPO_ROOT / "config" / "strategies.yaml")
+    orb = next(s for s in cfg.strategies if s.id == "orb_nifty_1m")
+
+    # Defaults match Phase 1 spec.
+    assert orb.option_sl_pct == Decimal("0.20")
+    assert orb.option_target_pct == Decimal("0.40")
+    assert orb.overall_sl_mtm == Decimal("2400")
+    assert orb.max_trades_per_day == 2
+    assert orb.max_daily_loss == 5000.0
+    assert orb.fee_reserve == Decimal("100")
+    assert orb.slippage_reserve == Decimal("0")
+
+    # Budget check: need overall_sl_mtm + fee_reserve + slippage_reserve = 2500.
+    assert can_enter(Decimal("0"), 0, orb) is True
+    assert can_enter(Decimal("-2500"), 1, orb) is True
+    # Plan example: at -3100, remaining 1900 < 2500 -> reject second run.
+    assert can_enter(Decimal("-3100"), 1, orb) is False
+    # Max two starts across CE and PE (including unresolved attempts counted in starts).
+    assert can_enter(Decimal("0"), 2, orb) is False
+    # Profits cannot expand original budget.
+    high_reserve = StrategyDefinition(
+        id="orb_hi",
+        version="1.0",
+        kind="orb",
+        underlying="NIFTY",
+        parameters={"range_minutes": 15, "rr": 2.0},
+        overall_sl_mtm=Decimal("2400"),
+        fee_reserve=Decimal("100"),
+        slippage_reserve=Decimal("2600"),
+        max_daily_loss=5000.0,
+        max_trades_per_day=2,
+    )
+    assert can_enter(Decimal("10000"), 0, high_reserve) is False
+
+    # Increasing slippage reserve reduces allowed entries.
+    with_slip = StrategyDefinition(
+        id="orb_slip",
+        version="1.0",
+        kind="orb",
+        underlying="NIFTY",
+        parameters={"range_minutes": 15, "rr": 2.0},
+        overall_sl_mtm=Decimal("2400"),
+        fee_reserve=Decimal("100"),
+        slippage_reserve=Decimal("100"),
+        max_daily_loss=5000.0,
+        max_trades_per_day=2,
+    )
+    assert can_enter(Decimal("-2450"), 1, orb) is True
+    assert can_enter(Decimal("-2450"), 1, with_slip) is False
+
+    # Fraction-to-RMS-percentage conversion happens once at boundary.
+    assert to_rms_percent(orb.option_sl_pct) == Decimal("20")
+    assert to_rms_percent(orb.option_target_pct) == Decimal("40")
+
+    # Inactive Spot reward multiple excluded from premium-only optimization params.
+    assert "rr" not in optimization_parameters(orb, exit_mode="premium")
+    assert "rr" in optimization_parameters(orb, exit_mode="spot")
+
+
+def test_phase1_config(tmp_path: Path) -> None:
+    from prism.core.registry import canonical_strategy_config, strategy_fingerprint
+
+    base_risk = (
+        "max_daily_loss: 5000\n"
+        "      max_trades_per_day: 2\n"
+        "      option_sl_pct: 0.20\n"
+        "      option_target_pct: 0.40\n"
+        "      overall_sl_mtm: 2400\n"
+        "      fee_reserve: 100\n"
+        "      slippage_reserve: 0\n"
+    )
+
+    def write_cfg(name: str, *, risk_block: str = base_risk, extra_strat: str = "", mode: str = "sandbox", lots: int = 1, offset: int = 0) -> Path:
+        p = tmp_path / name
+        p.write_text(
+            f"mode_expected: {mode}\n"
+            "account:\n  capital: 50000\n"
+            "execution:\n  brokerage_per_order: 20\n  slippage_ticks: 2\n"
+            "strategies:\n"
+            "  - id: orb_p1\n"
+            "    version: '1.0'\n"
+            "    kind: orb\n"
+            "    underlying: NIFTY\n"
+            f"    lots: {lots}\n"
+            f"    strike_offset: {offset}\n"
+            "    parameters:\n      range_minutes: 15\n      rr: 2.0\n"
+            f"{extra_strat}"
+            + (f"    risk:\n      {risk_block}" if risk_block else ""),
+            encoding="utf-8",
+        )
+        return p
+
+    ok_cfg = load_strategy_registry(write_cfg("ok.yaml"))
+    ok_strat = ok_cfg.strategies[0]
+    res_cfg = load_strategy_registry(
+        write_cfg("res150.yaml", risk_block=base_risk.replace("slippage_reserve: 0", "slippage_reserve: 150"))
+    )
+    assert strategy_fingerprint(ok_strat, ok_cfg.execution) != strategy_fingerprint(
+        res_cfg.strategies[0], res_cfg.execution
+    )
+    assert "slippage_reserve" in canonical_strategy_config(ok_strat, ok_cfg.execution)
+    assert "option_sl_pct" in canonical_strategy_config(ok_strat, ok_cfg.execution)
+
+    # Reject: 3 starts, offsets outside +-2, missing risk values, invalid pct, multiple lots, live mode.
+    bad_cases = [
+        ("three_starts.yaml", dict(risk_block=base_risk.replace("max_trades_per_day: 2", "max_trades_per_day: 3"))),
+        ("offset_pos3.yaml", dict(offset=3)),
+        ("offset_neg3.yaml", dict(offset=-3)),
+        ("missing_risk_block.yaml", dict(risk_block="")),
+        ("missing_sl_pct.yaml", dict(risk_block=base_risk.replace("      option_sl_pct: 0.20\n", ""))),
+        ("missing_fee_res.yaml", dict(risk_block=base_risk.replace("      fee_reserve: 100\n", ""))),
+        ("missing_slip_res.yaml", dict(risk_block=base_risk.replace("      slippage_reserve: 0\n", ""))),
+        ("missing_overall.yaml", dict(risk_block=base_risk.replace("      overall_sl_mtm: 2400\n", ""))),
+        ("bad_sl_zero.yaml", dict(risk_block=base_risk.replace("option_sl_pct: 0.20", "option_sl_pct: 0"))),
+        ("bad_sl_one.yaml", dict(risk_block=base_risk.replace("option_sl_pct: 0.20", "option_sl_pct: 1.0"))),
+        ("bad_tgt_neg.yaml", dict(risk_block=base_risk.replace("option_target_pct: 0.40", "option_target_pct: -0.1"))),
+        ("bad_tgt_bool.yaml", dict(risk_block=base_risk.replace("option_target_pct: 0.40", "option_target_pct: true"))),
+        ("multi_lots.yaml", dict(lots=2)),
+        ("live_root.yaml", dict(mode="live")),
+        ("live_flag.yaml", dict(extra_strat="    live_enabled: true\n")),
+    ]
+    for fname, kwargs in bad_cases:
+        with pytest.raises(ValueError):
+            load_strategy_registry(write_cfg(fname, **kwargs))

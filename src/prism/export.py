@@ -236,6 +236,11 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
                     "risk": {
                         "max_daily_loss": float(defn.max_daily_loss),
                         "max_trades_per_day": int(defn.max_trades_per_day),
+                        "option_sl_pct": float(defn.option_sl_pct),
+                        "option_target_pct": float(defn.option_target_pct),
+                        "overall_sl_mtm": float(defn.overall_sl_mtm),
+                        "fee_reserve": float(defn.fee_reserve),
+                        "slippage_reserve": float(defn.slippage_reserve),
                     },
                 }
             ],

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, time
+from decimal import Decimal
 from hashlib import sha256
 import json
 from typing import Any, Literal
@@ -280,6 +281,8 @@ def evaluate_previous_day_breakout(
 def _normalize_value(val: Any) -> Any:
     if isinstance(val, bool):
         return val
+    if isinstance(val, Decimal):
+        return "0" if val == 0 else format(val.normalize(), "f")
     if isinstance(val, float):
         return format(val, ".12g")
     if isinstance(val, dict):
@@ -297,7 +300,7 @@ def canonical_strategy_config(defn: Any, execution: dict[str, Any] | None = None
         if k in ("brokerage_per_order", "slippage_ticks", "entry_until", "exit_at", "square_off_cutoff", "rest_timeout_seconds", "max_quote_age_seconds")
     }
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "id": defn.id,
         "version": str(defn.version),
         "kind": str(defn.kind),
@@ -317,6 +320,11 @@ def canonical_strategy_config(defn: Any, execution: dict[str, Any] | None = None
         "square_off_cutoff": str(defn.square_off_cutoff),
         "max_daily_loss": _normalize_value(float(defn.max_daily_loss)),
         "max_trades_per_day": int(defn.max_trades_per_day),
+        "option_sl_pct": _normalize_value(Decimal(str(getattr(defn, "option_sl_pct", "0.20")))),
+        "option_target_pct": _normalize_value(Decimal(str(getattr(defn, "option_target_pct", "0.40")))),
+        "overall_sl_mtm": _normalize_value(Decimal(str(getattr(defn, "overall_sl_mtm", "2400")))),
+        "fee_reserve": _normalize_value(Decimal(str(getattr(defn, "fee_reserve", "100")))),
+        "slippage_reserve": _normalize_value(Decimal(str(getattr(defn, "slippage_reserve", "0")))),
         "execution": _normalize_value(exec_clean),
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

@@ -43,7 +43,12 @@ strategies:
     square_off_cutoff: "15:10"
     risk:
       max_daily_loss: 5000
-      max_trades_per_day: 5
+      max_trades_per_day: 2
+      option_sl_pct: 0.20
+      option_target_pct: 0.40
+      overall_sl_mtm: 2400
+      fee_reserve: 100
+      slippage_reserve: 0
   - id: ema_nifty_1m
     version: "1.0"
     kind: ema
@@ -69,4 +74,9 @@ strategies:
     square_off_cutoff: "15:10"
     risk:
       max_daily_loss: 5000
-      max_trades_per_day: 10
+      max_trades_per_day: 2
+      option_sl_pct: 0.20
+      option_target_pct: 0.40
+      overall_sl_mtm: 2400
+      fee_reserve: 100
+      slippage_reserve: 0
