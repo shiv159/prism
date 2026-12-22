@@ -141,6 +141,7 @@ def run_spot_backtest(
         [strat],
         capital=float(capital),
         slippage_ticks=int(slippage_ticks),
+        exit_mode="spot",
     )
     real_only = [t for t in res.all_trades if not t["estimated"]]
     return BacktestSummary(

@@ -478,7 +478,164 @@ def write_run_artifacts(
     # coverage.json
     cov = {name: rep.data_quality for name, rep in report.strategies.items()}
     (out / "coverage.json").write_text(json.dumps(cov, indent=2, sort_keys=True, default=str), encoding="utf-8")
+
+    # run_manifest.json (code, YAML, lockfile, calendar/reference, input fingerprints, date range, fill assumptions)
+    run_manifest = _enrich_run_manifest(manifest, report)
+    (out / "run_manifest.json").write_text(
+        json.dumps(run_manifest, indent=2, sort_keys=True, default=str),
+        encoding="utf-8",
+    )
+
+    # Standalone report.html (no external assets)
+    (out / "report.html").write_text(
+        render_html_report(report, manifest=run_manifest, summaries=summaries),
+        encoding="utf-8",
+    )
     return out
+
+
+def _enrich_run_manifest(manifest: dict[str, Any], report: ComparisonReport) -> dict[str, Any]:
+    from hashlib import sha256
+    from pathlib import Path
+    from prism.core.context import source_revision_and_hashes
+    from prism.core.reference import reference
+
+    enriched = dict(manifest)
+    if "code_fingerprint" not in enriched:
+        src_meta = source_revision_and_hashes()
+        enriched.setdefault("git_revision", src_meta["git_revision"])
+        enriched.setdefault("code_fingerprint", src_meta["code_fingerprint"])
+    if "lockfile_sha256" not in enriched:
+        lock_path = Path(__file__).resolve().parents[3] / "uv.lock"
+        if lock_path.is_file():
+            enriched["lockfile_sha256"] = sha256(lock_path.read_bytes()).hexdigest()
+        else:
+            enriched["lockfile_sha256"] = None
+    if "reference_version" not in enriched:
+        try:
+            enriched["reference_version"] = reference.default_tables().version
+        except Exception:
+            enriched["reference_version"] = "unknown"
+    enriched.setdefault("calendar_version", enriched.get("reference_version", "unknown"))
+    enriched.setdefault("input_fingerprints", {})
+    if "date_range" not in enriched:
+        dates = sorted({d for rep in report.strategies.values() for d in (rep.metadata.get("dates") or ())})
+        enriched["date_range"] = {"start": dates[0], "end": dates[-1]} if dates else None
+    enriched.setdefault(
+        "fill_assumptions",
+        {
+            "exit_mode": enriched.get("exit_mode", "premium"),
+            "fill_priority": enriched.get("fill_priority", "stop_first"),
+            "slippage_ticks": enriched.get("slippage_ticks", 2),
+        },
+    )
+    enriched.setdefault("live_enabled", False)
+    return enriched
+
+
+def _svg_polyline(values: list[float], *, width: int = 640, height: int = 120, color: str = "#2563eb") -> str:
+    if len(values) < 2:
+        return "<svg width='640' height='40'></svg>"
+    lo = min(values)
+    hi = max(values)
+    span = (hi - lo) if hi > lo else 1.0
+    pts = []
+    n = len(values) - 1
+    for i, val in enumerate(values):
+        x = 8.0 + (width - 16.0) * (i / n)
+        y = (height - 8.0) - (height - 16.0) * ((val - lo) / span)
+        pts.append(f"{x:.1f},{y:.1f}")
+    return (
+        f"<svg viewBox='0 0 {width} {height}' width='{width}' height='{height}' "
+        "style='border:1px solid #d1d5db;background:#fff;max-width:100%'>"
+        f"<polyline fill='none' stroke='{color}' stroke-width='2' points='{' '.join(pts)}'/></svg>"
+    )
+
+
+def render_html_report(
+    report: ComparisonReport,
+    *,
+    manifest: dict[str, Any] | None = None,
+    summaries: dict[str, PortfolioSummary] | None = None,
+) -> str:
+    """Render standalone offline HTML report with equity, drawdown, monthly, expectancy, costs, exits, incomplete, and ambiguity."""
+    import html
+
+    parts = [
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
+        "<title>Prism Backtest Report</title>",
+        "<style>body{font-family:system-ui,sans-serif;margin:24px;color:#111827;background:#f9fafb}"
+        "table{border-collapse:collapse;width:100%;margin:12px 0;background:#fff}"
+        "th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;font-size:13px}"
+        "th:first-child,td:first-child{text-align:left}"
+        "h1,h2,h3{margin-top:20px}.meta{font-size:12px;color:#4b5563}</style></head><body>",
+        "<h1>Prism Backtest Report (Live Disabled)</h1>",
+    ]
+    if manifest:
+        parts.append(
+            f"<p class='meta'>run_id={html.escape(str(manifest.get('run_id', '')))} | "
+            f"code={html.escape(str(manifest.get('code_fingerprint', ''))[:12])} | "
+            f"exit_mode={html.escape(str((manifest.get('fill_assumptions') or {}).get('exit_mode', 'premium')))} | "
+            f"fill_priority={html.escape(str((manifest.get('fill_assumptions') or {}).get('fill_priority', 'stop_first')))}</p>"
+        )
+
+    parts.append(
+        "<table><thead><tr><th>Strategy</th><th>Status</th><th>Trades</th><th>Gross</th>"
+        "<th>Costs</th><th>Slippage</th><th>Net</th><th>Net Expectancy</th>"
+        "<th>Max Drawdown</th><th>Incomplete Trades</th><th>Ambiguity Count</th></tr></thead><tbody>"
+    )
+    for name in sorted(report.strategies):
+        rep = report.strategies[name]
+        p = rep.performance
+        r = rep.risk
+        dq = rep.data_quality
+        exp = p.get("net_expectancy")
+        exp_txt = "n/a" if exp is None else f"{float(exp):.2f}"
+        parts.append(
+            f"<tr><td>{html.escape(name)}</td><td>{html.escape(rep.decision_status)}</td>"
+            f"<td>{int(p.get('trade_count', 0))}</td>"
+            f"<td>{float(p.get('gross_pnl', 0.0)):.2f}</td>"
+            f"<td>{float(p.get('total_charges', 0.0)):.2f}</td>"
+            f"<td>{float(p.get('slippage_embedded', 0.0)):.2f}</td>"
+            f"<td>{float(p.get('net_pnl', 0.0)):.2f}</td>"
+            f"<td>{exp_txt}</td>"
+            f"<td>{float(r.get('max_drawdown_rupees', 0.0)):.2f}</td>"
+            f"<td>{int(dq.get('unresolved_positions', 0))}</td>"
+            f"<td>{int(dq.get('ambiguity_count', 0))}</td></tr>"
+        )
+    parts.append("</tbody></table>")
+
+    for name in sorted(report.strategies):
+        rep = report.strategies[name]
+        parts.append(f"<h2>{html.escape(name)}</h2>")
+        summ = (summaries or {}).get(name)
+        if summ and summ.equity_curve:
+            eq_vals = [float(v) for _, v in summ.equity_curve]
+            peak = float(summ.opening_wealth)
+            dd_vals = []
+            for v in eq_vals:
+                peak = max(peak, v)
+                dd_vals.append(peak - v)
+            parts.append(f"<h3>Equity Curve</h3>{_svg_polyline(eq_vals, color='#2563eb')}")
+            parts.append(f"<h3>Drawdown Curve</h3>{_svg_polyline(dd_vals, color='#dc2626')}")
+
+        monthly = rep.risk.get("monthly_returns") or {}
+        parts.append("<h3>Monthly Returns</h3><table><thead><tr><th>Month</th><th>Net PnL</th></tr></thead><tbody>")
+        for mkey in sorted(monthly):
+            parts.append(f"<tr><td>{html.escape(str(mkey))}</td><td>{float(monthly[mkey]):.2f}</td></tr>")
+        parts.append("</tbody></table>")
+
+        exit_counts: dict[str, int] = {}
+        for tr in rep.trades:
+            reason = str(tr.get("exit_reason", "unknown"))
+            exit_counts[reason] = exit_counts.get(reason, 0) + 1
+        parts.append("<h3>Exit Reasons</h3><table><thead><tr><th>Reason</th><th>Count</th></tr></thead><tbody>")
+        for reason in sorted(exit_counts):
+            parts.append(f"<tr><td>{html.escape(reason)}</td><td>{exit_counts[reason]}</td></tr>")
+        parts.append("</tbody></table>")
+
+    parts.append("</body></html>")
+    return "\n".join(parts)
 
 
 def format_comparison_table(payload: dict[str, Any]) -> str:

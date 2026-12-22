@@ -253,8 +253,8 @@ def test_rejected_profit_cannot_win() -> None:
     strat_breach = OrbStrategy("breacher", "NIFTY", "2026-03-10", exit_at="09:39", max_daily_loss=1000.0)
     strat_clean = OrbStrategy("clean", "NIFTY", "2026-03-10", exit_at="09:39", max_daily_loss=5000.0)
 
-    r_breach = run_portfolio_backtest(spot, opts_breach, [strat_breach], capital=50000.0, slippage_ticks=0)
-    r_clean = run_portfolio_backtest(spot, opts_clean, [strat_clean], capital=50000.0, slippage_ticks=0)
+    r_breach = run_portfolio_backtest(spot, opts_breach, [strat_breach], capital=50000.0, slippage_ticks=0, exit_mode="spot")
+    r_clean = run_portfolio_backtest(spot, opts_clean, [strat_clean], capital=50000.0, slippage_ticks=0, exit_mode="spot")
     assert r_breach.net_pnl > r_clean.net_pnl
 
     from prism.core.registry import StrategyDefinition

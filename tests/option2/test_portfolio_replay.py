@@ -175,7 +175,7 @@ def test_dated_lot_and_tick_from_option_rows() -> None:
     opts["lot_size"] = 50
     opts["tick_size"] = 0.10
     orb = OrbStrategy(name="orb_dated", underlying="NIFTY", expiry="2026-03-10", lot_size=65)
-    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=2)
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=2, exit_mode="spot")
     assert len(res.all_trades) == 1
     t = res.all_trades[0]
     assert t["qty"] == 50
@@ -209,3 +209,230 @@ def test_missing_mark_emits_unknown_equity_and_fee_reservation_enforced() -> Non
     res_tight = run_portfolio_backtest(spot, opts, [orb], capital=6500.0, slippage_ticks=0)
     assert res_tight.all_trades == []
     assert any(r["reason"] == "insufficient_capital" and r.get("estimated_fees", 0) > 0 for r in res_tight.rejected_signals)
+
+
+def _session_at(day_str: str, start_hm: tuple[int, int], count: int, closes: list[float] | None = None) -> pd.DataFrame:
+    y, m, d = map(int, day_str.split("-"))
+    base = int(datetime(y, m, d, start_hm[0], start_hm[1], tzinfo=IST).timestamp())
+    vals = closes if closes is not None else [25000.0] * count
+    rows = []
+    prev = vals[0]
+    for i, c in enumerate(vals):
+        rows.append(
+            {
+                "ts": base + i * 60,
+                "open": prev,
+                "high": max(prev, c) + 2.0,
+                "low": min(prev, c) - 2.0,
+                "close": c,
+                "volume": 100.0,
+            }
+        )
+        prev = c
+    return pd.DataFrame(rows)
+
+
+def _flat_opts(spot_df: pd.DataFrame, strike: float, side: str, *, ohlc=(100.0, 102.0, 98.0, 100.0), expiry: str = "2026-03-10") -> pd.DataFrame:
+    o, h, l, c = ohlc
+    return pd.DataFrame(
+        [
+            {
+                "ts": int(r["ts"]),
+                "underlying": "NIFTY",
+                "expiry": expiry,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": 100.0,
+                "strike": float(strike),
+                "opt_type": side,
+                "fill_source": "REAL",
+                "estimated": False,
+            }
+            for _, r in spot_df.iterrows()
+        ]
+    )
+
+
+def test_premium_exit_order() -> None:
+    # Spot crashes on bar 17 (would trigger Spot exit), but option stays flat until target 140 on bar 19.
+    closes = [25000.0] * 15 + [25020.0, 25020.0, 25020.0, 25020.0, 25020.0]
+    spot = _session("2026-03-09", closes)
+    spot.loc[17, "low"] = 24950.0  # Spot stop violated!
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 105.0, 95.0, 100.0))
+    opts.loc[19, ["open", "high", "low", "close"]] = [105.0, 142.0, 102.0, 138.0]
+
+    orb = OrbStrategy(name="orb_prem", underlying="NIFTY", expiry="2026-03-10", exit_at="15:05")
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res.all_trades) == 1
+    t = res.all_trades[0]
+    assert t["exit_reason"] == "premium_target"
+    assert t["entry_price"] == pytest.approx(100.0)
+    assert t["exit_price"] == pytest.approx(140.0)
+    assert t["gross_pnl"] == pytest.approx(2600.0)
+
+    # Same data in spot mode exits on bar 17 Spot stop instead!
+    res_spot = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="spot")
+    assert len(res_spot.all_trades) == 1
+    assert res_spot.all_trades[0]["exit_reason"] == "stop"
+
+    # Dual mode exits on whichever comes first (bar 17 Spot stop -> bar 18 open).
+    res_dual = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="dual")
+    assert len(res_dual.all_trades) == 1
+    assert res_dual.all_trades[0]["exit_ts"] == int(spot.iloc[18]["ts"])
+
+
+def test_gap_fill() -> None:
+    closes = [25000.0] * 15 + [25020.0] * 6
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    # Bar 17 opens BELOW stop 80 at 72 (and swings to 85/70) -> fill at gap open 72!
+    opts.loc[17, ["open", "high", "low", "close"]] = [72.0, 85.0, 70.0, 75.0]
+    orb = OrbStrategy(name="orb_gap_dn", underlying="NIFTY", expiry="2026-03-10", exit_at="15:05")
+    res_dn = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res_dn.all_trades) == 1
+    assert res_dn.all_trades[0]["exit_reason"] == "premium_stop"
+    assert res_dn.all_trades[0]["exit_price"] == pytest.approx(72.0)
+    assert res_dn.all_trades[0]["gross_pnl"] == pytest.approx(-1820.0)
+
+    # Bar 17 opens ABOVE target 140 at 148 (and also drops to 75) -> opening gap wins FIRST!
+    opts_up = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    opts_up.loc[17, ["open", "high", "low", "close"]] = [148.0, 150.0, 75.0, 90.0]
+    res_up = run_portfolio_backtest(spot, opts_up, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res_up.all_trades) == 1
+    assert res_up.all_trades[0]["exit_reason"] == "premium_target"
+    assert res_up.all_trades[0]["exit_price"] == pytest.approx(148.0)
+    assert res_up.all_trades[0]["gross_pnl"] == pytest.approx(3120.0)
+
+
+def test_mtm_first() -> None:
+    from decimal import Decimal
+
+    closes = [25000.0] * 15 + [25020.0] * 6
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    # With option_sl_pct=0.50 (pct stop=50) and overall_sl_mtm=2400 on 65 units:
+    # MTM stop = 100 - 2400/65 = 63.0769... -> higher than 50, so MTM triggers FIRST!
+    opts.loc[17, ["open", "high", "low", "close"]] = [90.0, 92.0, 62.0, 65.0]
+    orb = OrbStrategy(
+        name="orb_mtm",
+        underlying="NIFTY",
+        expiry="2026-03-10",
+        exit_at="15:05",
+        option_sl_pct=Decimal("0.50"),
+        option_target_pct=Decimal("0.40"),
+        overall_sl_mtm=Decimal("2400"),
+    )
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res.all_trades) == 1
+    t = res.all_trades[0]
+    assert t["exit_reason"] == "overall_sl_mtm"
+    assert t["exit_price"] == pytest.approx(100.0 - 2400.0 / 65.0, abs=0.05)
+
+
+def test_1505_boundary() -> None:
+    # Build bars from 09:15..15:09 so 15:05 cutoff is exercised directly.
+    closes = [25000.0] * 15 + [25020.0] * (355 - 15)
+    spot = _session_at("2026-03-09", (9, 15), 355, closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 105.0, 95.0, 100.0))
+    idx_1505 = 350  # 09:15 + 350m = 15:05
+    # High/low inside 15:05 would hit target/stop if improperly used!
+    opts.loc[idx_1505, ["open", "high", "low", "close"]] = [108.0, 145.0, 75.0, 120.0]
+
+    orb = OrbStrategy(name="orb_1505", underlying="NIFTY", expiry="2026-03-10", exit_at="15:05")
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res.all_trades) == 1
+    t = res.all_trades[0]
+    assert t["exit_reason"] == "scheduled"
+    assert t["exit_ts"] == int(spot.iloc[idx_1505]["ts"])
+    assert t["exit_price"] == pytest.approx(108.0)
+
+    # Missing 15:05 bar uses 15:06 open and flags delayed exit.
+    opts_delay = opts.drop(index=idx_1505).reset_index(drop=True)
+    opts_delay.loc[idx_1505, ["open", "high", "low", "close"]] = [104.0, 145.0, 75.0, 110.0]  # 15:06
+    res_d = run_portfolio_backtest(spot, opts_delay, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res_d.all_trades) == 1
+    assert res_d.all_trades[0]["exit_reason"] == "scheduled"
+    assert res_d.all_trades[0]["exit_ts"] == int(spot.iloc[idx_1505 + 1]["ts"])
+    assert res_d.all_trades[0]["exit_price"] == pytest.approx(104.0)
+    assert res_d.all_trades[0]["delayed_bars"] >= 1
+    assert res_d.data_quality["delayed_exits"] >= 1
+
+
+def test_ambiguous_bar() -> None:
+    # Plan worked example: entry 100, qty 65, bar opens 100 with high 145 and low 75.
+    # Stop-first gives -1300 gross; target-first gives +2600 gross.
+    closes = [25000.0] * 15 + [25020.0] * 6
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    opts.loc[17, ["open", "high", "low", "close"]] = [100.0, 145.0, 75.0, 110.0]
+    orb = OrbStrategy(name="orb_amb", underlying="NIFTY", expiry="2026-03-10", exit_at="15:05")
+
+    res_sl = run_portfolio_backtest(
+        spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium", fill_priority="stop_first"
+    )
+    assert len(res_sl.all_trades) == 1
+    assert res_sl.all_trades[0]["exit_reason"] == "premium_stop"
+    assert res_sl.all_trades[0]["gross_pnl"] == pytest.approx(-1300.0)
+    assert res_sl.data_quality["ambiguity_count"] == 1
+
+    res_tp = run_portfolio_backtest(
+        spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium", fill_priority="target_first"
+    )
+    assert len(res_tp.all_trades) == 1
+    assert res_tp.all_trades[0]["exit_reason"] == "premium_target"
+    assert res_tp.all_trades[0]["gross_pnl"] == pytest.approx(2600.0)
+    assert res_tp.data_quality["ambiguity_count"] == 1
+
+
+def test_premium_replay_artifacts_include_html_and_run_manifest(tmp_path: Path) -> None:
+    from prism.backtest.reporting import build_comparison_report, write_run_artifacts
+
+    closes = [25000.0] * 15 + [25020.0] * 6
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    opts.loc[17, ["open", "high", "low", "close"]] = [100.0, 145.0, 75.0, 110.0]
+    orb = OrbStrategy(name="orb_rep", underlying="NIFTY", expiry="2026-03-10", exit_at="15:05")
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    cmp = build_comparison_report({"orb_rep": res}, expected_sessions=1, min_trades_for_decision=1)
+    run_dir = tmp_path / "run_html"
+    write_run_artifacts(
+        run_dir,
+        cmp,
+        manifest={"schema_version": 2, "run_id": "run_html", "exit_mode": "premium", "fill_priority": "stop_first"},
+        summaries={"orb_rep": res},
+    )
+    html_file = run_dir / "report.html"
+    manifest_file = run_dir / "run_manifest.json"
+    assert html_file.is_file()
+    assert manifest_file.is_file()
+    html_text = html_file.read_text(encoding="utf-8")
+    for expected in ("Equity", "Drawdown", "Monthly", "Expectancy", "Costs", "Exit", "Incomplete", "Ambiguity"):
+        assert expected.lower() in html_text.lower()
+
+
+def test_replay_uses_can_enter_budget() -> None:
+    from decimal import Decimal
+
+    # Trade 1 enters at 100 and gaps down to 50 -> realized loss ~ -3250 - charges (< -3100).
+    # Signal 2 fires after Trade 1 closes; remaining budget < 2500 -> rejected by can_enter!
+    closes = [25000.0] * 15 + [25020.0, 25020.0, 25020.0, 24999.0, 25020.0, 25020.0, 25020.0]
+    spot = _session("2026-03-09", closes)
+    opts = _flat_opts(spot, 25000.0, "CE", ohlc=(100.0, 102.0, 98.0, 100.0))
+    opts.loc[17, ["open", "high", "low", "close"]] = [50.0, 52.0, 48.0, 50.0]
+    orb = OrbStrategy(
+        name="orb_budget",
+        underlying="NIFTY",
+        expiry="2026-03-10",
+        exit_at="15:05",
+        max_daily_loss=5000.0,
+        max_trades_per_day=2,
+        overall_sl_mtm=Decimal("2400"),
+        fee_reserve=Decimal("100"),
+        slippage_reserve=Decimal("0"),
+    )
+    res = run_portfolio_backtest(spot, opts, [orb], capital=50000.0, slippage_ticks=0, exit_mode="premium")
+    assert len(res.all_trades) == 1
+    assert res.all_trades[0]["net_pnl"] < -3100.0
+    assert any(r["reason"] == "daily_budget_exhausted" for r in res.rejected_signals)

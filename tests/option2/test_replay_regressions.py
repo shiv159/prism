@@ -76,7 +76,7 @@ def test_controlled_orb_trade_parity_across_standalone_portfolio_and_native() ->
     orb = OrbStrategy("Orb", "NIFTY", "2026-03-10")
 
     standalone = run_spot_backtest(spot, opts, capital=10000, slippage_ticks=0)
-    portfolio = run_portfolio_backtest(spot, opts, [orb], capital=10000, slippage_ticks=0)
+    portfolio = run_portfolio_backtest(spot, opts, [orb], capital=10000, slippage_ticks=0, exit_mode="spot")
     native, _ = native_run(s, p, {ATM: p})
 
     nt = native.trades.iloc[0]
@@ -94,7 +94,7 @@ def test_controlled_orb_trade_parity_across_standalone_portfolio_and_native() ->
         assert t["net_pnl"] == pytest.approx(float(nt.net_pnl_rupees), abs=0.02)
 
     # Same 09:31 entry / 09:32 exit with 2 adverse ₹0.05 ticks per side: 110.10 -> 104.90 = -338.00 gross.
-    slipped = run_portfolio_backtest(spot, opts, [orb], capital=10000, slippage_ticks=2)
+    slipped = run_portfolio_backtest(spot, opts, [orb], capital=10000, slippage_ticks=2, exit_mode="spot")
     assert len(slipped.all_trades) == 1
     st = slipped.all_trades[0]
     assert st["entry_price"] == pytest.approx(110.10)
@@ -165,7 +165,7 @@ def test_exit_waits_for_next_real_open_and_tracks_delayed_exit() -> None:
     spot = _epoch(s)
     opts = _epoch(p).assign(underlying="NIFTY", expiry="2026-03-10", strike=25000, opt_type="CE")
     # Drop exit bar 17 (09:32 open) -> must delay to bar 18 (09:33 open, price=110)!
-    r = run_portfolio_backtest(spot, opts.drop(index=17), [OrbStrategy("Orb", "NIFTY", "2026-03-10")], capital=10000, slippage_ticks=0)
+    r = run_portfolio_backtest(spot, opts.drop(index=17), [OrbStrategy("Orb", "NIFTY", "2026-03-10")], capital=10000, slippage_ticks=0, exit_mode="spot")
     assert len(r.all_trades) == 1
     assert r.all_trades[0]["exit_ts"] == int(s.index[18].timestamp())
     assert r.all_trades[0]["exit_price"] == 110.0
@@ -174,7 +174,7 @@ def test_exit_waits_for_next_real_open_and_tracks_delayed_exit() -> None:
     # Replace exit bar 17 with B76_SYNTH -> must NOT fill on synthetic bar; delays to bar 18!
     synth_opts = opts.copy()
     synth_opts.loc[17, ["fill_source", "estimated"]] = ["B76_SYNTH", True]
-    r_synth = run_portfolio_backtest(spot, synth_opts, [OrbStrategy("Orb", "NIFTY", "2026-03-10")], capital=10000, slippage_ticks=0)
+    r_synth = run_portfolio_backtest(spot, synth_opts, [OrbStrategy("Orb", "NIFTY", "2026-03-10")], capital=10000, slippage_ticks=0, exit_mode="spot")
     assert len(r_synth.all_trades) == 1
     assert r_synth.all_trades[0]["exit_ts"] == int(s.index[18].timestamp())
     assert r_synth.data_quality["synthetic_exclusions"] >= 1
@@ -211,7 +211,7 @@ def test_configured_limits_cost_and_incomplete_ranking(limits):
     spot.loc[20, "low"] = 24990
     strategy = OrbStrategy("orb", "NIFTY", "2026-03-10", brokerage_per_order=0, **limits)
     def replay(data):
-        return run_portfolio_backtest(spot, data, [strategy], capital=50000, slippage_ticks=0)
+        return run_portfolio_backtest(spot, data, [strategy], capital=50000, slippage_ticks=0, exit_mode="spot")
     result = replay(options)
     assert len(result.all_trades) == 1
     assert result.all_trades[0]["brokerage"] == 0

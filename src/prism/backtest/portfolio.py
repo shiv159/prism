@@ -43,6 +43,7 @@ from prism.core.decisions import (
 )
 from prism.core.ema import evaluate_ema_crossover
 from prism.core.orb import evaluate_orb
+from prism.core.registry import StrategyDefinition, can_enter
 
 _TICK_SIZE = 0.05
 
@@ -76,9 +77,14 @@ class OrbStrategy:
     step: int = 50
     strike_offset: int = 0
     version: str = "1.0"
-    max_daily_loss: float = float("inf")
-    max_trades_per_day: int = 1000000
+    max_daily_loss: float = 5000.0
+    max_trades_per_day: int = 2
     brokerage_per_order: float = 20
+    option_sl_pct: Decimal = Decimal("0.20")
+    option_target_pct: Decimal = Decimal("0.40")
+    overall_sl_mtm: Decimal = Decimal("2400")
+    fee_reserve: Decimal = Decimal("100")
+    slippage_reserve: Decimal = Decimal("0")
 
     def evaluate_session(self, session_spot: pd.DataFrame) -> list[SpotSignal]:
         return evaluate_orb(
@@ -112,9 +118,14 @@ class EmaBreakoutStrategy:
     step: int = 50
     strike_offset: int = 0
     version: str = "1.0"
-    max_daily_loss: float = float("inf")
-    max_trades_per_day: int = 1000000
+    max_daily_loss: float = 5000.0
+    max_trades_per_day: int = 2
     brokerage_per_order: float = 20
+    option_sl_pct: Decimal = Decimal("0.20")
+    option_target_pct: Decimal = Decimal("0.40")
+    overall_sl_mtm: Decimal = Decimal("2400")
+    fee_reserve: Decimal = Decimal("100")
+    slippage_reserve: Decimal = Decimal("0")
 
     def evaluate_session(self, session_spot: pd.DataFrame) -> list[SpotSignal]:
         return evaluate_ema_crossover(
@@ -202,6 +213,77 @@ def _strategy_decision_id(s: StrategySpec, day_iso: str, bar_ts: int, direction:
     )
 
 
+def _as_strategy_def(s: StrategySpec) -> StrategyDefinition:
+    if hasattr(s, "resolved") and hasattr(s.resolved, "definition"):
+        return s.resolved.definition
+    return StrategyDefinition(
+        id=str(s.name),
+        version=str(getattr(s, "version", "1.0")),
+        kind="orb",
+        underlying=str(s.underlying),
+        lots=int(s.lots),
+        lot_size=int(s.lot_size),
+        exit_at=str(s.exit_at),
+        square_off_cutoff=str(s.square_off_cutoff),
+        max_daily_loss=float(getattr(s, "max_daily_loss", 5000.0)),
+        max_trades_per_day=int(getattr(s, "max_trades_per_day", 2)),
+        option_sl_pct=Decimal(str(getattr(s, "option_sl_pct", "0.20"))),
+        option_target_pct=Decimal(str(getattr(s, "option_target_pct", "0.40"))),
+        overall_sl_mtm=Decimal(str(getattr(s, "overall_sl_mtm", "2400"))),
+        fee_reserve=Decimal(str(getattr(s, "fee_reserve", "100"))),
+        slippage_reserve=Decimal(str(getattr(s, "slippage_reserve", "0"))),
+    )
+
+
+def _eval_premium_exit(
+    pos: dict,
+    obar: dict,
+    strategy: StrategySpec,
+    *,
+    bar_ts: int,
+    fill_priority: Literal["stop_first", "target_first"],
+) -> tuple[str, Decimal, bool] | None:
+    """Evaluate gap-first then intrabar premium SL / overall MTM SL / target exits."""
+    entry_px = Decimal(str(pos["entry_price"]))
+    qty = Decimal(str(pos["qty"]))
+    sl_pct = Decimal(str(getattr(strategy, "option_sl_pct", "0.20")))
+    tgt_pct = Decimal(str(getattr(strategy, "option_target_pct", "0.40")))
+    mtm_cap = Decimal(str(getattr(strategy, "overall_sl_mtm", "2400")))
+
+    pct_stop = entry_px * (Decimal("1") - sl_pct)
+    mtm_stop = entry_px - (mtm_cap / qty)
+    if mtm_stop > pct_stop:
+        stop_px = mtm_stop
+        stop_reason = "overall_sl_mtm"
+    else:
+        stop_px = pct_stop
+        stop_reason = "premium_stop"
+    target_px = entry_px * (Decimal("1") + tgt_pct)
+
+    bar_o = Decimal(str(obar["open"]))
+    bar_h = Decimal(str(obar["high"]))
+    bar_l = Decimal(str(obar["low"]))
+
+    # Opening gaps processed strictly BEFORE intrabar touches (skip on entry bar itself).
+    if bar_ts > int(pos["entry_ts"]):
+        if bar_o <= stop_px:
+            return stop_reason, bar_o, False
+        if bar_o >= target_px:
+            return "premium_target", bar_o, False
+
+    hit_stop = bar_l <= stop_px
+    hit_target = bar_h >= target_px
+    if hit_stop and hit_target:
+        if fill_priority == "target_first":
+            return "premium_target", target_px, True
+        return stop_reason, stop_px, True
+    if hit_stop:
+        return stop_reason, stop_px, False
+    if hit_target:
+        return "premium_target", target_px, False
+    return None
+
+
 def run_portfolio_backtest(
     spot_1m: pd.DataFrame,
     options_1m: pd.DataFrame,
@@ -214,6 +296,8 @@ def run_portfolio_backtest(
     initial_peak: float | None = None,
     prior_spot_history: pd.DataFrame | None = None,
     session_terms: dict[str, tuple[str, int]] | None = None,
+    exit_mode: Literal["premium", "spot", "dual"] = "premium",
+    fill_priority: Literal["stop_first", "target_first"] = "stop_first",
 ) -> PortfolioSummary:
     """Replay one or more strategies across IST sessions with causal next-open fills."""
     from prism.backtest.runner import _trades_to_metrics_frame, metrics
@@ -222,6 +306,10 @@ def run_portfolio_backtest(
         raise ValueError("capital must be positive")
     if not strategies:
         raise ValueError("Provide at least one strategy")
+    if exit_mode not in ("premium", "spot", "dual"):
+        raise ValueError(f"Unsupported exit_mode: {exit_mode!r}")
+    if fill_priority not in ("stop_first", "target_first"):
+        raise ValueError(f"Unsupported fill_priority: {fill_priority!r}")
     names = [s.name for s in strategies]
     if len(names) != len(set(names)):
         raise ValueError("Strategy names must be unique within a portfolio")
@@ -255,6 +343,7 @@ def run_portfolio_backtest(
     zero_volume_skipped = 0
     synthetic_exclusions = 0
     missing_marks = 0
+    ambiguity_count = 0
 
     if spot_1m.empty:
         dq = {
@@ -267,6 +356,7 @@ def run_portfolio_backtest(
             "delayed_exits": 0,
             "zero_volume_skipped": 0,
             "synthetic_exclusions": 0,
+            "ambiguity_count": 0,
             "unresolved_count": 0,
             "real_closed_coverage_pct": None,
             "entry_coverage_pct": None,
@@ -373,6 +463,13 @@ def run_portfolio_backtest(
                     if reason in ("missing_entry_minute", "expired_contract"):
                         gaps += 1
                     continue
+                if exit_mode == "premium":
+                    cfg_def = _as_strategy_def(s)
+                    if not can_enter(Decimal(str(round(realized[s.name], 2))), counts[s.name], cfg_def):
+                        rejected_signals.append(
+                            dict(strategy=s.name, reason="daily_budget_exhausted", decision_ts=sig.ts)
+                        )
+                        continue
                 if not is_entry_window_open(ts, entry_untils[s.name]):
                     decisions.append(
                         {
@@ -553,6 +650,8 @@ def run_portfolio_backtest(
                 pos = open_pos[s.name]
                 if pos is None or carried_unresolved[s.name]:
                     continue
+                if pos["pending_exit"] is None and ts > int(pos["entry_ts"]) and ts_to_ist_time(ts) >= exit_times[s.name]:
+                    pos["pending_exit"] = ExitTrigger(reason="scheduled", signal_bar_ts=ts - MINUTE_SECONDS, earliest_fill_ts=ts)
                 trig: ExitTrigger | None = pos["pending_exit"]
                 if ts_to_ist_time(ts) > validate_cutoffs(s.exit_at, s.square_off_cutoff)[1]:
                     continue
@@ -619,6 +718,7 @@ def run_portfolio_backtest(
                     "net_pnl": net,
                     "exit_reason": trig.reason,
                     "delayed_bars": pos["delayed_bars"],
+                    "ambiguous": False,
                     "entry_source": "REAL",
                     "exit_source": "REAL",
                     "estimated": False,
@@ -658,6 +758,98 @@ def run_portfolio_backtest(
                 if option_bar_error(obar_now) is None and obar_now is not None:
                     pos["last_mark"] = float(obar_now["close"])
                     pos["mark_missing"] = False
+                    if exit_mode in ("premium", "dual"):
+                        prem_hit = _eval_premium_exit(
+                            pos,
+                            obar_now,
+                            s,
+                            bar_ts=ts,
+                            fill_priority=fill_priority,
+                        )
+                        if prem_hit is not None:
+                            prem_reason, raw_fill_dec, is_ambiguous = prem_hit
+                            if is_ambiguous:
+                                ambiguity_count += 1
+                            pos_tick = float(pos.get("tick_size", _TICK_SIZE))
+                            raw_exit = float(raw_fill_dec)
+                            exit_price = max(pos_tick, raw_exit - float(slippage_ticks) * pos_tick)
+                            qty = pos["qty"]
+                            cost_info = option_round_trip_cost_breakdown(
+                                pos["entry_price"],
+                                exit_price,
+                                qty,
+                                trade_date=day_iso,
+                                brokerage=strategy_brokerage(s),
+                            )
+                            cost = round(cost_info["total"], 2)
+                            gross = round((exit_price - pos["entry_price"]) * qty, 2)
+                            net = round(gross - cost, 2)
+                            slippage_rupees = round(
+                                ((pos["entry_price"] - pos["raw_entry_open"]) + (raw_exit - exit_price)) * qty,
+                                2,
+                            )
+                            realized[s.name] += net
+                            free_cash += pos["reserved_cash"] + net
+                            day_gross += gross
+                            day_charges += cost
+                            day_net += net
+                            day_trades += 1
+                            day_trade_tuples.append((pos["entry_price"], exit_price, qty))
+                            trade = {
+                                "run_id": run_id,
+                                "decision_id": pos.get("decision_id", ""),
+                                "order_link": pos.get("order_link", ""),
+                                "strategy": s.name,
+                                "strategy_version": _strategy_version(s),
+                                "session_date": day_iso,
+                                "underlying": s.underlying.upper(),
+                                "expiry": s.expiry,
+                                "decision_ts": pos["decision_ts"],
+                                "entry_ts": pos["entry_ts"],
+                                "exit_signal_ts": ts,
+                                "exit_ts": ts,
+                                "strike": sig.strike,
+                                "opt_type": sig.side,
+                                "qty": qty,
+                                "entry_price": round(pos["entry_price"], 4),
+                                "exit_price": round(exit_price, 4),
+                                "gross_pnl": gross,
+                                "brokerage": round(cost_info["brokerage"], 2),
+                                "statutory_charges": round(cost_info["statutory_charges"], 2),
+                                "cost": cost,
+                                "slippage_embedded": slippage_rupees,
+                                "net_pnl": net,
+                                "exit_reason": prem_reason,
+                                "delayed_bars": pos["delayed_bars"],
+                                "ambiguous": is_ambiguous,
+                                "entry_source": "REAL",
+                                "exit_source": "REAL",
+                                "estimated": False,
+                            }
+                            all_trades.append(trade)
+                            trades_by_strategy[s.name].append(trade)
+                            decisions.append(
+                                {
+                                    "run_id": run_id,
+                                    "decision_id": pos.get("decision_id", ""),
+                                    "order_link": f"{pos.get('decision_id', '')}:exit",
+                                    "strategy": s.name,
+                                    "strategy_version": _strategy_version(s),
+                                    "session_date": day_iso,
+                                    "bar_ts": ts,
+                                    "decision_ts": ts,
+                                    "action": "EXIT",
+                                    "reason": prem_reason,
+                                    "strike": sig.strike,
+                                    "opt_type": sig.side,
+                                    "qty": qty,
+                                    "price": round(exit_price, 4),
+                                    "ambiguous": is_ambiguous,
+                                    "data_source": "REAL",
+                                }
+                            )
+                            open_pos[s.name] = None
+                            continue
                     pnl = realized[s.name] + (pos["last_mark"] - pos["entry_price"]) * pos["qty"] - pos["accrued_entry_fee"]
                     if pnl <= -getattr(s, "max_daily_loss", float("inf")):
                         halted.add(s.name)
@@ -669,17 +861,31 @@ def run_portfolio_backtest(
                     missing_marks += 1
 
                 if pos["pending_exit"] is None:
-                    trig = evaluate_exit_trigger(
-                        sig,
-                        bar_ts=ts,
-                        loss_limit_hit=s.name in halted,
-                        bar_high=float(srow["high"]),
-                        bar_low=float(srow["low"]),
-                        bar_close=float(srow["close"]),
-                        exit_at=exit_times[s.name],
-                    )
-                    if trig is not None:
-                        pos["pending_exit"] = trig
+                    if exit_mode in ("spot", "dual"):
+                        trig = evaluate_exit_trigger(
+                            sig,
+                            bar_ts=ts,
+                            loss_limit_hit=s.name in halted,
+                            bar_high=float(srow["high"]),
+                            bar_low=float(srow["low"]),
+                            bar_close=float(srow["close"]),
+                            exit_at=exit_times[s.name],
+                        )
+                        if trig is not None:
+                            pos["pending_exit"] = trig
+                    else:
+                        if s.name in halted:
+                            pos["pending_exit"] = ExitTrigger(
+                                reason="loss_limit",
+                                signal_bar_ts=ts,
+                                earliest_fill_ts=ts + MINUTE_SECONDS,
+                            )
+                        elif ts_to_ist_time(ts + MINUTE_SECONDS) >= exit_times[s.name]:
+                            pos["pending_exit"] = ExitTrigger(
+                                reason="scheduled",
+                                signal_bar_ts=ts,
+                                earliest_fill_ts=ts + MINUTE_SECONDS,
+                            )
 
             # 4. Queue new signals from completed bar `ts` strictly for the NEXT bar open (`ts + 60`).
             for s in strategies:
@@ -831,9 +1037,12 @@ def run_portfolio_backtest(
         "zero_volume_skipped": zero_volume_skipped,
         "synthetic_exclusions": synthetic_exclusions,
         "missing_marks": missing_marks,
+        "ambiguity_count": ambiguity_count,
         "unresolved_count": len(unresolved_positions),
         "real_closed_coverage_pct": coverage,
         "entry_coverage_pct": entry_coverage,
+        "exit_mode": exit_mode,
+        "fill_priority": fill_priority,
     }
 
     closing_wealth = equity_points[-1][1] if equity_points else float(capital)
@@ -875,6 +1084,8 @@ def run_independent_backtests(
     slippage_ticks: int = 2,
     lot_sizes_by_date: dict[str, int] | None = None,
     run_id: str = "",
+    exit_mode: Literal["premium", "spot", "dual"] = "premium",
+    fill_priority: Literal["stop_first", "target_first"] = "stop_first",
 ) -> dict[str, PortfolioSummary]:
     """Run each strategy independently with identical starting capital and inputs."""
     if not strategies:
@@ -893,8 +1104,44 @@ def run_independent_backtests(
             slippage_ticks=slippage_ticks,
             lot_sizes_by_date=lot_sizes_by_date,
             run_id=s_run_id,
+            exit_mode=exit_mode,
+            fill_priority=fill_priority,
         )
     return results
+
+
+def compare_exit_modes(
+    spot_1m: pd.DataFrame,
+    options_1m: pd.DataFrame,
+    strategies: list[StrategySpec],
+    *,
+    capital: float,
+    slippage_ticks: int = 2,
+    lot_sizes_by_date: dict[str, int] | None = None,
+    run_id: str = "",
+) -> dict[str, dict[str, PortfolioSummary]]:
+    """Compare premium-only, Spot baseline, dual-exit, and target-first sensitivity on identical data."""
+    scenarios: dict[str, tuple[Literal["premium", "spot", "dual"], Literal["stop_first", "target_first"], int]] = {
+        "premium_stop_first": ("premium", "stop_first", int(slippage_ticks)),
+        "premium_target_first": ("premium", "target_first", int(slippage_ticks)),
+        "premium_high_slippage": ("premium", "stop_first", int(slippage_ticks) + 2),
+        "spot_baseline": ("spot", "stop_first", int(slippage_ticks)),
+        "dual_exit_research": ("dual", "stop_first", int(slippage_ticks)),
+    }
+    return {
+        label: run_independent_backtests(
+            spot_1m,
+            options_1m,
+            strategies,
+            capital=capital,
+            slippage_ticks=slip,
+            lot_sizes_by_date=lot_sizes_by_date,
+            run_id=f"{run_id}:{label}" if run_id else label,
+            exit_mode=mode,
+            fill_priority=prio,
+        )
+        for label, (mode, prio, slip) in scenarios.items()
+    }
 
 
 def _merge_partition_summaries(
@@ -927,6 +1174,7 @@ def _merge_partition_summaries(
         "zero_volume_skipped",
         "synthetic_exclusions",
         "missing_marks",
+        "ambiguity_count",
     )
     dq_totals = {k: 0 for k in dq_sum_keys}
     sessions_processed = 0
@@ -1008,6 +1256,8 @@ def run_partitioned_backtest(
     run_id: str = "",
     snapshot_fingerprint: str = "",
     checkpoint_path: str | None = None,
+    exit_mode: Literal["premium", "spot", "dual"] = "premium",
+    fill_priority: Literal["stop_first", "target_first"] = "stop_first",
 ) -> PortfolioSummary:
     """Replay one calendar month per partition while preserving cash/equity/unresolved continuity.
 
@@ -1039,6 +1289,8 @@ def run_partitioned_backtest(
             slippage_ticks=slippage_ticks,
             lot_sizes_by_date=lot_sizes_by_date,
             run_id=run_id,
+            exit_mode=exit_mode,
+            fill_priority=fill_priority,
         )
 
     spot_work = spot_1m.sort_values("ts", kind="mergesort").copy()
@@ -1086,6 +1338,8 @@ def run_partitioned_backtest(
             run_id=f"{run_id}:{month}" if run_id else month,
             initial_peak=running_peak,
             prior_spot_history=prior_spot_tail,
+            exit_mode=exit_mode,
+            fill_priority=fill_priority,
         )
         parts.append(part)
         running_cash = float(part.closing_wealth)
