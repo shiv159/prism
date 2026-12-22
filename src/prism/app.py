@@ -19,6 +19,7 @@ import pandas as pd
 
 from prism.backtest.portfolio import (
     _merge_partition_summaries,
+    compare_exit_modes,
     run_independent_backtests,
     run_portfolio_backtest,
 )
@@ -47,11 +48,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_dl = sub.add_parser(
+        "download", help="Resume validated 30-day historical data windows into DuckDB."
+    )
+    p_dl.add_argument("--db", required=True)
+    p_dl.add_argument("--start", required=True, help="Inclusive IST start date (YYYY-MM-DD).")
+    p_dl.add_argument("--end", required=True, help="Inclusive IST end date (YYYY-MM-DD).")
+    p_dl.add_argument("--band", type=int, default=10)
+    p_dl.add_argument("--underlying", default="NIFTY")
+
     p_bt = sub.add_parser(
         "backtest", help="Run independent offline multi-strategy comparison."
     )
     p_bt.add_argument("--config", default="config/strategies.yaml")
     p_bt.add_argument("--prepared", default=None, help="Prepared manifest.json from 'data prepare'.")
+    p_bt.add_argument("--db", default=None, help="Read-only DuckDB market database path.")
+    p_bt.add_argument("--start", default=None, help="Inclusive IST start date (YYYY-MM-DD) for --db mode.")
+    p_bt.add_argument("--end", default=None, help="Inclusive IST end date (YYYY-MM-DD) for --db mode.")
+    p_bt.add_argument(
+        "--exit-mode",
+        choices=("premium", "spot", "dual"),
+        default="premium",
+        help="Replay exit model (default: premium).",
+    )
     p_bt.add_argument(
         "--strategies",
         default=None,
@@ -67,6 +86,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--expected-sessions", type=int, default=None)
     p_bt.add_argument("--min-trades", type=int, default=30)
     p_bt.add_argument("--out", default=None)
+
+    p_run = sub.add_parser(
+        "run",
+        help="Run one qualified strategy configuration in OpenAlgo Strategy RMS sandbox.",
+    )
+    p_run.add_argument("--config", default="config/strategies.yaml")
+    p_run.add_argument("--strategy", required=True)
+    p_run.add_argument("--ce-rms-id", type=int, required=True)
+    p_run.add_argument("--pe-rms-id", type=int, required=True)
+    p_run.add_argument("--mode", default="sandbox", help="Execution mode (sandbox only; live refused).")
+    p_run.add_argument("--expiry", default=None, help="Expected expiry date YYYY-MM-DD.")
+    p_run.add_argument("--data-dir", default=None, help="Runtime state/artifacts directory outside Git.")
 
     p_sh = sub.add_parser(
         "shadow",
@@ -414,7 +445,179 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     return 0 if complete else 1
 
 
+def _cmd_download(args: argparse.Namespace) -> int:
+    from prism.credentials import CredentialError, load_dhan
+    from prism.data.downloader import download_history
+
+    try:
+        start_dt = date.fromisoformat(args.start)
+        end_dt = date.fromisoformat(args.end)
+    except ValueError as exc:
+        print(f"download failed: invalid date: {exc}", file=sys.stderr)
+        return 2
+    if end_dt < start_dt:
+        print("download failed: end date precedes start date.", file=sys.stderr)
+        return 2
+    if not (0 <= int(args.band) <= 10):
+        print("download failed: --band must be between 0 and 10.", file=sys.stderr)
+        return 2
+    try:
+        creds = load_dhan()
+    except CredentialError as exc:
+        print(f"download failed: {exc}", file=sys.stderr)
+        return 2
+    summary = download_history(
+        creds,
+        args.db,
+        start_dt,
+        end_dt,
+        strike_band=int(args.band),
+        underlying=args.underlying,
+    )
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if summary.get("status") == "COMPLETE" else 1
+
+
+def _cmd_backtest_db(args: argparse.Namespace) -> int:
+    from datetime import datetime, timedelta
+    import duckdb
+    from prism.core.decisions import IST
+    from prism.data.expiry_map import build_option_view, session_contracts
+
+    if args.prepared or args.spot_csv or args.options_csv or args.expiry:
+        print("Cannot mix --db with --prepared or CSV options.", file=sys.stderr)
+        return 2
+    if not (args.start and args.end and args.out):
+        print("--start, --end, and --out are required with --db.", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out)
+    if out_dir.exists():
+        print(f"Run directory already exists: {out_dir}", file=sys.stderr)
+        return 2
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        print(f"Database not found: {db_path}", file=sys.stderr)
+        return 2
+    try:
+        start_dt = date.fromisoformat(args.start)
+        end_dt = date.fromisoformat(args.end)
+    except ValueError as exc:
+        print(f"Invalid date: {exc}", file=sys.stderr)
+        return 2
+    if end_dt < start_dt:
+        print("end date precedes start date.", file=sys.stderr)
+        return 2
+
+    cfg_path = Path(args.config)
+    cfg = load_strategy_registry(cfg_path)
+    capital = float(args.capital) if args.capital is not None else cfg.capital
+    slippage_ticks = (
+        int(args.slippage_ticks)
+        if args.slippage_ticks is not None
+        else int(cfg.execution.get("slippage_ticks", 2))
+    )
+    brokerage = float(cfg.execution.get("brokerage_per_order", 20))
+    start_ts = int(datetime.combine(start_dt, datetime.min.time(), tzinfo=IST).timestamp())
+    end_ts = int(datetime.combine(end_dt + timedelta(days=1), datetime.min.time(), tzinfo=IST).timestamp()) - 1
+
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        spot_df = (
+            con.execute(
+                "SELECT ts, open, high, low, close, volume FROM index_1m "
+                "WHERE underlying = 'NIFTY' AND ts BETWEEN ? AND ? ORDER BY ts",
+                [start_ts, end_ts],
+            ).df()
+            if "index_1m" in tables
+            else pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+        )
+        raw_opt = (
+            con.execute(
+                "SELECT underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts, "
+                "strike, spot, open, high, low, close, volume, iv, oi "
+                "FROM opt_rolling_1m WHERE underlying = 'NIFTY' AND ts BETWEEN ? AND ? ORDER BY ts",
+                [start_ts, end_ts],
+            ).df()
+            if "opt_rolling_1m" in tables
+            else pd.DataFrame()
+        )
+
+    contracts = session_contracts(start_dt, end_dt)
+    opts_view, opt_audit = build_option_view(raw_opt, spot_df, contracts)
+    default_expiry = next(iter(contracts.values())).expiry.isoformat() if contracts else "UNSPECIFIED"
+    strategies = [_build_strategy_instance(d, default_expiry, brokerage) for d in cfg.strategies]
+    summaries = run_independent_backtests(
+        spot_df,
+        opts_view,
+        strategies,
+        capital=capital,
+        slippage_ticks=slippage_ticks,
+        exit_mode=args.exit_mode,
+    )
+    if not opt_audit.get("verified"):
+        for summ in summaries.values():
+            summ.data_quality["coverage_gaps"] = summ.data_quality.get("coverage_gaps", 0) + 1
+
+    sens_raw = compare_exit_modes(
+        spot_df,
+        opts_view,
+        strategies,
+        capital=capital,
+        slippage_ticks=slippage_ticks,
+        run_id=out_dir.name,
+    )
+    sensitivity = {
+        label: {
+            name: {
+                "net_pnl": round(s.net_pnl, 2),
+                "trades": len(s.all_trades),
+                "ambiguity_count": int(s.data_quality.get("ambiguity_count", 0)),
+                "exit_mode": s.data_quality.get("exit_mode"),
+                "fill_priority": s.data_quality.get("fill_priority"),
+            }
+            for name, s in by_name.items()
+        }
+        for label, by_name in sens_raw.items()
+    }
+
+    report = build_comparison_report(
+        summaries,
+        definitions={d.id: d for d in cfg.strategies},
+        expected_sessions=len(contracts),
+        min_trades_for_decision=args.min_trades,
+        slippage_ticks=slippage_ticks,
+    )
+    src_meta = source_revision_and_hashes()
+    run_manifest = {
+        "schema_version": 2,
+        "run_id": out_dir.name,
+        "config_path": str(cfg_path),
+        "config_sha256": _sha256_file(cfg_path),
+        "database_sha256": _sha256_file(db_path),
+        "start_date": args.start,
+        "end_date": args.end,
+        "capital": capital,
+        "slippage_ticks": slippage_ticks,
+        "exit_mode": args.exit_mode,
+        "fill_priority": "stop_first",
+        "evidence_verified": bool(opt_audit.get("verified")),
+        "git_revision": src_meta["git_revision"],
+        "code_fingerprint": src_meta["code_fingerprint"],
+        "offline_only": True,
+        "live_enabled": False,
+    }
+    write_run_artifacts(out_dir, report, manifest=run_manifest, summaries=summaries)
+    (out_dir / "sensitivity.json").write_text(json.dumps(sensitivity, indent=2, sort_keys=True), encoding="utf-8")
+    print(format_comparison_table(report.to_dict()))
+    complete = bool(opt_audit.get("verified")) and all(
+        r.decision_status != "INCOMPLETE" for r in report.strategies.values()
+    )
+    return 0 if complete else 1
+
+
 def _cmd_backtest(args: argparse.Namespace) -> int:
+    if args.db:
+        return _cmd_backtest_db(args)
     if args.prepared:
         return _cmd_backtest_prepared(args)
     if not (args.spot_csv and args.options_csv and args.expiry):
@@ -527,11 +730,72 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         print(f"compare failed: missing {cmp_path}", file=sys.stderr)
         return 2
     payload = json.loads(cmp_path.read_text(encoding="utf-8"))
+    cov_path = run_dir / "coverage.json"
+    sens_path = run_dir / "sensitivity.json"
+    cov = json.loads(cov_path.read_text(encoding="utf-8")) if cov_path.is_file() else None
+    sens = json.loads(sens_path.read_text(encoding="utf-8")) if sens_path.is_file() else None
     if args.json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        out_obj = dict(payload)
+        if cov is not None:
+            out_obj["coverage"] = cov
+        if sens is not None:
+            out_obj["sensitivity"] = sens
+        print(json.dumps(out_obj, indent=2, sort_keys=True))
     else:
         print(format_comparison_table(payload))
+        if cov is not None:
+            print("Coverage:")
+            for name in sorted(cov):
+                c = cov[name]
+                print(
+                    f"  {name}: complete={c.get('complete_sessions', '?')}/{c.get('expected_sessions', '?')} "
+                    f"gaps={c.get('coverage_gaps', 0)} ambiguity={c.get('ambiguity_count', 0)}"
+                )
+        if sens is not None:
+            print("Sensitivity:")
+            for label in sorted(sens):
+                summary_str = ", ".join(
+                    f"{s}={float(vals.get('net_pnl', 0.0)):.2f}"
+                    for s, vals in sorted(sens[label].items())
+                )
+                print(f"  {label}: {summary_str}")
     return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    from prism.credentials import CredentialError, load_openalgo
+    from prism.live.rms_client import RmsClient
+    from prism.live.runner import run_strategy_session
+
+    if str(args.mode).strip().lower() != "sandbox":
+        print(f"Refusing non-sandbox mode {args.mode!r}: live execution is disabled.", file=sys.stderr)
+        return 2
+    if int(args.ce_rms_id) <= 0 or int(args.pe_rms_id) <= 0 or int(args.ce_rms_id) == int(args.pe_rms_id):
+        print("Invalid RMS IDs: --ce-rms-id and --pe-rms-id must be distinct positive integers.", file=sys.stderr)
+        return 2
+    exp_date: date | None = None
+    if args.expiry:
+        try:
+            exp_date = date.fromisoformat(args.expiry)
+        except ValueError as exc:
+            print(f"Invalid --expiry: {exc}", file=sys.stderr)
+            return 2
+    try:
+        creds = load_openalgo()
+    except CredentialError as exc:
+        print(f"run failed: {exc}", file=sys.stderr)
+        return 2
+    client = RmsClient(host=creds.host, api_key=creds.api_key)
+    return run_strategy_session(
+        args.config,
+        args.strategy,
+        int(args.ce_rms_id),
+        int(args.pe_rms_id),
+        mode="sandbox",
+        data_dir=args.data_dir,
+        rms_client=client,
+        expected_expiry=exp_date,
+    )
 
 
 def _cmd_data_prepare(args: argparse.Namespace) -> int:
@@ -557,6 +821,8 @@ def _cmd_data_prepare(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "download":
+        return _cmd_download(args)
     if args.command == "data" and args.data_command == "prepare":
         return _cmd_data_prepare(args)
     if args.command == "compare":
@@ -565,6 +831,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_export(args)
     if args.command == "backtest":
         return _cmd_backtest(args)
+    if args.command == "run":
+        return _cmd_run(args)
     if args.command == "shadow":
         return _cmd_shadow(args)
     if args.command == "paper":

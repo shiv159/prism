@@ -341,3 +341,109 @@ def test_prepared_rollover_evidence_and_export(tmp_path):
     args[-1] = str(tmp_path / "missing")
     assert main(args) == 1
     assert "2026-03-12" in json.loads((tmp_path / "missing/coverage.json").read_text())["session_issues"]
+
+
+def test_cli_phase1_four_commands_help_defaults_and_live_refusal(tmp_path: Path, capsys) -> None:
+    import duckdb
+
+    parser = build_parser()
+    # Help text lists all four Phase 1 commands.
+    help_text = parser.format_help()
+    for cmd in ("download", "backtest", "compare", "run"):
+        assert cmd in help_text
+
+    # `run` defaults to sandbox mode and refuses live mode with exit 2.
+    ns = parser.parse_args(
+        ["run", "--config", str(REPO_ROOT / "config" / "strategies.yaml"), "--strategy", "orb_nifty_1m", "--ce-rms-id", "10", "--pe-rms-id", "11"]
+    )
+    assert ns.mode == "sandbox"
+
+    rc_live = main(
+        [
+            "run",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--strategy",
+            "orb_nifty_1m",
+            "--ce-rms-id",
+            "10",
+            "--pe-rms-id",
+            "11",
+            "--mode",
+            "live",
+        ]
+    )
+    assert rc_live == 2
+
+    # Identical CE/PE RMS IDs refused with exit 2.
+    rc_dup_id = main(
+        [
+            "run",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--strategy",
+            "orb_nifty_1m",
+            "--ce-rms-id",
+            "10",
+            "--pe-rms-id",
+            "10",
+            "--mode",
+            "sandbox",
+        ]
+    )
+    assert rc_dup_id == 2
+
+    # `download` validates band and dates before touching creds/network.
+    rc_bad_band = main(
+        ["download", "--db", str(tmp_path / "d.duckdb"), "--start", "2026-03-09", "--end", "2026-03-09", "--band", "11"]
+    )
+    assert rc_bad_band == 2
+    rc_bad_dates = main(
+        ["download", "--db", str(tmp_path / "d.duckdb"), "--start", "2026-03-10", "--end", "2026-03-09", "--band", "10"]
+    )
+    assert rc_bad_dates == 2
+
+    # `backtest --db --start --end --out` writes report.html, run_manifest.json, sensitivity.json (diagnostic exit 1 without independent expiry evidence).
+    spot_csv, _, _ = _write_csv_fixtures(tmp_path)
+    spot = pd.read_csv(spot_csv)
+    db_path = tmp_path / "p1.duckdb"
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE TABLE index_1m AS SELECT 'NIFTY' AS underlying, * FROM spot")
+    run_out = tmp_path / "bt_db_out"
+    rc_bt = main(
+        [
+            "backtest",
+            "--config",
+            str(REPO_ROOT / "config" / "strategies.yaml"),
+            "--db",
+            str(db_path),
+            "--start",
+            "2026-03-09",
+            "--end",
+            "2026-03-09",
+            "--out",
+            str(run_out),
+        ]
+    )
+    assert rc_bt == 1  # unverified / missing options -> diagnostic exit 1
+    assert (run_out / "report.html").is_file()
+    assert (run_out / "run_manifest.json").is_file()
+    assert (run_out / "sensitivity.json").is_file()
+    assert (run_out / "coverage.json").is_file()
+
+    # `compare --run DIR` displays coverage and sensitivity summary cleanly.
+    capsys.readouterr()
+    rc_cmp = main(["compare", "--run", str(run_out)])
+    assert rc_cmp == 0
+    cmp_out = capsys.readouterr().out.lower()
+    assert "coverage" in cmp_out and "sensitivity" in cmp_out
+
+    # `python -m prism.app --help` works with PYTHONPATH=src (frozen offline invocation).
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
+    proc = subprocess.run([sys.executable, "-m", "prism.app", "--help"], capture_output=True, text=True, env=env)
+    assert proc.returncode == 0
+    assert "download" in proc.stdout and "run" in proc.stdout
