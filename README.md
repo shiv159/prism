@@ -15,7 +15,6 @@ Prism is a local workbench for intraday NIFTY option buying. Write a rule once, 
 | `backtest` | Replays a prepared manifest using dated contract terms. The legacy CSV mode uses a single manual expiry for fixtures |
 | `compare` | Prints `comparison.json` from a completed run directory |
 | `export` | Exports one selected tested strategy into a fresh immutable release directory offline (no secrets, DB, or network) |
-| `shadow` | Retired in Option B Lite (exits 2 pointing to offline `backtest` replay). `live/shadow_runner.py` deleted after caller migration |
 | `paper` | Audits sandbox isolation only. Even with its authorization flag it cannot start a session |
 
 ## Run the offline checks

@@ -112,7 +112,7 @@ def test_paper_bridge_records_replayable_jsonl_and_handles_reconnect_backfill(tm
     assert server.count_calls("/api/v1/placeorder") == 0
 
 
-def test_paper_bridge_rolls_option_bars_and_retired_shadow_cli(tmp_path: Path) -> None:
+def test_paper_bridge_rolls_option_bars(tmp_path: Path) -> None:
     rec_path = tmp_path / "full.jsonl"
     recorder = SessionRecorder(rec_path)
     server, paper = _make_paper(tmp_path, exit_at="09:35")
@@ -148,25 +148,6 @@ def test_paper_bridge_rolls_option_bars_and_retired_shadow_cli(tmp_path: Path) -
     recorder.close()
     assert server.count_calls("/api/v1/placeorder") >= 1
     assert server.count_calls("/api/v1/closeposition") == 0
-
-    from prism.app import main
-
-    replayed_out = tmp_path / "replayed.json"
-    rc = main(
-        [
-            "shadow",
-            "--config",
-            str(Path(__file__).resolve().parents[2] / "config" / "strategies.yaml"),
-            "--events-jsonl",
-            str(rec_path),
-            "--expiry",
-            "2026-03-10",
-            "--out",
-            str(replayed_out),
-        ]
-    )
-    assert rc == 2
-    assert not replayed_out.exists()
 
 
 def test_paper_bridge_handles_tick_and_independent_deadline(tmp_path: Path) -> None:

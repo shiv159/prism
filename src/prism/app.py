@@ -106,22 +106,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--expiry", default=None, help="Expected expiry date YYYY-MM-DD.")
     p_run.add_argument("--data-dir", default=None, help="Runtime state/artifacts directory outside Git.")
 
-    p_sh = sub.add_parser(
-        "shadow",
-        help="Run zero-order parallel shadow observation over recorded JSONL events.",
-    )
-    p_sh.add_argument("--config", default="config/strategies.yaml")
-    p_sh.add_argument("--events-jsonl", required=True)
-    p_sh.add_argument("--expiry", required=True)
-    p_sh.add_argument("--capital", type=float, default=None)
-    p_sh.add_argument("--slippage-ticks", type=int, default=None)
-    p_sh.add_argument(
-        "--record-out",
-        default=None,
-        help="Optional JSONL path to re-record normalized observations.",
-    )
-    p_sh.add_argument("--out", default=None)
-
     p_pa = sub.add_parser(
         "paper",
         help="Check OpenAlgo Analyzer isolation only. Does not start a session.",
@@ -710,16 +694,6 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_shadow(_args: argparse.Namespace) -> int:
-    print(
-        "The legacy 'shadow' CLI command has been retired in Option B Lite. "
-        "Use offline 'backtest' replay for historical strategy comparison, or "
-        "supervised sandbox Analyzer verification via 'paper' audit.",
-        file=sys.stderr,
-    )
-    return 2
-
-
 def _cmd_paper(args: argparse.Namespace) -> int:
     if not args.authorize_sandbox_orders:
         print(
@@ -872,8 +846,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_backtest(args)
     if args.command == "run":
         return _cmd_run(args)
-    if args.command == "shadow":
-        return _cmd_shadow(args)
     if args.command == "paper":
         return _cmd_paper(args)
     parser.error(f"Unknown command: {args.command}")

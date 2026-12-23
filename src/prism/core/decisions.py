@@ -1,7 +1,7 @@
 """Shared pure zero-I/O session timing, contract lock, signal, and exit decision rules.
 
-Used identically by historical replay, contract planning, shadow observation,
-and single-strategy Analyzer paper execution.
+Used identically by historical replay, contract planning, and single-strategy
+Analyzer paper execution.
 """
 
 from __future__ import annotations

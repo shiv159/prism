@@ -156,8 +156,8 @@ def test_clean_interpreter_parity(tmp_path: Path) -> None:
 import json, pathlib, sys
 import pandas as pd
 pkg = pathlib.Path(r"{pkg_dir}")
-repo = pathlib.Path(r"{REPO_ROOT}").resolve()
-sys.path = [str(pkg / "src")] + [p for p in sys.path if not p or not pathlib.Path(p).resolve().is_relative_to(repo)]
+repo_src = pathlib.Path(r"{REPO_ROOT}").resolve() / "src"
+sys.path = [str(pkg / "src")] + [p for p in sys.path if not p or not pathlib.Path(p).resolve().is_relative_to(repo_src)]
 import prism.core.registry as reg
 resolved_path = str(pathlib.Path(reg.__file__).resolve())
 assert resolved_path.startswith(str((pkg / "src").resolve())), resolved_path

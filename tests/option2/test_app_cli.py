@@ -1,4 +1,4 @@
-"""Tests for unified Prism MVP CLI (backtest, zero-order shadow, guarded sandbox paper)."""
+"""Tests for the unified Prism MVP CLI and guarded sandbox paper mode."""
 
 from __future__ import annotations
 
@@ -111,28 +111,6 @@ def test_cli_backtest_writes_independent_comparison_json(tmp_path: Path) -> None
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["live_enabled"] is False
     assert set(payload["strategies"].keys()) == {"orb_nifty_1m", "ema_nifty_1m"}
-
-
-def test_cli_shadow_retired_with_migration_error(tmp_path: Path, capsys) -> None:
-    _, _, events_jsonl = _write_csv_fixtures(tmp_path)
-    out_json = tmp_path / "shadow.json"
-    rc = main(
-        [
-            "shadow",
-            "--config",
-            str(REPO_ROOT / "config" / "strategies.yaml"),
-            "--events-jsonl",
-            str(events_jsonl),
-            "--expiry",
-            "2026-03-10",
-            "--out",
-            str(out_json),
-        ]
-    )
-    assert rc == 2
-    assert not out_json.exists()
-    err = capsys.readouterr().err.lower()
-    assert "retired" in err and "backtest" in err
 
 
 def test_cli_paper_has_no_live_flag_and_requires_explicit_authorization(capsys) -> None:
