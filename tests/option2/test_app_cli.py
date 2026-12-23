@@ -15,12 +15,11 @@ IST = timezone(timedelta(hours=5, minutes=30))
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _write_csv_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _write_csv_fixtures(tmp_path: Path) -> tuple[Path, Path]:
     base = int(datetime(2026, 3, 9, 9, 15, tzinfo=IST).timestamp())
     closes = [25000.0] * 15 + [25020.0 + i * 2.0 for i in range(15)]
     spot_rows = []
     opt_rows = []
-    events_lines = []
     prev = closes[0]
     for i, c in enumerate(closes):
         ts = base + i * 60
@@ -50,47 +49,17 @@ def _write_csv_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
                     "estimated": False,
                 }
             )
-        events_lines.append(
-            json.dumps(
-                {
-                    "spot": spot_bar,
-                    "options": {
-                        "NIFTY10MAR2625000CE": {
-                            "ts": ts,
-                            "open": 100.0 + i * 0.5,
-                            "high": 102.0 + i * 0.5,
-                            "low": 98.0 + i * 0.5,
-                            "close": 100.0 + i * 0.5,
-                            "volume": 50.0,
-                            "fill_source": "REAL",
-                            "estimated": False,
-                        }
-                    },
-                    "quotes": {
-                        "NIFTY10MAR2625000CE": {
-                            "bid": 99.5 + i * 0.5,
-                            "ask": 100.5 + i * 0.5,
-                            "ltp": 100.0 + i * 0.5,
-                            "quote_ts": ts + 60,
-                        }
-                    },
-                    "now_ts": ts + 60,
-                }
-            )
-        )
         prev = c
 
     spot_csv = tmp_path / "spot.csv"
     opts_csv = tmp_path / "opts.csv"
-    events_jsonl = tmp_path / "events.jsonl"
     pd.DataFrame(spot_rows).to_csv(spot_csv, index=False)
     pd.DataFrame(opt_rows).to_csv(opts_csv, index=False)
-    events_jsonl.write_text("\n".join(events_lines) + "\n", encoding="utf-8")
-    return spot_csv, opts_csv, events_jsonl
+    return spot_csv, opts_csv
 
 
 def test_cli_backtest_writes_independent_comparison_json(tmp_path: Path) -> None:
-    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    spot_csv, opts_csv = _write_csv_fixtures(tmp_path)
     out_json = tmp_path / "report.json"
     rc = main(
         [
@@ -139,7 +108,7 @@ def test_cli_compare_and_duplicate_run_dir_refused(tmp_path: Path, capsys) -> No
     from prism.backtest.portfolio import OrbStrategy, run_independent_backtests
     from prism.backtest.reporting import build_comparison_report, write_run_artifacts
 
-    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    spot_csv, opts_csv = _write_csv_fixtures(tmp_path)
     spot = pd.read_csv(spot_csv)
     opts = pd.read_csv(opts_csv)
     orb = OrbStrategy("orb_nifty_1m", "NIFTY", "2026-03-10", exit_at="09:44")
@@ -178,7 +147,7 @@ def test_cli_compare_and_duplicate_run_dir_refused(tmp_path: Path, capsys) -> No
 def test_cli_backtest_prepared_and_mixed_input_refusal(tmp_path: Path) -> None:
     import duckdb
 
-    spot_csv, opts_csv, _ = _write_csv_fixtures(tmp_path)
+    spot_csv, opts_csv = _write_csv_fixtures(tmp_path)
     spot = pd.read_csv(spot_csv)
     db_path = tmp_path / "m.duckdb"
     with duckdb.connect(str(db_path)) as con:
@@ -382,7 +351,7 @@ def test_cli_phase1_four_commands_help_defaults_and_live_refusal(tmp_path: Path,
     assert rc_bad_dates == 2
 
     # `backtest --db --start --end --out` writes report.html, run_manifest.json, sensitivity.json (diagnostic exit 1 without independent expiry evidence).
-    spot_csv, _, _ = _write_csv_fixtures(tmp_path)
+    spot_csv, _ = _write_csv_fixtures(tmp_path)
     spot = pd.read_csv(spot_csv)
     db_path = tmp_path / "p1.duckdb"
     with duckdb.connect(str(db_path)) as con:
