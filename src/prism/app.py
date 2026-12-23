@@ -28,6 +28,7 @@ from prism.core.context import source_revision_and_hashes
 from prism.core.registry import (
     build_strategy_instance as _build_strategy_instance,
     load_strategy_registry,
+    optimization_parameters,
     strategy_fingerprint,
 )
 
@@ -96,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         "run",
         help="Run one qualified strategy configuration in OpenAlgo Strategy RMS sandbox.",
     )
+    p_run.add_argument("--openalgo-feed", action="store_true", help="Attach spot feed and submit sandbox entries.")
     p_run.add_argument("--config", default="config/strategies.yaml")
     p_run.add_argument("--strategy", required=True)
     p_run.add_argument("--ce-rms-id", type=int, required=True)
@@ -487,7 +489,7 @@ def _cmd_download(args: argparse.Namespace) -> int:
 def _cmd_backtest_db(args: argparse.Namespace) -> int:
     from datetime import datetime, timedelta
     import duckdb
-    from prism.core.decisions import IST, ts_to_ist_date
+    from prism.core.decisions import IST
     from prism.data.expiry_map import build_option_view, cross_check_contracts, session_contracts
 
     if args.prepared or args.spot_csv or args.options_csv or args.expiry:
@@ -565,21 +567,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
             return 2
         reg_sha = _sha256_file(reg_path)
 
-    # Pre-filter dual WEEK/MONTH downloads to active expiry_code=1 & session's active flag.
-    active_opt = raw_opt
-    non_active_rows = 0
-    if not raw_opt.empty and contracts:
-        flag_map = {d: sc.expiry_flag for d, sc in contracts.items()}
-        sess_series = raw_opt["ts"].map(lambda t: ts_to_ist_date(int(t)))
-        active_flag_series = sess_series.map(flag_map)
-        keep_mask = (raw_opt["expiry_code"].astype(int) == 1) & (
-            raw_opt["expiry_flag"].astype(str).str.upper() == active_flag_series
-        )
-        non_active_rows = int((~keep_mask).sum())
-        active_opt = raw_opt.loc[keep_mask].reset_index(drop=True)
-
-    opts_view, opt_audit = build_option_view(active_opt, spot_df, contracts)
-    opt_audit["non_active_series_rows_filtered"] = non_active_rows
+    opts_view, opt_audit = build_option_view(raw_opt, spot_df, contracts)
     session_terms = {d: (sc.expiry.isoformat(), sc.strike_step) for d, sc in contracts.items()}
     default_expiry = next(iter(contracts.values())).expiry.isoformat() if contracts else "UNSPECIFIED"
     strategies = [_build_strategy_instance(d, default_expiry, brokerage) for d in cfg.strategies]
@@ -598,6 +586,12 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         "dual": "dual_exit_research",
     }[args.exit_mode]
     summaries = sens_raw[primary_key]
+    evidence_verified = bool(opt_audit.get("verified")) and all(
+        not summary.session_incomplete
+        and not summary.data_quality.get("coverage_gaps")
+        and not summary.data_quality.get("missed_entries")
+        for summary in summaries.values()
+    )
     if not opt_audit.get("verified"):
         for summ in summaries.values():
             summ.data_quality["coverage_gaps"] = summ.data_quality.get("coverage_gaps", 0) + 1
@@ -646,6 +640,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
                 "version": d.version,
                 "kind": d.kind,
                 "fingerprint": strategy_fingerprint(d, effective_execution),
+                "optimization_parameters": optimization_parameters(d, exit_mode=args.exit_mode),
             }
             for d in cfg.strategies
         ],
@@ -655,7 +650,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         "slippage_ticks": slippage_ticks,
         "exit_mode": args.exit_mode,
         "fill_priority": "stop_first",
-        "evidence_verified": bool(opt_audit.get("verified")),
+        "evidence_verified": evidence_verified,
         "git_revision": src_meta["git_revision"],
         "code_fingerprint": src_meta["code_fingerprint"],
         "source_files": src_meta["source_files"],
@@ -665,7 +660,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
     write_run_artifacts(out_dir, report, manifest=run_manifest, summaries=summaries)
     (out_dir / "sensitivity.json").write_text(json.dumps(sensitivity, indent=2, sort_keys=True), encoding="utf-8")
     print(format_comparison_table(report.to_dict()))
-    complete = bool(opt_audit.get("verified")) and all(
+    complete = evidence_verified and all(
         r.decision_status != "INCOMPLETE" for r in report.strategies.values()
     )
     return 0 if complete else 1
@@ -827,18 +822,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("Invalid RMS IDs: --ce-rms-id and --pe-rms-id must be distinct positive integers.", file=sys.stderr)
         return 2
     if not args.expiry:
-        print("run refused: --expiry YYYY-MM-DD is required for post-start contract verification.", file=sys.stderr)
+        print("run refused: --expiry YYYY-MM-DD is required for the signal contract.", file=sys.stderr)
         return 2
     try:
         date.fromisoformat(args.expiry)
     except ValueError as exc:
         print(f"Invalid --expiry: {exc}", file=sys.stderr)
         return 2
-    print(
-        "Refusing unattached sandbox run: live market-data feed adapter and clock are pending Gate 4B.",
-        file=sys.stderr,
-    )
-    return 2
+    if not args.openalgo_feed:
+        print("Sandbox requires --openalgo-feed to attach spot data.", file=sys.stderr)
+        return 2
+    from prism.live.runner import run_openalgo_feed
+
+    return run_openalgo_feed(args)
 
 
 def _cmd_data_prepare(args: argparse.Namespace) -> int:

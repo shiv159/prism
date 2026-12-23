@@ -20,7 +20,7 @@ UNRESOLVED_STATES = frozenset({"INTENT", "ACTIVE", "EXIT_PENDING", "UNKNOWN"})
 _VALID_TRANSITIONS: dict[str, frozenset[str]] = {
     "READY": frozenset({"INTENT", "UNKNOWN"}),
     "INTENT": frozenset({"ACTIVE", "UNKNOWN"}),
-    "ACTIVE": frozenset({"EXIT_PENDING", "UNKNOWN"}),
+    "ACTIVE": frozenset({"EXIT_PENDING", "FLAT", "UNKNOWN"}),
     "EXIT_PENDING": frozenset({"FLAT", "UNKNOWN"}),
     "UNKNOWN": frozenset({"ACTIVE", "EXIT_PENDING", "FLAT", "UNKNOWN"}),
     "FLAT": frozenset(),

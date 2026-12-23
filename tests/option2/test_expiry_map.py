@@ -158,3 +158,48 @@ def test_review_fixes_missing_session_and_duplicate_index_in_option_view() -> No
     assert audit["verified"] is False
     assert "2026-03-25" in audit["missing_sessions"]
     assert "2026-03-27" in audit["missing_sessions"]
+
+
+@pytest.mark.parametrize("changes", [{"volume": 0}, {"underlying": "OTHER"}, {"expiry": "2026-04-07"}])
+def test_discarded_rows_cannot_verify_session(changes):
+    from dataclasses import replace
+
+    day = "2026-03-30"
+    contract = replace(session_contracts(day, day)[day], verified=True)
+    ts = _ts(day, 9, 15)
+    row = dict(underlying="NIFTY", expiry_flag="MONTH", expiry_code=1, rel_strike=0,
+               opt_type="CE", ts=ts, strike=25000, open=100, high=101, low=99, close=100, volume=65)
+    row.update(changes)
+    view, audit = build_option_view(pd.DataFrame([row]), pd.DataFrame([dict(ts=ts, open=25000, close=25000)]), {day: contract})
+    assert view.empty
+    assert audit["missing_sessions"] == [day]
+    assert not audit["verified"]
+
+
+def test_weekly_series_requires_dated_match_and_deduplicates_monthly():
+    day = "2026-03-27"
+    contracts = session_contracts(day, day)
+    evidence = dict(session_ist=day, underlying="NIFTY", expiry_flag="WEEK", expiry_code=1,
+                    verified_expiry="2026-03-30", verification_status="VERIFIED",
+                    evidence_source="nse_bhavcopy", evidence_ref="weekly")
+    row = dict(underlying="NIFTY", expiry_flag="WEEK", expiry_code=1, rel_strike=0,
+               opt_type="CE", ts=_ts(day, 9, 20), strike=25000, open=100, high=102,
+               low=99, close=100, volume=65)
+
+    def view(records, rows):
+        checked = cross_check_contracts(contracts, pd.DataFrame(records))
+        return build_option_view(pd.DataFrame(rows), pd.DataFrame(), checked)
+
+    wrong = dict(evidence, verified_expiry="2026-04-07")
+    data, audit = view([wrong], [row])
+    assert data.empty and not audit["verified"]
+    data, audit = view([evidence], [row])
+    assert audit["verified"] and data.iloc[0]["expiry"] == "2026-03-30"
+    assert data.iloc[0]["evidence_ref"] == "weekly"
+
+    both = [evidence, dict(evidence, expiry_flag="MONTH", evidence_ref="monthly")]
+    monthly = dict(row, expiry_flag="MONTH")
+    data, audit = view(both, [row, monthly])
+    assert len(data) == 1 and audit["duplicates_removed"] == 1 and audit["verified"]
+    data, audit = view(both, [row, dict(monthly, close=101)])
+    assert data.empty and audit["conflicts_quarantined"] == 2 and not audit["verified"]

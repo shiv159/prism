@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import date
 from decimal import Decimal
 import json
 
@@ -17,7 +16,6 @@ from prism.live.rms_client import (
     classify_order,
     filter_runs_by_ist_date,
     validate_pair_config,
-    verify_started_run,
 )
 
 
@@ -128,37 +126,17 @@ def test_rms_client_pair_validation_swapped_ids_and_config_changes() -> None:
             validate_pair_config(bad_ce, pe, cfg, ce_rms_id=10, pe_rms_id=11, require_idle=True)
 
 
-def test_rms_client_stop_owned_refuses_replacement_run_and_non_sandbox() -> None:
-    calls: list[tuple[str, dict]] = []
-    state = {"active_run_id": 999, "mode": "sandbox"}
-
+def test_rms_client_only_submits_sandbox_entries():
     def handler(req: httpx.Request) -> httpx.Response:
-        body = json.loads(req.content.decode("utf-8"))
-        calls.append((req.url.path, body))
-        if req.url.path == "/api/v1/strategy/status":
-            return httpx.Response(200, json=_status_payload(10, "CE", mode=state["mode"], status="running", active_run_id=state["active_run_id"]))
-        if req.url.path == "/api/v1/strategy/stop":
-            return httpx.Response(200, json={"status": "success", "data": {"stopped": True}})
-        raise AssertionError(f"unexpected path {req.url.path}")
+        assert req.url.path == "/api/v1/strategy/start"
+        assert json.loads(req.content)["mode"] == "sandbox"
+        return httpx.Response(200, json={"status": "success", "run_id": 100, "mode": "sandbox"})
 
     client = _client(handler)
-    # Different run took over strategy 10 (999 != expected 100) -> MUST NOT stop!
-    with pytest.raises(RmsOwnershipError, match="run_id"):
-        client.stop_owned(10, expected_run_id=100, mode="sandbox")
-    assert all(p != "/api/v1/strategy/stop" for p, _ in calls)
-
-    # Non-sandbox active mode -> MUST NOT stop!
-    state["active_run_id"] = 100
-    state["mode"] = "live"
-    with pytest.raises(RmsOwnershipError, match="sandbox"):
-        client.stop_owned(10, expected_run_id=100, mode="sandbox")
-    assert all(p != "/api/v1/strategy/stop" for p, _ in calls)
-
-    # Matching owned sandbox run -> stops cleanly.
-    state["mode"] = "sandbox"
-    res = client.stop_owned(10, expected_run_id=100, mode="sandbox")
-    assert res["stopped"] is True
-    assert any(p == "/api/v1/strategy/stop" for p, _ in calls)
+    with pytest.raises(RmsOwnershipError):
+        client.start(10, mode="live")
+    assert client.start(10)["run_id"] == 100
+    assert not hasattr(client, "stop_owned")
 
 
 def test_rms_client_missing_fields_truncation_and_utc_ist_filter() -> None:
@@ -185,7 +163,7 @@ def test_rms_client_missing_fields_truncation_and_utc_ist_filter() -> None:
     assert [r["run_id"] for r in filtered] == [1]
 
 
-def test_rms_client_fill_classification_and_run_verification() -> None:
+def test_rms_client_fill_classification() -> None:
     # Accepted zero fill can be PENDING (not failed/flat!).
     assert classify_order({"status": "OPEN", "quantity": 65, "filled_quantity": 0}) == "PENDING"
     assert classify_order({"status": "ACCEPTED", "quantity": 65, "filled_quantity": 0}) == "PENDING"
@@ -197,90 +175,6 @@ def test_rms_client_fill_classification_and_run_verification() -> None:
     # Late fill on CANCELLED order still registers filled qty!
     assert classify_order({"status": "CANCELLED", "quantity": 65, "filled_quantity": 65}) == "FILLED"
     assert classify_order({"status": "COMPLETE", "quantity": 65, "filled_quantity": 65}) == "FILLED"
-
-    # Verify started run: allows <= 1 strike step (50 pts) drift, rejects 2 steps or wrong expiry/qty/side!
-    ok_res = verify_started_run(
-        {
-            "run_id": 77,
-            "mode": "sandbox",
-            "status": "active",
-            "legs": [
-                {
-                    "symbol": "NIFTY10MAR2625050CE",
-                    "expiry": "2026-03-10",
-                    "strike": 25050,
-                    "option_type": "CE",
-                    "action": "BUY",
-                    "product": "MIS",
-                    "quantity": 65,
-                }
-            ],
-        },
-        expected_expiry=date(2026, 3, 10),
-        expected_strike=25000,
-        expected_side="CE",
-        expected_qty=65,
-        strike_step=50,
-        decision_spot=25020.0,
-        fill_spot=25030.0,
-        latency_ms=420.0,
-    )
-    assert ok_res["ok"] is True
-    assert ok_res["strike_drift_steps"] == 1
-
-    # 2 strike steps of drift (100 pts) fails verification!
-    drift_res = verify_started_run(
-        {
-            "run_id": 77,
-            "mode": "sandbox",
-            "status": "active",
-            "legs": [
-                {
-                    "symbol": "NIFTY10MAR2625100CE",
-                    "expiry": "2026-03-10",
-                    "strike": 25100,
-                    "option_type": "CE",
-                    "action": "BUY",
-                    "product": "MIS",
-                    "quantity": 65,
-                }
-            ],
-        },
-        expected_expiry=date(2026, 3, 10),
-        expected_strike=25000,
-        expected_side="CE",
-        expected_qty=65,
-        strike_step=50,
-    )
-    assert drift_res["ok"] is False
-    assert "drift" in drift_res["reason"]
-
-    # Wrong expiry fallback fails verification!
-    exp_res = verify_started_run(
-        {
-            "run_id": 77,
-            "mode": "sandbox",
-            "status": "active",
-            "legs": [
-                {
-                    "symbol": "NIFTY17MAR2625000CE",
-                    "expiry": "2026-03-17",
-                    "strike": 25000,
-                    "option_type": "CE",
-                    "action": "BUY",
-                    "product": "MIS",
-                    "quantity": 65,
-                }
-            ],
-        },
-        expected_expiry=date(2026, 3, 10),
-        expected_strike=25000,
-        expected_side="CE",
-        expected_qty=65,
-        strike_step=50,
-    )
-    assert exp_res["ok"] is False
-    assert "expiry" in exp_res["reason"]
 
 
 def test_review_fixes_rms_fail_open_underlying_and_orders_truncation() -> None:
@@ -303,37 +197,25 @@ def test_review_fixes_rms_fail_open_underlying_and_orders_truncation() -> None:
     with pytest.raises(RmsValidationError):
         validate_pair_config(bad_nan, pe, cfg, ce_rms_id=10, pe_rms_id=11)
 
-    # Wrong underlying with matching strike/expiry/side/qty must fail verify_started_run.
-    wrong_u = verify_started_run(
-        {
-            "run_id": 77,
-            "mode": "sandbox",
-            "status": "active",
-            "legs": [
-                {
-                    "symbol": "BANKNIFTY10MAR2625000CE",
-                    "expiry": "2026-03-10",
-                    "strike": 25000,
-                    "option_type": "CE",
-                    "action": "BUY",
-                    "product": "MIS",
-                    "quantity": 65,
-                }
-            ],
-        },
-        expected_expiry=date(2026, 3, 10),
-        expected_strike=25000,
-        expected_side="CE",
-        expected_qty=65,
-        strike_step=50,
-        expected_underlying="NIFTY",
-    )
-    assert wrong_u["ok"] is False
-    assert "underlying" in wrong_u["reason"]
-
     # orders() hitting limit must raise truncation error.
     def trunc_orders(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"status": "success", "data": {"orders": [{"order_id": "1"}, {"order_id": "2"}]}})
 
     with pytest.raises(RmsValidationError, match="truncat"):
         _client(trunc_orders).orders(10, 77, limit=2)
+
+
+def test_strategy_status_native_fields():
+    def handler(req):
+        sid = json.loads(req.content)["strategy_id"]
+        return httpx.Response(200, json={"status": "success", "run": None, "data": {
+            "id": sid, "current_run_id": None, "status": "stopped", "live_enabled": False,
+            "underlying": "NIFTY", "underlying_exchange": "NSE_INDEX", "product": "MIS",
+            "exit_time": "15:05", "scheduler": None, "overall_sl_mtm": 2400,
+            "legs": [{"position": "B", "option_type": "CE" if sid == 10 else "PE",
+                      "atm_offset": "ATM", "lots": 1, "risk_unit": "percent",
+                      "sl_pts": 20, "target_pts": 40, "expiry": "weekly"}],
+        }})
+
+    client = _client(handler)
+    validate_pair_config(client.status(10), client.status(11), _cfg(), ce_rms_id=10, pe_rms_id=11)

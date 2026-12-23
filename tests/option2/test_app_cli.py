@@ -520,7 +520,9 @@ def test_review_fixes_backtest_db_multi_expiry_dual_flag_and_run_refuses_unattac
     run_man = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert "strategies" in run_man and "execution" in run_man and "source_files" in run_man
 
-    # Important #6: `prism run` must refuse with exit 2 while live feed adapter is unattached (never false exit 0).
+    assert all("rr" not in row["optimization_parameters"] for row in run_man["strategies"])
+
+    # Without explicit feed opt-in, run stays offline.
     rc_unattached = main(
         [
             "run",

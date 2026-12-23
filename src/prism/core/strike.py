@@ -7,7 +7,6 @@ with side_sign = +1 for CE, -1 for PE.
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_DOWN, ROUND_HALF_UP
 from typing import Literal
 
 
@@ -25,6 +24,6 @@ def resolve_option_strike(
         raise ValueError(f"step must be positive, got {step}")
 
     side_sign = 1 if side_norm == "CE" else -1
-    rounding = ROUND_HALF_UP if side_sign == 1 else ROUND_HALF_DOWN
-    atm = (Decimal(str(spot_close)) / Decimal(step)).to_integral_value(rounding=rounding)
+    # Match OpenAlgo get_atm_strike on a regular grid, including ties to even.
+    atm = round(spot_close / step)
     return (int(atm) + side_sign * int(offset)) * int(step)

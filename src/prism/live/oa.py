@@ -26,6 +26,11 @@ class SandboxBlockedError(RuntimeError):
     """Raised when isolation fails, server mode is not analyze/sandbox, or status check times out."""
 
 
+def spot_feed_client(api_key: str, host: str, ws_url: str | None):
+    """Create the SDK client used for spot history and LTP only."""
+    return openalgo_api(api_key=api_key, host=host, ws_url=ws_url, auto_reconnect=False)
+
+
 def normalize_ws_tick(msg: dict) -> dict:
     """Normalize OpenAlgo WebSocket LTP ticks (ISO-8601 UTC strings or int epoch timestamps)."""
     inner = msg.get("data") if isinstance(msg.get("data"), dict) else msg

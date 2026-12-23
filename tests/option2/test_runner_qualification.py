@@ -14,7 +14,7 @@ import pytest
 
 from prism.live.rms_client import RmsClient
 from prism.live.runner import (
-    reconcile_positions_and_fills,
+    _compute_realized_net_pnl_paise,
     run_strategy_session,
 )
 from prism.live.state import SessionStateStore
@@ -227,17 +227,15 @@ def test_q01_q02_history_overlap_live_closes_and_artifacts_redacted(tmp_path: Pa
     for fname in (
         "recorded_spot_1m.csv",
         "session_audit.jsonl",
-        "rms_orders.json",
-        "rms_runs.json",
-        "reconciliation.json",
         "qualification.json",
-        "heartbeat.json",
     ):
         fp = sdir / fname
         assert fp.is_file(), f"missing {fname}"
         assert "CANARY_SECRET_KEY_999" not in fp.read_text(encoding="utf-8")
 
     qual = json.loads((sdir / "qualification.json").read_text(encoding="utf-8"))
+    assert {p.name for p in sdir.iterdir()} == {"recorded_spot_1m.csv", "session_audit.jsonl", "qualification.json"}
+    assert qual["scope"] == "prism_signals_and_budget"
     assert qual["passed"] is True
     assert qual["live_enabled"] is False
 
@@ -289,8 +287,8 @@ def test_q03_wrong_mode_swapped_ids_and_changed_config_zero_starts(tmp_path: Pat
     assert venue_cfg.starts == [] and venue_cfg.stops == []
 
 
-def test_q04_q05_mismatch_halts_and_restart_restores_without_resubmission(tmp_path: Path) -> None:
-    # Q04: excess strike drift (2 steps = 25100 vs 25000) halts and calls stop_owned on owned run!
+def test_q04_q05_open_run_is_left_to_rms_without_resubmission(tmp_path: Path) -> None:
+    # Q04: An open run stays with RMS even when the resolved strike differs.
     venue = _FakeVenue()
     venue.start_strike = 25100
     venue.auto_flat_at_1505 = False
@@ -318,7 +316,7 @@ def test_q04_q05_mismatch_halts_and_restart_restores_without_resubmission(tmp_pa
     )
     assert rc == 2
     assert venue.starts == [10]
-    assert venue.stops == [10]  # Requested controlled closure of confirmed owned run!
+    assert venue.stops == []
     assert len(alerts) >= 1
 
     # Q05: Restarting against same data_dir restores halt & counts without resubmitting!
@@ -373,31 +371,15 @@ def test_q07_three_minutes_silence_halts_without_reconnect_tick(tmp_path: Path) 
     assert rc == 2
 
 
-def test_q10_cross_strike_offsets_and_stuck_exit_at_1510_fail_closure() -> None:
+def test_q10_different_strikes_never_offset_in_budget() -> None:
     # Review focus #5: Buy 65 of 25000 CE and sell 65 of 25050 CE net to 0 across strikes -> MUST FAIL!
     orders = [
         {"order_id": "1", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "BUY", "status": "COMPLETE", "quantity": 65, "filled_quantity": 65},
         {"order_id": "2", "symbol": "NIFTY10MAR2625050CE", "product": "MIS", "action": "SELL", "status": "COMPLETE", "quantity": 65, "filled_quantity": 65},
     ]
-    res_cross = reconcile_positions_and_fills(orders, positions=[])
-    assert res_cross["ok"] is False
-    assert "NIFTY10MAR2625000CE:MIS" in res_cross["non_zero_contracts"]
-    assert "NIFTY10MAR2625050CE:MIS" in res_cross["non_zero_contracts"]
-
-    # Open order blocks closure even if filled net == 0.
-    orders_open = [
-        {"order_id": "1", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "BUY", "status": "COMPLETE", "quantity": 65, "filled_quantity": 65},
-        {"order_id": "2", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "SELL", "status": "COMPLETE", "quantity": 65, "filled_quantity": 65},
-        {"order_id": "3", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "SELL", "status": "OPEN", "quantity": 65, "filled_quantity": 0},
-    ]
-    res_open = reconcile_positions_and_fills(orders_open, positions=[])
-    assert res_open["ok"] is False
-    assert res_open["open_orders"] == 1
-
-    # Clean flat matching per-contract & product passes.
-    orders_ok = orders_open[:2]
-    res_ok = reconcile_positions_and_fills(orders_ok, positions=[])
-    assert res_ok["ok"] is True
+    for order in orders:
+        order["average_price"] = 100
+    assert _compute_realized_net_pnl_paise(orders, trade_date="2026-03-09") == (False, 0)
 
 
 def test_q11_timeout_and_5xx_block_both_sides_and_alert(tmp_path: Path) -> None:
@@ -554,9 +536,9 @@ def test_review_fixes_realized_loss_budget_stuck_1510_expiry_and_reconcile(tmp_p
     assert venue_loss.starts == [10]  # Second trade blocked by realized loss budget!
     assert rc_loss == 0
 
-    # Critical #3: omitting expected_expiry must NOT silently bypass verify_started_run!
+    # Prism derives the expected expiry for its decision and leaves execution to RMS.
     venue_no_exp = _FakeVenue()
-    venue_no_exp.start_qty = 130  # Wrong qty!
+    venue_no_exp.start_strike = 25050
     events_one = [
         {"kind": "tick", "ts": _ts(9, 30, 10), "price": 25015.0, "now_ts": _ts(9, 30, 10)},
         {"kind": "tick", "ts": _ts(9, 31, 1), "price": 25018.0, "now_ts": _ts(9, 31, 1)},
@@ -576,7 +558,8 @@ def test_review_fixes_realized_loss_budget_stuck_1510_expiry_and_reconcile(tmp_p
         start_now_ts=_ts(9, 30, 1),
         expected_expiry=None,
     )
-    assert rc_no_exp == 2  # Must fail closed / detect mismatch via session_contracts expiry!
+    assert rc_no_exp == 0
+    assert venue_no_exp.stops == []
 
     # Critical #4 & Q10: stuck exit at 15:10 fails closure (exit 2), alerts, writes incident files.
     venue_stuck = _FakeVenue()
@@ -599,18 +582,14 @@ def test_review_fixes_realized_loss_budget_stuck_1510_expiry_and_reconcile(tmp_p
     )
     assert rc_stuck == 2
     assert len(alerts_stuck) >= 1
-    assert 10 in venue_stuck.stops  # 15:05 attempted stop_owned!
+    assert venue_stuck.stops == []
     sdirs = list((tmp_path / "rev_stuck" / "sessions").iterdir())
     assert (sdirs[0] / "qualification.json").is_file()
     assert json.loads((sdirs[0] / "qualification.json").read_text(encoding="utf-8"))["passed"] is False
 
-    # Important #14: malformed numeric filled_quantity must NOT crash reconcile_positions_and_fills!
-    bad_recon = reconcile_positions_and_fills(
-        [{"order_id": "1", "symbol": "NIFTY10MAR2625000CE", "product": "MIS", "action": "BUY", "status": "OPEN", "quantity": 65, "filled_quantity": "bad"}],
-        [],
-    )
-    assert bad_recon["ok"] is False
-    assert bad_recon["open_orders"] >= 1
+    assert _compute_realized_net_pnl_paise(
+        [{"filled_quantity": "bad"}], trade_date="2026-03-09"
+    ) == (False, 0)
 
     # Important #7: pre-send freshness rechecked against clock_fn after status() HTTP calls!
     now_box = {"t": _ts(9, 31, 1)}
@@ -645,3 +624,94 @@ def test_review_fixes_realized_loss_budget_stuck_1510_expiry_and_reconcile(tmp_p
     assert rc_stale == 0
     stale_sdir = next((tmp_path / "rev_stale_clk" / "sessions").iterdir())
     assert "stale_before_send" in (stale_sdir / "session_audit.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("exit_price, starts", [(110, [10, 11]), (50, [10])])
+def test_delayed_ce_result_updates_pe_budget(tmp_path, exit_price, starts):
+    venue = _FakeVenue()
+    venue.auto_flat_at_1505 = False
+
+    def tick(minute, second, price):
+        ts = _ts(9, minute, second)
+        return {"kind": "tick", "ts": ts, "now_ts": ts, "price": price}
+
+    def stream():
+        yield tick(30, 10, 25015)
+        yield tick(31, 1, 25000)
+        assert venue.starts == [10]
+        rid = venue.status_map[10]["active_run_id"]
+        venue.status_map[10].update(status="idle", active_run_id=None)
+        symbol = venue.orders[(10, rid)][0]["symbol"]
+        venue.orders[(10, rid)] = [
+            dict(symbol=symbol, product="MIS", action=action, status="filled",
+                 qty=65, filled_qty=65, avg_fill_price=price, charges=10)
+            for action, price in [("BUY", 100), ("SELL", exit_price)]
+        ]
+        venue.auto_flat_at_1505 = True
+        yield tick(32, 1, 24985)
+        yield tick(33, 1, 25000)
+
+    rc = run_strategy_session(
+        CONFIG_PATH, "orb_nifty_1m", 10, 11, mode="sandbox", data_dir=tmp_path,
+        rms_client=_client_for(venue), history_frame=_make_spot_history(15),
+        events=stream(), session_date="2026-03-09", start_now_ts=_ts(9, 30, 1),
+        expected_expiry=date(2026, 3, 10),
+    )
+    assert venue.starts == starts
+    assert rc == 0
+    audit = next(tmp_path.rglob("session_audit.jsonl")).read_text().splitlines()
+    results = [json.loads(row) for row in audit if "realized_result" in row]
+    assert results[0]["net_pnl_paise"] == (exit_price - 100) * 6500 - 2000
+
+
+def test_sandbox_feed_buffers_during_history_and_disconnects(monkeypatch, tmp_path):
+    from prism.live import oa
+    from prism.app import main
+    from prism.live import runner
+
+    venue = _FakeVenue()
+    clock = iter([_ts(9, 30, 1), _ts(9, 30, 10), _ts(9, 31, 1), _ts(9, 31, 1), _ts(15, 10, 1)])
+
+    class Feed:
+        closed = False
+
+        def connect(self):
+            return True
+
+        def subscribe_ltp(self, instruments, on_data_received):
+            self.receive = on_data_received
+            return True
+
+        def history(self, **kwargs):
+            for ts, price in [(_ts(9, 30, 10), 25015), (_ts(9, 31, 1), 25000)]:
+                self.receive({"symbol": "NIFTY", "exchange": "NSE_INDEX",
+                              "data": {"timestamp": ts * 1000, "ltp": price}})
+            return _make_spot_history(15)
+
+        def disconnect(self):
+            self.closed = True
+
+    feed = Feed()
+    monkeypatch.setenv("OPENALGO_API_KEY", "offline")
+    monkeypatch.setattr(oa, "openalgo_api", lambda **kw: feed)
+    monkeypatch.setattr(runner, "wall_time", lambda: next(clock))
+    monkeypatch.setattr(runner, "RmsClient", lambda **kw: _client_for(venue))
+    rc = main(["run", "--openalgo-feed", "--config", str(CONFIG_PATH), "--strategy", "orb_nifty_1m",
+          "--ce-rms-id", "10", "--pe-rms-id", "11", "--expiry", "2026-03-10",
+          "--data-dir", str(tmp_path)])
+    assert venue.starts == [10]
+    assert feed.closed
+    assert rc == 0
+
+
+def test_preopen_silence_does_not_halt_session(tmp_path):
+    venue = _FakeVenue()
+    rc = run_strategy_session(
+        CONFIG_PATH, "orb_nifty_1m", 10, 11, data_dir=tmp_path,
+        rms_client=_client_for(venue), history_frame=_make_spot_history(15, day="2026-03-06"),
+        events=[{"kind": "timer", "now_ts": _ts(9, 15, 1)}],
+        session_date="2026-03-09", start_now_ts=_ts(9, 10, 0),
+        expected_expiry=date(2026, 3, 10),
+    )
+    assert rc == 0
+    assert venue.starts == []

@@ -58,6 +58,8 @@ class SessionContract:
     verified: bool = False
     evidence_source: str = ""
     evidence_ref: str = ""
+    underlying: str = "NIFTY"
+    series_refs: tuple[tuple[str, str], ...] = ()
 
 
 def _as_date(val: str | date) -> date:
@@ -117,6 +119,7 @@ def session_contracts(
             tick = Decimal(str(tbl.tick_size(exch_norm, "index_option", d_iso)))
             out[d_iso] = SessionContract(
                 session_date=day,
+                underlying=u_norm,
                 expiry=nearest,
                 expiry_flag=flag,
                 is_monthly=is_monthly,
@@ -144,25 +147,28 @@ def cross_check_contracts(
     updated: dict[str, SessionContract] = dict(contracts)
 
     for day_iso, sc in contracts.items():
-        key = (day_iso, u_norm, sc.expiry_flag, 1)
-        rec = registry.get(key)
-        if rec is None:
-            continue
-        if rec.verification_status != "VERIFIED" or rec.verified_expiry is None:
-            raise ValueError(
-                f"Evidence for {day_iso} {sc.expiry_flag}/1 is not VERIFIED ({rec.verification_status})"
+        # A vendor series is eligible only for the expiry its dated evidence identifies.
+        matches = {}
+        for flag in ("WEEK", "MONTH"):
+            rec = registry.get((day_iso, u_norm, flag, 1))
+            if rec is None:
+                continue
+            if rec.verification_status != "VERIFIED" or rec.verified_expiry is None:
+                if flag == sc.expiry_flag:
+                    raise ValueError(f"Evidence for {day_iso} {flag}/1 is not VERIFIED")
+                continue
+            if rec.verified_expiry != sc.expiry.isoformat():
+                if flag == sc.expiry_flag:
+                    raise ValueError(f"Expiry mismatch for {day_iso} {flag}/1: calendar={sc.expiry}, evidence={rec.verified_expiry}")
+                continue
+            matches[flag] = rec
+        if matches:
+            primary = matches.get(sc.expiry_flag) or next(iter(matches.values()))
+            updated[day_iso] = replace(
+                sc, verified=True, evidence_source=primary.evidence_source,
+                evidence_ref=primary.evidence_ref,
+                series_refs=tuple((flag, rec.evidence_ref) for flag, rec in matches.items()),
             )
-        if rec.verified_expiry != sc.expiry.isoformat():
-            raise ValueError(
-                f"Expiry mismatch for {day_iso} {sc.expiry_flag}/1: "
-                f"calendar={sc.expiry.isoformat()}, evidence={rec.verified_expiry}"
-            )
-        updated[day_iso] = replace(
-            sc,
-            verified=True,
-            evidence_source=rec.evidence_source,
-            evidence_ref=rec.evidence_ref,
-        )
     return updated
 
 
@@ -240,22 +246,35 @@ def build_option_view(
     verified_flags: list[bool] = []
     refs: list[str] = []
     unmapped_indices: list[Any] = []
-    matched_sessions: set[str] = set()
+    # Without evidence retain the calendar series for unverified research only.
+    sources = {day: dict(sc.series_refs) or {sc.expiry_flag: sc.evidence_ref}
+               for day, sc in contracts_by_day.items()}
+    inactive = 0
+    dated_columns = [c for c in ("expiry", "expiry_date") if c in work]
 
     for idx, row in work.iterrows():
         sess = row["_session_ist"]
         sc = contracts_by_day.get(sess)
-        if sc is None or row["expiry_code"] != 1 or row["expiry_flag"] != sc.expiry_flag:
+        flag = row["expiry_flag"]
+        if sc and flag in ("WEEK", "MONTH") and flag not in sources[sess]:
+            inactive += 1
+            continue
+        if (
+            sc is None
+            or row["underlying"] != sc.underlying
+            or row["expiry_code"] != 1
+            or flag not in sources[sess]
+            or any(str(row[c])[:10] != sc.expiry.isoformat() for c in dated_columns if pd.notna(row[c]))
+        ):
             unmapped_indices.append(idx)
             continue
         mapped_indices.append(idx)
-        matched_sessions.add(sess)
         expiries.append(sc.expiry.isoformat())
         lots.append(sc.lot_size)
         ticks.append(float(sc.tick_size))
         steps.append(sc.strike_step)
         verified_flags.append(sc.verified)
-        refs.append(sc.evidence_ref)
+        refs.append(sources[sess][flag])
 
     unmapped_count = len(unmapped_indices)
     if unmapped_indices:
@@ -363,17 +382,21 @@ def build_option_view(
         view = pd.DataFrame(columns=_VIEW_COLS)
 
     q_all = pd.concat(quarantined_parts, ignore_index=True) if quarantined_parts else pd.DataFrame()
-    missing_sessions = sorted(set(contracts_by_day.keys()) - matched_sessions)
+    # Only surviving tradable rows contribute to session coverage.
+    matched_sessions = set(mapped["_session_ist"])
+    missing_sessions = sorted(set(contracts_by_day) - matched_sessions)
     all_verified = bool(
         matched_sessions
         and not missing_sessions
         and all(contracts_by_day[s].verified for s in matched_sessions)
+        and spikes_quarantined == 0
         and conflicts_quarantined == 0
         and unmapped_count == 0
         and invalid_count == 0
     )
     audit: dict[str, Any] = {
         "raw_row_count": raw_count,
+        "non_active_series_rows_filtered": inactive,
         "duplicates_removed": duplicates_removed,
         "conflicts_quarantined": conflicts_quarantined,
         "spikes_quarantined": spikes_quarantined,

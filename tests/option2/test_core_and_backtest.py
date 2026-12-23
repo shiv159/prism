@@ -69,8 +69,8 @@ def test_strike_offset_positive_is_otm_both_sides() -> None:
     assert resolve_option_strike(25000.0, 50, "PE", -1) == 25050
     assert resolve_option_strike(25000.0, 50, "CE", 0) == 25000
     assert resolve_option_strike(25000.0, 50, "PE", 0) == 25000
-    # Half-step tie-break: ROUND_HALF_UP for CE, ROUND_HALF_DOWN for PE.
-    assert resolve_option_strike(22025.0, 50, "CE", 0) == 22050
+    # Half-step tie-break: both rights share the same ATM.
+    assert resolve_option_strike(22025.0, 50, "CE", 0) == 22000
     assert resolve_option_strike(22025.0, 50, "PE", 0) == 22000
 
 
@@ -177,3 +177,9 @@ def test_no_private_openalgo_imports() -> None:
                             assert rel == "core/reference.py", f"{node.module} imported in {rel}"
                     if node.module == "openalgo.api" or (node.module == "openalgo" and any(a.name == "api" for a in node.names)):
                         raise AssertionError(f"openalgo.api imported outside live/oa.py: {rel}")
+
+def test_rms_midpoint_rounding_and_offsets():
+    for spot, atm in [(25024.99, 25000), (25025, 25000), (25025.01, 25050), (25075, 25100)]:
+        for offset in range(-2, 3):
+            assert resolve_option_strike(spot, 50, "CE", offset) == atm + offset * 50
+            assert resolve_option_strike(spot, 50, "PE", offset) == atm - offset * 50

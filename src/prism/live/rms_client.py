@@ -1,20 +1,18 @@
 """Bounded OpenAlgo Strategy RMS client with strict config, fill, and ownership checks (Task 6).
 
-No retries on uncertain mutations (start/stop). Converts fractional thresholds to
+Only sandbox starts mutate RMS. No retries on uncertain submissions. Converts fractional thresholds to
 RMS percentages exactly once at this boundary via ``to_rms_percent``.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import datetime, timezone
 import math
 from typing import Any, Literal
 
 import httpx
 
 from prism.core.decisions import IST
-from prism.core.reference import reference
 from prism.core.registry import StrategyDefinition, to_rms_percent
 
 _IDLE_STATUSES = frozenset({"idle", "stopped", "flat", "completed"})
@@ -113,23 +111,25 @@ def validate_pair_config(
     ):
         if not isinstance(st, dict):
             raise RmsValidationError(f"{label} RMS status missing object payload")
-        if int(st.get("strategy_id", -1)) != expected_id:
+        if st.get("strategy_id", st.get("id")) != expected_id:
             raise RmsValidationError(f"{label} RMS strategy_id mismatch: got {st.get('strategy_id')!r}")
-        if str(st.get("mode", "")).strip().lower() != "sandbox":
-            raise RmsValidationError(f"{label} RMS mode must be sandbox, got {st.get('mode')!r}")
         if st.get("live_enabled") is not False:
             raise RmsValidationError(f"{label} RMS live_enabled must be false")
-        if st.get("schedule_enabled") is not False:
-            raise RmsValidationError(f"{label} RMS schedule_enabled must be false")
-        if st.get("external_trigger_enabled") is not False:
-            raise RmsValidationError(f"{label} RMS external_trigger_enabled must be false")
-        if st.get("trailing_enabled") is not False:
-            raise RmsValidationError(f"{label} RMS trailing_enabled must be false")
-        if st.get("reentry_enabled") is not False:
-            raise RmsValidationError(f"{label} RMS reentry_enabled must be false")
+        # Native Strategy status has a scheduler object and a per-run mode.
+        native = "id" in st and "current_run_id" in st
+        if native:
+            scheduler = st.get("scheduler") or {}
+            if not isinstance(scheduler, dict) or scheduler.get("enabled"):
+                raise RmsValidationError(f"{label} RMS scheduler must be off")
+        else:
+            if st.get("mode") != "sandbox":
+                raise RmsValidationError(f"{label} RMS mode must be sandbox")
+            for flag in ("schedule_enabled", "external_trigger_enabled", "trailing_enabled", "reentry_enabled"):
+                if st.get(flag) is not False:
+                    raise RmsValidationError(f"{label} RMS {flag} must be false")
         if str(st.get("underlying", "")).upper() != cfg.underlying.upper():
             raise RmsValidationError(f"{label} RMS underlying mismatch: {st.get('underlying')!r}")
-        if str(st.get("exchange", "")).upper() != cfg.exchange.upper():
+        if not native and str(st.get("exchange", "")).upper() != cfg.exchange.upper():
             raise RmsValidationError(f"{label} RMS exchange mismatch: {st.get('exchange')!r}")
         if str(st.get("product", "")).upper() != "MIS":
             raise RmsValidationError(f"{label} RMS product must be MIS, got {st.get('product')!r}")
@@ -144,22 +144,24 @@ def validate_pair_config(
         if not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict):
             raise RmsValidationError(f"{label} RMS must have exactly 1 BUY leg")
         leg = legs[0]
-        if str(leg.get("action", "")).upper() != "BUY":
+        if str(leg.get("action", leg.get("position", ""))).upper() not in ("B", "BUY"):
             raise RmsValidationError(f"{label} RMS leg action must be BUY, got {leg.get('action')!r}")
         if str(leg.get("option_type", "")).upper() != expected_side:
             raise RmsValidationError(
                 f"{label} RMS leg option_type swapped or wrong: expected {expected_side}, got {leg.get('option_type')!r}"
             )
-        if str(leg.get("expiry_policy", "")).strip().lower() not in _ALLOWED_EXPIRY_POLICIES:
+        if not native and str(leg.get("expiry_policy", "")).strip().lower() not in _ALLOWED_EXPIRY_POLICIES:
             raise RmsValidationError(f"{label} RMS unsupported expiry_policy: {leg.get('expiry_policy')!r}")
-        if str(leg.get("offset", "")).strip().upper() != expected_offset:
+        if str(leg.get("offset", leg.get("atm_offset", ""))).strip().upper() != expected_offset:
             raise RmsValidationError(
                 f"{label} RMS offset mismatch: expected {expected_offset}, got {leg.get('offset')!r}"
             )
         if int(leg.get("lots", 0)) != 1:
             raise RmsValidationError(f"{label} RMS leg lots must be 1, got {leg.get('lots')!r}")
-        leg_sl = _check_finite_num(leg.get("sl_pct"), f"{label} RMS sl_pct")
-        leg_tgt = _check_finite_num(leg.get("target_pct"), f"{label} RMS target_pct")
+        if leg.get("risk_unit", "points" if native else "percent") != "percent":
+            raise RmsValidationError(f"{label} RMS leg requires percentage exits")
+        leg_sl = _check_finite_num(leg.get("sl_pct", leg.get("sl_pts")), f"{label} RMS sl_pct")
+        leg_tgt = _check_finite_num(leg.get("target_pct", leg.get("target_pts")), f"{label} RMS target_pct")
         if abs(leg_sl - expected_sl) > 1e-6:
             raise RmsValidationError(f"{label} RMS sl_pct mismatch: {leg_sl!r} != {expected_sl}")
         if abs(leg_tgt - expected_tgt) > 1e-6:
@@ -183,94 +185,6 @@ def validate_pair_config(
         "expected_overall_sl_mtm": expected_mtm,
         "offset": expected_offset,
     }
-
-
-def verify_started_run(
-    run_payload: dict[str, Any],
-    *,
-    expected_expiry: date,
-    expected_strike: int,
-    expected_side: Literal["CE", "PE"],
-    expected_qty: int,
-    strike_step: int,
-    expected_underlying: str | None = None,
-    decision_spot: float | None = None,
-    fill_spot: float | None = None,
-    latency_ms: float | None = None,
-) -> dict[str, Any]:
-    """Verify started RMS run mode, metadata, symbol, expiry, side, qty, and <=1 step drift."""
-    result: dict[str, Any] = {
-        "ok": False,
-        "reason": "",
-        "run_id": run_payload.get("run_id"),
-        "expected_strike": int(expected_strike),
-        "actual_strike": None,
-        "strike_drift_steps": None,
-        "decision_spot": decision_spot,
-        "fill_spot": fill_spot,
-        "latency_ms": latency_ms,
-        "symbol": None,
-    }
-    if run_payload.get("run_id") is None:
-        result["reason"] = "missing_run_id"
-        return result
-    if str(run_payload.get("mode", "")).strip().lower() != "sandbox":
-        result["reason"] = f"invalid_mode:{run_payload.get('mode')!r}"
-        return result
-    legs = run_payload.get("legs")
-    if not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict):
-        result["reason"] = "invalid_legs"
-        return result
-    leg = legs[0]
-    symbol = str(leg.get("symbol", "")).strip().upper()
-    if not symbol:
-        result["reason"] = "missing_symbol"
-        return result
-    result["symbol"] = symbol
-
-    try:
-        parsed = reference.parse_symbol(symbol, "NFO")
-    except Exception as exc:
-        result["reason"] = f"invalid_symbol:{type(exc).__name__}"
-        return result
-
-    if expected_underlying is not None and str(parsed.underlying).upper() != str(expected_underlying).strip().upper():
-        result["reason"] = f"underlying_mismatch:{parsed.underlying}!={expected_underlying}"
-        return result
-
-    exp_str = str(leg.get("expiry", "")).strip()
-    if exp_str != expected_expiry.isoformat() or parsed.expiry != expected_expiry:
-        result["reason"] = f"expiry_mismatch:{exp_str}!={expected_expiry.isoformat()}"
-        return result
-    if str(leg.get("action", "")).upper() != "BUY":
-        result["reason"] = f"action_mismatch:{leg.get('action')!r}"
-        return result
-    if str(leg.get("product", "")).upper() != "MIS":
-        result["reason"] = f"product_mismatch:{leg.get('product')!r}"
-        return result
-    leg_side = str(leg.get("option_type", "")).upper()
-    if leg_side != expected_side or str(parsed.option_type).upper() != expected_side:
-        result["reason"] = f"side_mismatch:{leg_side}!={expected_side}"
-        return result
-    if int(leg.get("quantity", 0)) != int(expected_qty):
-        result["reason"] = f"quantity_mismatch:{leg.get('quantity')}!={expected_qty}"
-        return result
-
-    actual_strike = int(round(float(leg.get("strike", 0))))
-    if int(round(float(parsed.strike))) != actual_strike:
-        result["reason"] = "symbol_strike_mismatch"
-        return result
-    drift = abs(Decimal(actual_strike) - Decimal(int(expected_strike)))
-    drift_steps = float(drift / Decimal(int(strike_step)))
-    result["actual_strike"] = actual_strike
-    result["strike_drift_steps"] = drift_steps
-    if drift > Decimal(int(strike_step)):
-        result["reason"] = f"excess_strike_drift:{actual_strike}_vs_{expected_strike}"
-        return result
-
-    result["ok"] = True
-    result["reason"] = "ok"
-    return result
 
 
 def classify_order(order: dict[str, Any]) -> Literal["PENDING", "PARTIAL", "FILLED", "REJECTED", "CANCELLED", "UNKNOWN"]:
@@ -333,6 +247,10 @@ class RmsClient:
             data = resp.json()
         except ValueError as exc:
             raise RmsValidationError(f"Malformed JSON from RMS on {path}") from exc
+        if isinstance(data, dict) and data.get("status") == "success" and "data" not in data:
+            # The Strategy API returns start fields at the top level.
+            if path == "/api/v1/strategy/start" and "run_id" in data:
+                return {"data": data}
         if not isinstance(data, dict) or data.get("status") != "success" or "data" not in data:
             raise RmsValidationError(f"RMS response missing required fields on {path}")
         return data
@@ -341,7 +259,10 @@ class RmsClient:
         reply = self._post("/api/v1/strategy/status", {"strategy_id": int(strategy_id)})
         if not isinstance(reply["data"], dict):
             raise RmsValidationError("RMS status data must be an object")
-        return reply["data"]
+        row = reply["data"]
+        if "current_run_id" in row:
+            return {**row, "active_run_id": row["current_run_id"]}
+        return row
 
     def runs(self, strategy_id: int, *, limit: int = 100) -> list[dict[str, Any]]:
         reply = self._post("/api/v1/strategy/runs", {"strategy_id": int(strategy_id), "limit": int(limit)})
@@ -361,7 +282,7 @@ class RmsClient:
     def orders(self, strategy_id: int, run_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
         reply = self._post(
             "/api/v1/strategy/orders",
-            {"strategy_id": int(strategy_id), "run_id": int(run_id), "limit": int(limit)},
+            {"strategy_id": int(strategy_id), "run_id": int(run_id)},
         )
         data = reply["data"]
         items = data.get("orders") if isinstance(data, dict) else data
@@ -372,31 +293,6 @@ class RmsClient:
         if len(items) >= int(limit):
             raise RmsValidationError("RMS orders history hit limit (possibly truncated)")
         return items
-
-    def events(self, strategy_id: int, run_id: int, *, limit: int = 500) -> list[dict[str, Any]]:
-        reply = self._post(
-            "/api/v1/strategy/events",
-            {"strategy_id": int(strategy_id), "run_id": int(run_id), "limit": int(limit)},
-        )
-        data = reply["data"]
-        if isinstance(data, dict):
-            if data.get("has_more") or data.get("truncated"):
-                raise RmsValidationError("RMS events history truncated")
-            items = data.get("events")
-        else:
-            items = data
-        if not isinstance(items, list) or not all(isinstance(r, dict) for r in items):
-            raise RmsValidationError("RMS events response must contain a list of event objects")
-        if len(items) >= int(limit):
-            raise RmsValidationError("RMS events history hit limit (possibly truncated)")
-        return items
-
-    def positionbook(self) -> list[dict[str, Any]]:
-        reply = self._post("/api/v1/positionbook", {})
-        data = reply["data"]
-        if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
-            raise RmsValidationError("positionbook data must be a list of objects")
-        return data
 
     def start(self, strategy_id: int, mode: str = "sandbox") -> dict[str, Any]:
         if str(mode).strip().lower() != "sandbox":
@@ -409,24 +305,6 @@ class RmsClient:
             raise RmsValidationError("RMS start data must be an object")
         return reply["data"]
 
-    def stop_owned(self, strategy_id: int, expected_run_id: int, mode: str = "sandbox") -> dict[str, Any]:
-        """Recheck active mode and run_id immediately before stopping the owned run."""
-        if str(mode).strip().lower() != "sandbox":
-            raise RmsOwnershipError(f"Refusing non-sandbox RMS stop: mode={mode!r}")
-        current = self.status(strategy_id)
-        cur_mode = str(current.get("mode", "")).strip().lower()
-        if cur_mode != "sandbox":
-            raise RmsOwnershipError(f"Active RMS mode is {cur_mode!r}, expected 'sandbox'; refusing stop")
-        active_id = current.get("active_run_id")
-        if active_id is None or int(active_id) != int(expected_run_id):
-            raise RmsOwnershipError(
-                f"Active RMS run_id {active_id!r} != expected {int(expected_run_id)}; refusing stop"
-            )
-        reply = self._post("/api/v1/strategy/stop", {"strategy_id": int(strategy_id)})
-        if not isinstance(reply["data"], dict):
-            raise RmsValidationError("RMS stop data must be an object")
-        return reply["data"]
-
 
 __all__ = [
     "RmsClient",
@@ -436,5 +314,4 @@ __all__ = [
     "classify_order",
     "filter_runs_by_ist_date",
     "validate_pair_config",
-    "verify_started_run",
 ]
