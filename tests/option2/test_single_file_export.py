@@ -51,7 +51,10 @@ def test_offline_release(tmp_path, index):
         (analyzer_script.parent / "release.json").read_text()
     )
     assert analyzer_receipt["orders_enabled"] is False
-    assert "_frozen.live.direct_runner" not in analyzer_source
+    assert "_frozen.live" not in analyzer_source
+    assert "MinuteBarBuilder" not in analyzer_source
+    assert "normalize_ws_tick" not in analyzer_source
+    assert "client.strategystart(" in analyzer_source
     assert "/api/v1/placeorder" not in analyzer_source
     subprocess.check_call([sys.executable, "-I", str(analyzer_script)])
     from datetime import date
