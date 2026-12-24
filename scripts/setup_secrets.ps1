@@ -41,10 +41,4 @@ if (-not (Test-Path $dhanExample)) {
     [System.IO.File]::WriteAllText($dhanExample, $dhanContent, $utf8NoBom)
 }
 
-$openAlgoExample = Join-Path $resolvedDir "openalgo.env.example"
-if (-not (Test-Path $openAlgoExample)) {
-    $oaContent = "OPENALGO_HOST=http://127.0.0.1:5000`r`nOPENALGO_WS_URL=ws://127.0.0.1:8765`r`nOPENALGO_API_KEY=your_openalgo_api_key`r`nOPENALGO_WEBHOOK_TOKEN=your_optional_webhook_token`r`n"
-    [System.IO.File]::WriteAllText($openAlgoExample, $oaContent, $utf8NoBom)
-}
-
 Write-Output "Secrets directory ready at $resolvedDir (user-only ACL applied; existing .env files untouched)."

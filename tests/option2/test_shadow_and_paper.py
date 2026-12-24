@@ -146,6 +146,50 @@ def test_paper_stale_quote_blocks_new_entry(tmp_path: Path) -> None:
     assert server.count_calls("/api/v1/placeorder") == 0
 
 
+def test_paper_processes_only_new_completed_history_api_bars(tmp_path: Path) -> None:
+    server = FakeOpenAlgoServer(auto_fill=True)
+    dispatcher = _make_dispatcher(tmp_path, server)
+    strategy = OrbStrategy("orb", "NIFTY", "2026-03-10")
+    quote_requests = []
+
+    def quote_provider(symbol, now_ts):
+        quote_requests.append((symbol, now_ts))
+        return {"bid": 109.8, "ask": 110.0, "ltp": 109.9, "quote_ts": now_ts}
+
+    paper = PaperEngine(
+        strategy,
+        dispatcher,
+        expiry=EXPIRY,
+        lot_size=65,
+        quote_provider=quote_provider,
+    )
+    day = AT.date().isoformat()
+    assert paper.start(day)["ok"]
+
+    start = _bar_ts(9, 15)
+    backfill = [_spot_bar(start + i * 60, 25000, 25002, 24998, 25000) for i in range(15)]
+    breakout_ts = start + 15 * 60
+    ready = breakout_ts + 62
+    paper.backfill_spot(backfill, now_ts=ready)
+
+    result = paper.on_spot_bar(
+        dict(_spot_bar(breakout_ts, 25000, 25022, 24998, 25020), source="history_api"),
+        now_ts=ready,
+    )
+    assert result["status"] == "entered"
+    assert quote_requests == [(SYM_25000, ready)]
+    assert server.count_calls("/api/v1/placeorder") == 2
+    assert paper.on_spot_bar(
+        dict(_spot_bar(breakout_ts, 25000, 25022, 24998, 25020), source="history_api"),
+        now_ts=ready,
+    )["status"] == "duplicate_bar_ignored"
+    assert paper.on_spot_bar(
+        dict(_spot_bar(breakout_ts + 60, 25020, 25022, 25018, 25020), source="history_api"),
+        now_ts=breakout_ts + 60 + 59,
+    )["status"] == "incomplete_bar"
+    assert server.count_calls("/api/v1/placeorder") == 2
+
+
 def test_paper_engine_single_strategy_lifecycle_and_independent_deadline(tmp_path: Path) -> None:
     server = FakeOpenAlgoServer(auto_fill=True)
     disp = _make_dispatcher(tmp_path, server, capital=Decimal("50000"), max_daily_loss=Decimal("5000"))

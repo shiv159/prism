@@ -45,6 +45,7 @@ class PaperEngine:
         max_quote_age_s: float = 5.0,
         limit_slippage_ticks: int = 2,
         emergency_stop_pct: float = 0.25,
+        quote_provider=None,
     ) -> None:
         if dispatcher.env != "sandbox" or dispatcher.gateway.expected_mode != "sandbox":
             raise PermissionError("PaperEngine strictly permits sandbox mode only")
@@ -71,6 +72,7 @@ class PaperEngine:
         self.max_quote_age_s = float(max_quote_age_s)
         self.limit_slippage_ticks = int(limit_slippage_ticks)
         self.emergency_stop_pct = float(emergency_stop_pct)
+        self.quote_provider = quote_provider
 
         self._bar_builder = MinuteBarBuilder()
         self._quotes: dict[str, dict[str, Any]] = {}
@@ -135,6 +137,20 @@ class PaperEngine:
         ):
             return None
         return q
+
+    def _refresh_quote(self, symbol: str, now_ts: float) -> None:
+        if self.quote_provider is None:
+            return
+        quote = self.quote_provider(symbol, now_ts)
+        if quote is not None:
+            self.on_option_quote(
+                symbol,
+                bid=float(quote["bid"]),
+                ask=float(quote["ask"]),
+                ltp=float(quote["ltp"]),
+                quote_ts=float(quote.get("quote_ts", now_ts)),
+                receipt_ts=float(quote.get("receipt_ts", now_ts)),
+            )
 
     def _marks_and_timestamps(
         self, now_ts: float
@@ -212,6 +228,8 @@ class PaperEngine:
         self._bar_builder._record_bar(self.strategy.underlying, b)
 
         session_date = ts_to_ist_date(ts)
+        if self._active_contract is not None:
+            self._refresh_quote(self._active_contract.symbol, now_ts)
         if self._active_contract and not self.dispatcher.reconcile(session_date)["ok"]:
             return {"status": "reconcile_failed"}
         marks, mark_ts = self._marks_and_timestamps(now_ts)
@@ -304,7 +322,9 @@ class PaperEngine:
         if risk["halted"]:
             return {"status": "halted", "reason": risk["reason"]}
 
-        if not self._bar_builder.is_live_emittable(ts, symbol=self.strategy.underlying):
+        if b["source"] != "history_api" and not self._bar_builder.is_live_emittable(
+            ts, symbol=self.strategy.underlying
+        ):
             return {"status": "backfill_bar_ignored", "ts": ts}
 
         entry_ts = ts + MINUTE_SECONDS
@@ -346,8 +366,14 @@ class PaperEngine:
         sig = matching[-1]
         d = self.dispatcher
         orders = d.ledger.all_orders(d.env, d.account, session_date)
-        count = sum(o["role"] == "ENTRY" and o["filled_qty"] > 0 for o in orders)
-        block = entry_block(self.strategy, ts, entry_ts, count, 0)
+        count = sum(o["role"] == "ENTRY" for o in orders)
+        block = entry_block(
+            self.strategy,
+            ts,
+            entry_ts,
+            count,
+            risk["total"] if risk["total"] is not None else Decimal("0"),
+        )
         if block:
             return {"status": "halted", "reason": block}
         contract = LockedContract(
@@ -359,6 +385,7 @@ class PaperEngine:
             tick_size=self.tick_size,
             exchange=getattr(self.strategy, "exchange", "NFO"),
         )
+        self._refresh_quote(contract.symbol, now_ts)
         fq = self._fresh_quote(contract.symbol, now_ts)
         if fq is None or fq["ask"] <= Decimal("0"):
             return {

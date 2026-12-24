@@ -43,6 +43,34 @@ def test_offline_release(tmp_path, index):
     script = build_single_file(run, d.id, tmp_path / "a")
     second = build_single_file(run, d.id, tmp_path / "b")
     assert second.read_bytes() == script.read_bytes()
+    analyzer_script = build_single_file(
+        run, d.id, tmp_path / "analyzer", purpose="analyzer"
+    )
+    analyzer_source = analyzer_script.read_text()
+    analyzer_receipt = json.loads(
+        (analyzer_script.parent / "release.json").read_text()
+    )
+    assert analyzer_receipt["orders_enabled"] is False
+    assert "_frozen.live.direct_runner" not in analyzer_source
+    assert "/api/v1/placeorder" not in analyzer_source
+    subprocess.check_call([sys.executable, "-I", str(analyzer_script)])
+    from datetime import date
+    import os
+
+    sandbox = build_single_file(
+        run, d.id, tmp_path / "sandbox", purpose="analyzer",
+        sandbox_session=date(2000, 1, 3), rms_ids=[3, 4],
+    )
+    bound = verify_single_file(sandbox, sandbox.parent / "release.json")
+    assert bound["orders_enabled"] and not bound["live_enabled"]
+    assert bound["decision_status"] == analyzer_receipt["decision_status"]
+    assert bound["rms_ids"] == [3, 4]
+    assert b"Outside authorized Analyzer session" in subprocess.check_output(
+        [sys.executable, "-I", str(sandbox)], env=dict(os.environ, STRATEGY_ID="test")
+    )
+    with pytest.raises(ValueError, match="Sandbox"):
+        build_single_file(run, d.id, tmp_path / "bad-pair", purpose="analyzer",
+                          sandbox_session=date(2000, 1, 3), rms_ids=[1, 1])
     renamed = tmp_path / "renamed upload.py"
     renamed.write_bytes(script.read_bytes())
     guard = """

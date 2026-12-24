@@ -265,11 +265,6 @@ def test_prepared_rollover_evidence_and_export(tmp_path):
             strategy_version=release["version"], config_fingerprint=release["fingerprint"],
             underlying=trade.underlying, bar_ts=trade.decision_ts, direction=1 if trade.opt_type == "CE" else -1,
         )
-    pkg = tmp_path / "package"
-    assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m", "--format", "directory", "--out", str(pkg)]) == 0
-    frozen = yaml.safe_load((pkg / "strategy.yaml").read_text())
-    assert frozen["account"]["capital"] == 30000
-    assert frozen["execution"]["slippage_ticks"] == 0
     upload = tmp_path / "single"
     assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m",
                  "--out", str(upload)]) == 0
@@ -280,7 +275,8 @@ def test_prepared_rollover_evidence_and_export(tmp_path):
     assert receipt["orders_enabled"] is False
     script = next(upload.glob("*.py")).read_text()
     assert "client.history(" in script
-    for unwanted in ("prism.live", "PRISM_APPROVAL_FILE", "subscribe_ltp", "placeorder", "hosted.runtime"):
+    assert "/api/v1/placeorder" not in script
+    for unwanted in ("PRISM_APPROVAL_FILE", "subscribe_ltp", "hosted.runtime"):
         assert unwanted not in script
     replay[-1] = str(tmp_path / "changed")
     for path in (reg, terms):

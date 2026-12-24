@@ -10,10 +10,8 @@ import pytest
 from prism.credentials import (
     CredentialError,
     DhanCreds,
-    OpenAlgoCreds,
     credentials_status,
     load_dhan,
-    load_openalgo,
     secrets_dir,
 )
 
@@ -45,74 +43,29 @@ def test_rejects_secrets_dir_inside_repo_or_data_dir(
     assert secrets_dir() == external.resolve()
 
 
-@pytest.mark.parametrize(
-    "host,ws_url",
-    [
-        ("http://0.0.0.0:5000", "ws://127.0.0.1:8765"),
-        ("http://127.0.0.1:5000", "ws://example.com:8765"),
-        ("https://example.com:5000", "ws://127.0.0.1:8765"),
-        ("ftp://127.0.0.1:5000", "ws://127.0.0.1:8765"),
-        ("http://127.0.0.1:5000", "http://127.0.0.1:8765"),
-    ],
-)
-def test_rejects_non_loopback_openalgo_urls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, ws_url: str
-) -> None:
-    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path / "data"))
-    sec = tmp_path / "secrets"
-    _write_env(
-        sec / "openalgo.env",
-        {
-            "OPENALGO_HOST": host,
-            "OPENALGO_WS_URL": ws_url,
-            "OPENALGO_API_KEY": "a" * 40,
-        },
-    )
-    with pytest.raises(CredentialError):
-        load_openalgo(sec)
-
-
-def test_redacts_secrets_in_repr_str_and_status(
+def test_redacts_dhan_secrets_in_repr_str_and_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path / "data"))
     sec = tmp_path / "secrets"
     raw_dhan_token = "DHAN_SECRET_TOKEN_9876543210_ABCDEF"
-    raw_oa_key = "OPENALGO_API_KEY_9876543210_ZYXWVU"
-    raw_webhook = "WEBHOOK_TOKEN_SECRET_1234567890"
     _write_env(
         sec / "dhan.env",
         {"DHAN_CLIENT_ID": "1100223344", "DHAN_ACCESS_TOKEN": raw_dhan_token},
     )
-    _write_env(
-        sec / "openalgo.env",
-        {
-            "OPENALGO_HOST": "http://127.0.0.1:5000",
-            "OPENALGO_WS_URL": "ws://127.0.0.1:8765",
-            "OPENALGO_API_KEY": raw_oa_key,
-            "OPENALGO_WEBHOOK_TOKEN": raw_webhook,
-        },
-    )
 
     dhan = load_dhan(sec)
-    oa = load_openalgo(sec)
     assert isinstance(dhan, DhanCreds)
-    assert isinstance(oa, OpenAlgoCreds)
     for secret in (raw_dhan_token, "1100223344"):
         assert secret not in repr(dhan)
         assert secret not in str(dhan)
-    for secret in (raw_oa_key, raw_webhook):
-        assert secret not in repr(oa)
-        assert secret not in str(oa)
 
     status = credentials_status(sec)
     dumped = json.dumps(status)
-    for secret in (raw_dhan_token, raw_oa_key, raw_webhook, "1100223344"):
+    for secret in (raw_dhan_token, "1100223344"):
         assert secret not in dumped
     assert status["dhan"]["configured"] is True
-    assert status["openalgo"]["configured"] is True
     assert status["dhan"]["fingerprint"]
-    assert status["openalgo"]["fingerprint"]
 
 
 def test_detects_placeholder_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

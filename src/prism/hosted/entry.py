@@ -21,9 +21,17 @@ def load_release(payload: str, digest: str):
     for dependency in ("pandas", "numpy", "yaml", "openalgo"):
         if find_spec(dependency) is None:
             raise SystemExit(f"Missing offline dependency: {dependency}")
-    if release["offline_only"] is not True or release["live_enabled"] is not False:
-        raise SystemExit("Offline only")
-    for name in ("_frozen", "_frozen.core", "_frozen.hosted", "_frozen.parity"):
+    if (release["offline_only"] is not (release["purpose"] == "offline")
+            or release["live_enabled"] is not False
+            or (release["orders_enabled"] and (release["purpose"] != "analyzer"
+                or not release["sandbox_session"] or not release["rms_ids"]))):
+        raise SystemExit("Invalid release permissions")
+    for name in (
+        "_frozen",
+        "_frozen.core",
+        "_frozen.hosted",
+        "_frozen.parity",
+    ):
         package = ModuleType(name)
         package.__path__ = []
         sys.modules[name] = package
@@ -52,7 +60,9 @@ def main(payload: str, digest: str):
         import os
 
         if os.environ.get("STRATEGY_ID"):
-            sys.modules["_frozen.hosted.analyzer"].run(rule)
+            sys.modules["_frozen.hosted.analyzer"].run(
+                rule, sandbox_session=release["sandbox_session"], rms_ids=release["rms_ids"]
+            )
             return
         if args.events:
             parser.error("Use an offline export for recorded event replay")

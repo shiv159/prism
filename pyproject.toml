@@ -10,9 +10,6 @@ dependencies = [
     "numpy",
     "pyyaml",
     "httpx>=0.29.0",
-    "waitress>=3.0.2",
-    "websockets>=17.4,<18",
-    "websocket-client>=1.9.2",
 ]
 
 [dependency-groups]

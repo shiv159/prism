@@ -22,7 +22,6 @@ import threading
 import httpx
 import pytest
 
-from prism.credentials import OpenAlgoCreds
 from prism.live.direct_ledger import DirectLedger, DuplicateIntentError
 from prism.live.direct_runner import (
     DirectDispatcher,
@@ -30,7 +29,6 @@ from prism.live.direct_runner import (
     RateLimitError,
     ValidationError,
 )
-from prism.live.isolation import IsolationReport
 from prism.live.oa import OpenAlgoGateway, SandboxBlockedError
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -51,25 +49,8 @@ class FakeClock:
         self.now += ms * 1_000_000
 
 
-def _isolated() -> IsolationReport:
-    return IsolationReport(
-        isolated=True,
-        checks={"all": True},
-        failures=[],
-        version="2.0.4.3",
-        head_commit="abc1234",
-        config_fingerprint="0123456789abcdef",
-        env_tracked_by_git=False,
-    )
-
-
-def _creds() -> OpenAlgoCreds:
-    return OpenAlgoCreds(
-        api_key="test-fake-key-redacted",
-        host="http://127.0.0.1:5000",
-        ws_url="ws://127.0.0.1:8765",
-        webhook_token=None,
-    )
+def _creds() -> tuple[str, str]:
+    return "http://127.0.0.1:5000", "test-fake-key-redacted"
 
 
 @dataclass
@@ -279,11 +260,9 @@ def _make_dispatcher(
     max_daily_loss: Decimal = Decimal("10000"),
     max_orders_per_second: int = 8,
     clock: FakeClock | None = None,
-    isolation: IsolationReport | None = None,
 ) -> DirectDispatcher:
     gw = OpenAlgoGateway(
-        _creds(),
-        isolation or _isolated(),
+        *_creds(),
         expected_mode="sandbox",
         transport=server.transport(),
     )
@@ -368,17 +347,26 @@ def test_order_validation_decimal_ticks_exact_contract_and_safety(tmp_path: Path
     assert server.count_calls("/api/v1/placeorder") == 1
 
 
-@pytest.mark.parametrize("mode_flag", ["analyzer_off", "isolated_off"])
-def test_sandbox_mode_guard_blocks_before_any_placeorder(tmp_path: Path, mode_flag: str) -> None:
-    server = FakeOpenAlgoServer(analyze_mode=(mode_flag != "analyzer_off"))
-    iso = (
-        _isolated()
-        if mode_flag != "isolated_off"
-        else IsolationReport(False, {"x": False}, ["not isolated"], "2.0.4.3", None, None, False)
-    )
-    disp = _make_dispatcher(tmp_path, server, isolation=iso)
+def test_non_analyzer_mode_blocks_before_any_placeorder(tmp_path: Path) -> None:
+    server = FakeOpenAlgoServer(analyze_mode=False, mode="live")
+    disp = _make_dispatcher(tmp_path, server)
     with pytest.raises(SandboxBlockedError):
         disp.enter(_req())
+    assert server.count_calls("/api/v1/placeorder") == 0
+
+
+def test_analyzer_mode_can_guard_export_without_fabricated_static_report() -> None:
+    server = FakeOpenAlgoServer()
+    gateway = OpenAlgoGateway(
+        *_creds(),
+        expected_mode="sandbox",
+        transport=server.transport(),
+    )
+    assert gateway.require_mode()["mode"] == "analyze"
+
+    server.mode = "live"
+    with pytest.raises(SandboxBlockedError):
+        gateway.require_mode()
     assert server.count_calls("/api/v1/placeorder") == 0
 
 
@@ -562,10 +550,8 @@ import json, pathlib, sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import httpx
-from prism.credentials import OpenAlgoCreds
 from prism.live.direct_ledger import DirectLedger
 from prism.live.direct_runner import DirectDispatcher, OrderRequest
-from prism.live.isolation import IsolationReport
 from prism.live.oa import OpenAlgoGateway
 
 db_path, lock_path, log_path, tag = sys.argv[1:5]
@@ -579,8 +565,8 @@ def handle(req):
     return httpx.Response(404, json={'status': 'error'})
 
 gw = OpenAlgoGateway(
-    OpenAlgoCreds(host='http://127.0.0.1:5000', ws_url='ws://127.0.0.1:8765', api_key='fake', webhook_token=None),
-    IsolationReport(True, {'all': True}, [], '2.0.4.3', None, None, False),
+    'http://127.0.0.1:5000',
+    'fake',
     expected_mode='sandbox',
     transport=httpx.MockTransport(handle),
 )

@@ -1,9 +1,4 @@
-"""Offline frozen strategy package exporter and integrity verifier (Task 9).
-
-Copies the tested core and, for Prism ownership, the session adapter for one
-strategy into a fresh immutable release directory. Never includes secrets, DuckDB,
-market archives, or ledgers, and never contacts any broker or host.
-"""
+"""Build and verify the frozen strategy package used by the single-file exporter."""
 
 from __future__ import annotations
 
@@ -38,16 +33,6 @@ _CORE_FILES = (
 
 _PACKAGE_REL_FILES = _CORE_FILES + (
     "prism/core/bars.py",
-    "prism/credentials.py",
-    "prism/lock.py",
-    "prism/live/__init__.py",
-    "prism/live/bar_builder.py",
-    "prism/live/direct_ledger.py",
-    "prism/live/direct_runner.py",
-    "prism/live/isolation.py",
-    "prism/live/oa.py",
-    "prism/live/paper_runner.py",
-    "prism/live/session.py",
 )
 
 _FORBIDDEN_SUFFIXES = frozenset({".env", ".duckdb", ".sqlite", ".sqlite3", ".db", ".pem", ".key"})
@@ -56,30 +41,6 @@ _SECRET_PATTERNS = (
     re.compile(r"OPENALGO_API_KEY\s*="),
     re.compile(r"BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY"),
 )
-
-_LAUNCHER_SOURCE = '''"""Thin immutable release launcher. Contains NO strategy logic."""
-
-from __future__ import annotations
-
-from pathlib import Path
-import sys
-
-
-def main() -> int:
-    pkg_dir = Path(__file__).resolve().parent
-    src_dir = str(pkg_dir / "src")
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
-    from prism.live.session import launch_from_package
-
-    launch_from_package(pkg_dir)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
 
 _OPENALGO_LAUNCHER_SOURCE = '''"""Verify an OpenAlgo-owned package offline. Never authorize or start a session."""
 
@@ -144,14 +105,11 @@ def _runtime_versions() -> dict[str, str]:
     return versions
 
 
-def export_strategy(run_dir: Path, strategy_id: str, out: Path, *, execution_owner: str = "prism") -> Path:
+def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
     """Export one selected tested strategy from `run_dir` into fresh release dir `out`.
 
     Returns the path to the generated release `manifest.json`.
     """
-    if execution_owner not in ("prism", "openalgo"):
-        raise ValueError(f"Unknown execution owner: {execution_owner!r}")
-    external = execution_owner == "openalgo"
     run_path = Path(run_dir)
     out_path = Path(out)
     if out_path.exists():
@@ -217,7 +175,7 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path, *, execution_own
     out_path.mkdir(parents=True, exist_ok=False)
     try:
         file_hashes: dict[str, str] = {}
-        for rel in (_CORE_FILES if external else _PACKAGE_REL_FILES):
+        for rel in _CORE_FILES:
             src_file = _SRC_ROOT / rel
             if not src_file.is_file():
                 raise FileNotFoundError(f"Missing required package source file: {src_file}")
@@ -241,13 +199,7 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path, *, execution_own
             "mode_expected": "sandbox",
             "account": {"capital": float(run_manifest.get("capital", cfg.capital))},
             "execution": execution,
-            "routes": {} if external else {
-                "analyzer": {
-                    "adapter": "direct",
-                    "mode_expected": "sandbox",
-                    "live_enabled": False,
-                }
-            },
+            "routes": {},
             "strategies": [
                 {
                     "id": defn.id,
@@ -285,13 +237,13 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path, *, execution_own
         (out_path / "strategy.yaml").write_bytes(yaml_bytes)
         file_hashes["strategy.yaml"] = _sha256_bytes(yaml_bytes)
 
-        launcher_bytes = (_OPENALGO_LAUNCHER_SOURCE if external else _LAUNCHER_SOURCE).encode("utf-8")
+        launcher_bytes = _OPENALGO_LAUNCHER_SOURCE.encode("utf-8")
         (out_path / "launcher.py").write_bytes(launcher_bytes)
         file_hashes["launcher.py"] = _sha256_bytes(launcher_bytes)
 
         release_manifest: dict[str, Any] = {
             "schema_version": 1,
-            "execution_owner": execution_owner,
+            "execution_owner": "openalgo",
             "origin_run_id": str(run_manifest.get("run_id", run_path.name)),
             "strategy_id": defn.id,
             "strategy_version": defn.version,

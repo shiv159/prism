@@ -50,6 +50,19 @@ def test_broker_prefix_matches_full_session(definition, zone):
         analyzer.evaluate_close(frame.drop(frame.index[5]), rule, OPEN, OPEN + 960)
 
 
+@pytest.mark.parametrize(
+    "host",
+    ["https://example.com:5000", "http://127.0.0.1:5000/unexpected"],
+)
+def test_analyzer_rejects_nonlocal_hosts_before_api_use(monkeypatch, host):
+    monkeypatch.setenv("OPENALGO_HOST", host)
+    monkeypatch.setenv("OPENALGO_API_KEY", "local-test-key")
+    monkeypatch.setenv("STRATEGY_ID", "temporary-test")
+
+    with pytest.raises(ValueError, match="Invalid Analyzer environment"):
+        analyzer._validate_environment()
+
+
 def test_analyzer_clock_and_no_live_fallback(monkeypatch, capsys):
     import json
 
@@ -62,7 +75,14 @@ def test_analyzer_clock_and_no_live_fallback(monkeypatch, capsys):
         calls = 0
 
         def analyzerstatus(self):
-            return {"data": {"analyze_mode": self.calls == 0}}
+            enabled = self.calls == 0
+            return {
+                "status": "success",
+                "data": {
+                    "analyze_mode": enabled,
+                    "mode": "analyze" if enabled else "live",
+                },
+            }
 
         def history(self, **kwargs):
             self.calls += 1
@@ -85,3 +105,52 @@ def test_analyzer_clock_and_no_live_fallback(monkeypatch, capsys):
     decision = json.loads(capsys.readouterr().out)
     assert decision["signal"]["side"] == "CE"
     assert decision["bar"]["ts"] == OPEN + 900
+
+
+@pytest.mark.parametrize("case", ["start", "busy", "live", "limit", "loss", "drift", "partial", "stale"])
+def test_rms_handoff(monkeypatch, case):
+    rule = RULES[1]
+    close = OPEN + 960
+    monkeypatch.setattr(analyzer, "now", lambda: close + (6 if case == "stale" else 2))
+    calls = []
+
+    class Host:
+        def analyzerstatus(self):
+            return dict(status="success", data=dict(analyze_mode=case != "live", mode="analyze"))
+
+        def strategystatus(self, *, strategy_id):
+            leg = dict(option_type="CE" if strategy_id == 1 else "PE", segment="options",
+                       position="B", lots=1, expiry="weekly", strike_mode="atm", atm_offset="ATM",
+                       risk_unit="percent", sl_pts=25 if case == "drift" else 20, target_pts=40)
+            data = dict(id=strategy_id, underlying="NIFTY", underlying_exchange="NSE_INDEX",
+                        product="MIS", pricetype="MARKET", strategy_kind="batch",
+                        strategy_type="intraday", exit_time="15:05", scheduler=None,
+                        overall_sl_mtm=2400, overall_target_mtm=None, trail_sl_to_entry=False,
+                        lock_profit=None, entry_time=None, live_enabled=False, legs=[leg],
+                        status="running" if case == "busy" else "stopped", current_run_id=None)
+            return dict(status="success", data=data, run=None)
+
+        def strategyruns(self, *, strategy_id, limit):
+            rows = []
+            if case == "limit" or (case == "loss" and strategy_id == 1):
+                rows.append(dict(strategy_id=strategy_id, started_at="2026-12-24T09:20:00+05:30",
+                                 stopped_at="2026-12-24T09:21:00+05:30", mode="sandbox",
+                                 pnl_realized=-2500 if case == "loss" else 0))
+            return dict(status="success", data=rows)
+
+        def strategystart(self, **kwargs):
+            calls.append(kwargs)
+            return dict(status="success", mode="sandbox", run_id=8,
+                        legs=[dict(ok=True, acknowledged=case != "partial", symbol="TESTPE")])
+
+    def start():
+        return analyzer.start_rms(Host(), rule, dict(ts=close-60, side="PE"), close, [1, 2])
+
+    if case in ("live", "drift", "partial", "stale"):
+        with pytest.raises(RuntimeError):
+            start()
+    elif case == "start":
+        assert start() == dict(run_id=8, symbol="TESTPE")
+    else:
+        assert start() == ("busy" if case == "busy" else "daily_limit")
+    assert calls == ([dict(strategy_id=2, mode="sandbox")] if case in ("start", "partial") else [])

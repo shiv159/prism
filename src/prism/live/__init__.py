@@ -1,1 +1,1 @@
-"""PRISM Option 2 thin live OpenAlgo Strategy RMS layer."""
+"""Sandbox order primitives embedded in standalone OpenAlgo exports."""

@@ -4,9 +4,7 @@
 
 Prism is a local workbench for intraday NIFTY option buying. Write a rule once, backtest separate strategies on verified contracts, compare after costs and hand one selected version to OpenAlgo Analyzer.
 
-**[Start with the research and OpenAlgo export plan](docs/superpowers/plans/2026-12-23-prism-research-and-openalgo-export.md).** The [Option B Lite guide](docs/superpowers/plans/2026-12-21-option-b-lite.md) covers the historical research workflow.
-
-**Gate 1 remains on HOLD.** No verified five-year result or qualified paper session exists. Live execution stays disabled. Positive in-sample results remain inconclusive until holdout and stress validation are available. The default export records decisions in OpenAlgo Analyzer and cannot place orders.
+**Research is not a profitability claim.** Historical comparisons do not guarantee future results. Research exports default to recording decisions in Analyze mode. [Enable sandbox entries for one session](docs/rms-binding.md). OpenAlgo RMS owns sandbox orders and exits. Live execution stays disabled.
 
 | Current command | What it does today |
 |---|---|
@@ -14,7 +12,7 @@ Prism is a local workbench for intraday NIFTY option buying. Write a rule once, 
 | `data prepare` | Read-only DuckDB planning manifest, coverage report, and missing-window estimate (returns exit 1 when diagnostic-only / incomplete) |
 | `backtest` | Replays a prepared manifest using dated contract terms. The legacy CSV mode uses a single manual expiry for fixtures |
 | `compare` | Prints `comparison.json` from a completed run directory |
-| `export` | Exports one selected tested strategy into a fresh immutable release directory offline (no secrets, DB, or network) |
+| `export` | Builds one standalone Python strategy for OpenAlgo Analyzer or offline replay |
 
 ## Run a strategy in OpenAlgo Analyzer
 
@@ -24,7 +22,7 @@ Prism is a local workbench for intraday NIFTY option buying. Write a rule once, 
 ./start.ps1 export --run run --strategy ema_nifty_1m --out release
 ~~~
 
-Upload the generated Python file in **OpenAlgo Python Strategies** and set its schedule. OpenAlgo provides the API key and host, starts and stops the script, and keeps its log. Prism can be closed. The [hosting guide](docs/openalgo-hosting.md) explains the candle timing and log fields.
+Upload the generated Python file in **OpenAlgo Python Strategies** and set its schedule. Keep OpenAlgo in Analyze mode; the export fails closed if Analyze mode, contract verification, quotes or reconciliation are unavailable. OpenAlgo starts and stops the script and keeps its log. Prism can be closed. The [hosting guide](docs/openalgo-hosting.md) explains the safety checks and candle timing.
 
 ## Compare data and replay archived recordings offline
 
@@ -37,14 +35,11 @@ $env:PYTHONPATH = 'src'
 & $py -m prism.app parity replay --run run --strategy orb_nifty_1m --events recorded.jsonl --out replay
 & $py -m prism.app export --run run --strategy orb_nifty_1m --purpose offline --out offline-release
 & $py -I offline-release/orb_nifty_1m_v1_0.py --events recorded.jsonl
-& $py -m prism.app parity execution --events recorded.jsonl --rms snapshot.json --run run --out execution-check
 ~~~
 
 Use CSV or Parquet with `ts,open,high,low,close`, or a local DuckDB file with a manifest `table` name. Declare `volume_basis`, `volume_unit`, `oi_unit` and `tick_size` only where known. Options need `underlying,expiry,strike,opt_type`. Rolling rows need expiry flag/code plus manifest paths `expiry_registry` and `contract_terms`. The comparison writes `summary.json` and `differences.csv`. Missing rows and price drift still need review.
 
-Replay consumes ordered, checksummed JSONL from [EvidenceWriter](src/prism/hosted/evidence.py). See the [fixture](tests/option2/test_parity_replay.py) for bar and decision records. Add `--against other.jsonl` to measure input and signal changes on a second tape separately. An incomplete or no-positive-signal comparison cannot pass. Native OpenAlgo stdout logs are separate from these legacy tapes.
-
-See the [parity runbook](docs/parity-runbook.md), [RMS binding](docs/rms-binding.md) and [cutover audit](docs/cutover.md) for archived session evidence. Inspect `execution-check/qualification.json` and `execution-check/report.md` for contract, order, fill, exposure, timing, cost and P&L comparisons. These reports do not grant deployment approval.
+Replay consumes ordered, checksummed JSONL from [EvidenceWriter](src/prism/hosted/evidence.py). See the [fixture](tests/option2/test_parity_replay.py) for bar and decision records. Add `--against other.jsonl` to measure input and signal changes on a second tape separately.
 
 ## Run the offline checks
 
@@ -73,7 +68,6 @@ Optional checks in the same shell use mock transports and an offline manifest. N
 ```powershell
 & $py scripts/validate_dhan.py --mock
 & $py scripts/validate_dhan.py --dry-run
-& $py scripts/qualify_openalgo.py --mock
 ```
 
 ## Inspect historical coverage

@@ -12,11 +12,9 @@ execution:
   max_quote_age_seconds: 5.0
 routes:
   analyzer:
-    adapter: direct
+    adapter: openalgo_rms
     mode_expected: sandbox
     live_enabled: false
-    max_orders_per_second: 8
-    note: "Single selected strategy at a time; batch/webhook routes frozen."
 # Each strategy sets its own Spot reward multiple. rr: 2.0 means 1:2 risk/reward.
 # Target distance = rr times the distance from the signal close to its Spot stop.
 strategies:

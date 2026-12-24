@@ -1,6 +1,7 @@
 """Offline distribution of a fixed, reviewed module closure."""
 
 import ast
+from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -31,14 +32,12 @@ _MODULES = _CORE + (
     "hosted.evidence",
     "parity.replay",
 )
-_OBSERVE = ("core.bars", "hosted.feed", "hosted.policy")
-_RMS = ("hosted.guard", "hosted.rms")
 
 
 def verify_single_file(script: Path, receipt: Path) -> dict:
     record = json.loads(receipt.read_bytes())
     if (
-        record.get("offline_only") is not True
+        record.get("offline_only") is not (record.get("purpose") == "offline")
         or record.get("live_enabled") is not False
         or _sha256_file(script) != record.get("sha256")
     ):
@@ -56,11 +55,6 @@ def _module(name: str, hashes: dict, allowed: tuple[str, ...]) -> str:
     source = data.decode()
     if name == "core.context":
         source = source.split("def source_revision_and_hashes(", 1)[0]
-    if name == "hosted.runtime" and "hosted.rms" not in allowed:
-        source = source.replace(
-            "from prism.hosted.rms import reconcile_pair, request_start",
-            'raise ValueError("Observation has no RMS adapter")',
-        )
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
             "prism."
@@ -76,14 +70,11 @@ def build_single_file(
     out: Path,
     *,
     purpose: str = "offline",
-    qualification: Path | None = None,
+    sandbox_session: date | None = None,
+    rms_ids: list[int] | None = None,
 ) -> Path:
-    if purpose not in ("offline", "analyzer", "observe", "sandbox") or (
-        purpose in ("offline", "analyzer")
-    ) != (qualification is None):
-        raise ValueError(
-            "Qualification is required only for observe and sandbox builds"
-        )
+    if purpose not in ("offline", "analyzer"):
+        raise ValueError("Export purpose must be offline or analyzer")
     if out.exists():
         raise FileExistsError(out)
     run = json.loads((run_dir / "manifest.json").read_bytes())
@@ -107,7 +98,7 @@ def build_single_file(
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         package = Path(tmp) / "checked"
-        export_strategy(run_dir, strategy_id, package, execution_owner="openalgo")
+        export_strategy(run_dir, strategy_id, package)
         manifest = verify_package_manifest(package)
         config = yaml.safe_load((package / "strategy.yaml").read_bytes())
         (rule,) = registry_from_mapping(config).strategies
@@ -133,10 +124,20 @@ def build_single_file(
                 "runtime_versions",
             )
         }
+        if sandbox_session is not None or rms_ids is not None:
+            if (purpose != "analyzer" or type(sandbox_session) is not date
+                    or not rms_ids or len(rms_ids) != 2 or len(set(rms_ids)) != 2
+                    or any(type(i) is not int or i <= 0 for i in rms_ids)
+                    or run["exit_mode"] != "premium" or rule.strike_offset != 0
+                    or rule.expiry_policy != "nearest_verified"):
+                raise ValueError("Sandbox requires one date, a distinct CE/PE pair and ATM premium exits")
         record.update(
             contract,
             purpose=purpose,
-            offline_only=True,
+            sandbox_session=sandbox_session.isoformat() if sandbox_session else None,
+            rms_ids=rms_ids,
+            orders_enabled=sandbox_session is not None,
+            offline_only=purpose == "offline",
             live_enabled=False,
             format_version=1,
             comparison_sha256=run["comparison_sha256"],
@@ -151,28 +152,6 @@ def build_single_file(
         if purpose == "analyzer":
             allowed = _CORE + ("core.bars", "hosted.analyzer")
             record["decision_source"] = "OpenAlgo history api"
-            record["orders_enabled"] = False
-        if qualification is not None:
-            from prism.qualification import bind_qualification
-
-            if (
-                run.get("evidence_complete") is not True
-                or run.get("offline_only") is not True
-            ):
-                raise ValueError("Qualification needs a complete prepared offline run")
-            if run["exit_mode"] != "premium":
-                raise ValueError("Hosted qualification requires premium exits")
-            if hashes.get("src/prism/qualification.py") != _sha256_file(
-                _SRC_ROOT / "prism/qualification.py"
-            ):
-                raise ValueError("Changed qualification code")
-            bind_qualification(record, qualification)
-            allowed += _OBSERVE
-            if purpose == "sandbox":
-                allowed += _RMS
-            allowed += ("hosted.runtime",)
-            if purpose == "observe":
-                allowed += ("hosted.observation",)
         modules = [
             ("_frozen." + name, _module(name, hashes, allowed)) for name in allowed
         ]
@@ -185,20 +164,6 @@ def build_single_file(
         )
         digest = sha256(payload.encode()).hexdigest()
         source = entry + f"\n_PAYLOAD = {payload!r}\n_DIGEST = {digest!r}\n"
-        if qualification is not None:
-            source += '''
-def run_fixture(identity, approval, client, clock, recorder, guard=None):
-    """Rehearse on an injected offline host. No environment-based activation."""
-    if getattr(client, "offline_fixture", None) is not True:
-        raise ValueError("Only injected offline fixtures are permitted")
-    release, rule = load_release(_PAYLOAD, _DIGEST)
-    release["sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    for key in ("host_script_id", "account_alias", "rms_ids", "rms_config_digest"):
-        if key in identity:
-            release[key] = identity[key]
-    return sys.modules["_frozen.hosted.runtime"].run_hosted(
-        release, rule, approval, client, clock, recorder, guard)
-'''
         source += '\nif __name__ == "__main__":\n    main(_PAYLOAD, _DIGEST)\n'
         stage = Path(tmp) / "release"
         stage.mkdir()

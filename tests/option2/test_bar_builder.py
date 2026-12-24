@@ -118,7 +118,7 @@ def test_two_live_closes() -> None:
 
 def test_history_overlap_once() -> None:
     import pandas as pd
-    from prism.live.runner import is_bar_fresh, merge_history_and_closed, normalize_history
+    from prism.core.bars import normalize_history
 
     # Subscribe before history fetch: buffer ticks covering 09:59 (closes during startup!) and 10:00.
     builder = MinuteBarBuilder()
@@ -144,52 +144,13 @@ def test_history_overlap_once() -> None:
     assert [b["ts"] for b in hist_bars] == [int(_ts(9, 58)), int(_ts(9, 59))]
 
     report = builder.apply_backfill("NIFTY", hist_bars, now_ts=_ts(10, 0, 3))
-    merged, conflicts = merge_history_and_closed(hist_bars, report["newly_closed_bars"])
-    assert conflicts == []
-    # 09:59 appears strictly once!
-    ts_list = [b["ts"] for b in merged]
+    assert report["newly_closed_bars"] == []
+    ts_list = builder.history_frame("NIFTY")["ts"].tolist()
     assert ts_list.count(int(_ts(9, 59))) == 1
     assert builder.is_live_emittable(int(_ts(9, 59)), symbol="NIFTY") is False
 
-    # Freshness: max 5s since candle close; rejects future and stale bars.
-    assert is_bar_fresh(int(_ts(9, 59)), now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is True
-    assert is_bar_fresh(int(_ts(9, 59)), now_ts=_ts(10, 0, 6), max_age_seconds=5.0) is False
-    assert is_bar_fresh(int(_ts(10, 0)), now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is False
-    assert is_bar_fresh(int(_ts(9, 59)) + 15, now_ts=_ts(10, 0, 3), max_age_seconds=5.0) is False
-
-
-def test_late_start() -> None:
-    from prism.live.runner import validate_history_availability
-
-    # Legitimate pre-open start (09:05 IST) allows empty current-day history.
-    ok_pre, reason_pre = validate_history_availability([], session_date="2026-03-09", now_ts=_ts(9, 5, 0))
-    assert ok_pre is True and reason_pre == "pre_open"
-
-    # After open (10:00 IST), empty history or missing 09:15 open is unavailable.
-    ok_empty, reason_empty = validate_history_availability([], session_date="2026-03-09", now_ts=_ts(10, 0, 2))
-    assert ok_empty is False and reason_empty == "history_empty"
-
-    missing_open = [{"ts": int(_ts(9, 16)), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}]
-    ok_open, reason_open = validate_history_availability(missing_open, session_date="2026-03-09", now_ts=_ts(10, 0, 2))
-    assert ok_open is False and reason_open == "missing_opening_bar"
-
-    # Valid late start with 09:15..09:59 contiguous -> ready, prior history still optional unless required.
-    bars = [
-        {"ts": int(_ts(9, 15)) + i * 60, "open": 25000.0, "high": 25002.0, "low": 24998.0, "close": 25000.0, "volume": 1.0}
-        for i in range(45)
-    ]
-    ok_late, reason_late = validate_history_availability(bars, session_date="2026-03-09", now_ts=_ts(10, 0, 2))
-    assert ok_late is True and reason_late == "ok"
-
-    ok_prior, reason_prior = validate_history_availability(
-        bars, session_date="2026-03-09", now_ts=_ts(10, 0, 2), require_prior_session=True
-    )
-    assert ok_prior is False and reason_prior == "missing_prior_session"
-
 
 def test_gap_persists() -> None:
-    from prism.live.runner import FeedSilenceWatchdog
-
     builder = MinuteBarBuilder()
     builder.on_tick("NIFTY", 25000.0, _ts(9, 30, 5), receipt_ts=_ts(9, 30, 5))
     # Jump straight to 09:32 -> 09:31 is confirmed intraday gap!
@@ -200,13 +161,6 @@ def test_gap_persists() -> None:
     # Even after subsequent clean minutes, gap flag remains latched for the session.
     builder.on_tick("NIFTY", 25006.0, _ts(9, 33, 1), receipt_ts=_ts(9, 33, 1))
     assert builder.has_gap_or_conflict("NIFTY") is True
-
-    # FeedSilenceWatchdog detects 3 minutes (180s) of silence independently of ticks.
-    wd = FeedSilenceWatchdog(max_silence_seconds=180.0, started_ts=_ts(9, 30, 0))
-    assert wd.is_silent(_ts(9, 32, 59)) is False
-    assert wd.is_silent(_ts(9, 33, 0)) is True
-    wd.record_tick(_ts(9, 33, 1))
-    assert wd.is_silent(_ts(9, 34, 0)) is False
 
 
 def test_review_fixes_multisession_backfill_and_nonfinite_ticks() -> None:

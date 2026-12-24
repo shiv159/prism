@@ -176,7 +176,9 @@ def test_no_private_openalgo_imports() -> None:
                         else:
                             assert rel == "core/reference.py", f"{node.module} imported in {rel}"
                     if node.module == "openalgo.api" or (node.module == "openalgo" and any(a.name == "api" for a in node.names)):
-                        raise AssertionError(f"openalgo.api imported outside live/oa.py: {rel}")
+                        assert rel in {"live/oa.py", "hosted/analyzer.py"}, (
+                            f"openalgo.api imported from unexpected module: {rel}"
+                        )
 
 def test_rms_midpoint_rounding_and_offsets():
     for spot, atm in [(25024.99, 25000), (25025, 25000), (25025.01, 25050), (25075, 25100)]:

@@ -1,5 +1,7 @@
 # Prism research and OpenAlgo strategy export implementation plan
 
+> Superseded: this historical plan describes retired Prism runners, RMS tracking and earlier export modes. The current supported workflow is in [README](../../../README.md) and [OpenAlgo hosting](../../openalgo-hosting.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal** — Research and backtest in Prism, upload one reproducible Python file to OpenAlgo, and verify hosted decisions and Analyzer outcomes without a second Prism process.

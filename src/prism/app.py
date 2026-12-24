@@ -42,7 +42,7 @@ def _write_json(content: str, out_path: str | None) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prism",
-        description="Prism MVP: NIFTY options research, offline export, and OpenAlgo export.",
+        description="Prism NIFTY options research, backtesting, comparison and export.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -108,20 +108,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--run", required=True, help="Completed run directory containing comparison.json.")
     p_cmp.add_argument("--json", action="store_true", help="Emit raw JSON instead of concise table.")
 
-    p_exp = sub.add_parser("export", help="Export one tested strategy from a run directory offline.")
+    p_exp = sub.add_parser("export", help="Export one tested strategy for OpenAlgo Analyzer.")
     p_exp.add_argument("--run", required=True, help="Completed run directory.")
     p_exp.add_argument("--strategy", required=True, help="Single strategy ID to export.")
     p_exp.add_argument("--out", required=True, help="Fresh release output directory.")
     p_exp.add_argument(
-        "--execution-owner", choices=("openalgo",), default="openalgo",
-        help="OpenAlgo hosts the exported strategy.",
+        "--purpose",
+        choices=("analyzer", "offline"),
+        default="analyzer",
+        help="Analyzer records decisions by default; offline disables broker access.",
     )
-    p_exp.add_argument("--format", choices=("directory", "single-py"), default="single-py")
-    p_exp.add_argument("--purpose", choices=("analyzer", "offline"), default=None,
-                       help="Default single file records decisions in OpenAlgo Analyzer.")
+    p_exp.add_argument("--sandbox-session", type=date.fromisoformat, help="Single IST date for Analyzer orders")
+    p_exp.add_argument("--rms-ids", type=int, nargs=2, metavar=("CE", "PE"))
     parity = sub.add_parser("parity").add_subparsers(dest="check", required=True)
-    for name, fields in (("bars", ("left", "right")), ("replay", ("run", "events", "strategy")),
-                         ("execution", ("events", "rms", "run"))):
+    for name, fields in (("bars", ("left", "right")), ("replay", ("run", "events", "strategy"))):
         cmd = parity.add_parser(name)
         for field in (*fields, "out"):
             cmd.add_argument("--" + field, required=True, type=str if field == "strategy" else Path)
@@ -689,26 +689,27 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    from prism.export import export_strategy
-
     try:
-        if args.format == "single-py":
-            from prism.single_file import build_single_file
-            purpose = args.purpose or "analyzer"
-            script = build_single_file(Path(args.run), args.strategy, Path(args.out),
-                                       purpose=purpose)
-            print(json.dumps({"script": str(script), "purpose": purpose, "live_enabled": False}))
-            return 0
-        if args.purpose not in (None, "offline"):
-            raise ValueError("Analyzer requires single-py format")
-        manifest_path = export_strategy(
-            Path(args.run), args.strategy, Path(args.out), execution_owner=args.execution_owner
+        from prism.single_file import build_single_file
+
+        script = build_single_file(
+            Path(args.run), args.strategy, Path(args.out), purpose=args.purpose,
+            sandbox_session=args.sandbox_session, rms_ids=args.rms_ids,
         )
+        print(
+            json.dumps(
+                {
+                    "script": str(script),
+                    "purpose": args.purpose,
+                    "orders_enabled": json.loads((script.parent / "release.json").read_bytes())["orders_enabled"],
+                    "live_enabled": False,
+                }
+            )
+        )
+        return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps({"status": "exported", "manifest": str(manifest_path), "live_enabled": False}, indent=2))
-    return 0
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
@@ -784,9 +785,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.check == "bars":
                 from prism.parity import compare
                 return compare.run(args.left, args.right, args.out)
-            if args.check == "execution":
-                from prism.parity import execution
-                return execution.run(args.events, args.rms, args.run, args.out)
             from prism.parity import report
             return report.run(args.run, args.strategy, args.events, args.out, against=args.against,
                               receipt=args.receipt, installed=args.installed)
