@@ -13,8 +13,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from prism.live.bar_builder import MinuteBarBuilder
-from prism.live.oa import normalize_ws_tick
+from prism.core.bars import MinuteBarBuilder, normalize_ws_tick
 
 if TYPE_CHECKING:
     from prism.live.paper_runner import PaperEngine

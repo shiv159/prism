@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+import json
+from hashlib import sha256
 from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
@@ -424,6 +426,7 @@ class BoundStrategy:
     resolved: ResolvedRule
     expiry: str
     brokerage_per_order: float = 20.0
+    config_fingerprint: str = ""
 
     @property
     def name(self) -> str:
@@ -540,7 +543,7 @@ def resolve_rule(defn: StrategyDefinition) -> ResolvedRule:
     if defn.side_filter not in ("BOTH", "CE", "PE"):
         raise ValueError(f"Invalid side_filter {defn.side_filter!r} (id={defn.id!r})")
     validate_cutoffs(defn.exit_at, defn.square_off_cutoff, entry_until=defn.entry_until)
-    reqs = spec.requirements(validated)
+    reqs = replace(spec.requirements(validated), signal_symbol=defn.underlying)
     return ResolvedRule(
         definition=defn,
         requirements=reqs,
@@ -559,6 +562,8 @@ def build_strategy_instance(
     defn: StrategyDefinition,
     expiry: str,
     brokerage: float = 20.0,
+    *,
+    config_fingerprint: str = "",
 ) -> BoundStrategy:
     """Instantiate a BoundStrategy for any registered rule without rule-kind branches."""
     resolved = resolve_rule(defn)
@@ -566,6 +571,7 @@ def build_strategy_instance(
         resolved=resolved,
         expiry=str(expiry),
         brokerage_per_order=float(brokerage),
+        config_fingerprint=config_fingerprint,
     )
 
 
@@ -578,9 +584,29 @@ class RegistryConfig:
     routes: dict[str, Any]
 
 
+def resolve_inputs(defn: StrategyDefinition) -> DataRequirements:
+    return resolve_rule(defn).requirements
+
+
+def release_contract(defn: StrategyDefinition, exit_mode: str) -> dict:
+    requirements = asdict(resolve_inputs(defn))
+    requirements["execution"] = dict(
+        exchange=defn.exchange, expiry=defn.expiry_policy, offset=defn.strike_offset,
+        step=defn.strike_step, lot_size=defn.lot_size, terms="dated_lot_tick_step",
+        strike="decision_close_ties_even", fill="fixed_contract_next_open_adverse_ticks",
+        exit_mode=exit_mode, fill_priority="stop_first",
+    )
+    encoded = json.dumps(requirements, sort_keys=True, separators=(",", ":"))
+    return {"requirements": json.loads(encoded), "requirements_sha256": sha256(encoded.encode()).hexdigest()}
+
+
 def load_strategy_registry(path: Path | str) -> RegistryConfig:
     """Load and validate strategies separately from execution route definitions."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return registry_from_mapping(raw)
+
+
+def registry_from_mapping(raw: dict) -> RegistryConfig:
     if not isinstance(raw, dict):
         raise ValueError("Strategy config root must be a YAML mapping")
 

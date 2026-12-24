@@ -1,7 +1,4 @@
-"""Unified Prism MVP CLI: offline backtest comparison, offline export, guarded sandbox paper.
-
-No live execution mode or --live flag exists in this CLI.
-"""
+"""Prism research, backtesting, offline comparison and strategy export."""
 
 from __future__ import annotations
 
@@ -13,7 +10,6 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any
 
 import pandas as pd
 
@@ -30,6 +26,7 @@ from prism.core.registry import (
     load_strategy_registry,
     optimization_parameters,
     strategy_fingerprint,
+    release_contract,
 )
 
 
@@ -45,7 +42,7 @@ def _write_json(content: str, out_path: str | None) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prism",
-        description="Prism MVP: NIFTY options research, offline export, and sandbox-only Analyzer CLI.",
+        description="Prism MVP: NIFTY options research, offline export, and OpenAlgo export.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -93,37 +90,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--min-trades", type=int, default=30)
     p_bt.add_argument("--out", default=None)
 
-    p_run = sub.add_parser(
-        "run",
-        help="Run one qualified strategy configuration in OpenAlgo Strategy RMS sandbox.",
-    )
-    p_run.add_argument("--openalgo-feed", action="store_true", help="Attach spot feed and submit sandbox entries.")
-    p_run.add_argument("--config", default="config/strategies.yaml")
-    p_run.add_argument("--strategy", required=True)
-    p_run.add_argument("--ce-rms-id", type=int, required=True)
-    p_run.add_argument("--pe-rms-id", type=int, required=True)
-    p_run.add_argument("--mode", default="sandbox", help="Execution mode (sandbox only; live refused).")
-    p_run.add_argument("--expiry", default=None, help="Expected expiry date YYYY-MM-DD.")
-    p_run.add_argument("--data-dir", default=None, help="Runtime state/artifacts directory outside Git.")
-
-    p_pa = sub.add_parser(
-        "paper",
-        help="Check OpenAlgo Analyzer isolation only. Does not start a session.",
-    )
-    p_pa.add_argument("--config", default="config/strategies.yaml")
-    p_pa.add_argument("--strategy-id", required=True)
-    p_pa.add_argument("--expiry", required=True)
-    p_pa.add_argument(
-        "--openalgo-dir",
-        default=None,
-        help="Path to local isolated OpenAlgo checkout for static isolation verification.",
-    )
-    p_pa.add_argument(
-        "--authorize-sandbox-orders",
-        action="store_true",
-        help="Explicitly authorize sandbox-only Analyzer order submission (required).",
-    )
-
     p_data = sub.add_parser("data", help="Read-only historical data preparation utilities.")
     data_sub = p_data.add_subparsers(dest="data_command", required=True)
     p_prep = data_sub.add_parser(
@@ -146,6 +112,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--run", required=True, help="Completed run directory.")
     p_exp.add_argument("--strategy", required=True, help="Single strategy ID to export.")
     p_exp.add_argument("--out", required=True, help="Fresh release output directory.")
+    p_exp.add_argument(
+        "--execution-owner", choices=("openalgo",), default="openalgo",
+        help="OpenAlgo hosts the exported strategy.",
+    )
+    p_exp.add_argument("--format", choices=("directory", "single-py"), default="single-py")
+    p_exp.add_argument("--purpose", choices=("analyzer", "offline"), default=None,
+                       help="Default single file records decisions in OpenAlgo Analyzer.")
+    parity = sub.add_parser("parity").add_subparsers(dest="check", required=True)
+    for name, fields in (("bars", ("left", "right")), ("replay", ("run", "events", "strategy")),
+                         ("execution", ("events", "rms", "run"))):
+        cmd = parity.add_parser(name)
+        for field in (*fields, "out"):
+            cmd.add_argument("--" + field, required=True, type=str if field == "strategy" else Path)
+        if name == "replay":
+            cmd.add_argument("--against", type=Path, help="Compare signals on a second input tape")
+            cmd.add_argument("--receipt", type=Path, help="Trusted release.json for hosted replay")
+            cmd.add_argument("--installed", type=Path, help="Renamed OpenAlgo script to verify against the receipt")
     return parser
 
 
@@ -277,7 +260,11 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     dated = {day: item[:2] for day, item in contracts.items()}
     effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
     # Stream one calendar month per read-only DuckDB query to keep 5-year memory bounded.
-    bound_map = {d.id: _build_strategy_instance(d, "UNBOUND", brokerage) for d in selected_defs}
+    bound_map = {
+        d.id: _build_strategy_instance(
+            d, "UNBOUND", brokerage, config_fingerprint=strategy_fingerprint(d, effective_execution)
+        ) for d in selected_defs
+    }
     parts_by_id: dict[str, list] = {d.id: [] for d in selected_defs}
     running_cash = {d.id: capital for d in selected_defs}
     running_peak = {d.id: capital for d in selected_defs}
@@ -399,7 +386,8 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
     )
     complete = evidence_ok and all(r.decision_status != "INCOMPLETE" for r in report.strategies.values())
     run_manifest = {
-        "schema_version": 1,
+        "schema_version": 3,
+        "exit_mode": args.exit_mode,
         "run_id": out_dir.name,
         "prepared_manifest_path": str(manifest_path),
         "prepared_status": prep.get("status"),
@@ -423,6 +411,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                 "version": d.version,
                 "kind": d.kind,
                 "fingerprint": strategy_fingerprint(d, effective_execution),
+                **release_contract(d, args.exit_mode),
             }
             for d in selected_defs
         ],
@@ -554,7 +543,12 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
     opts_view, opt_audit = build_option_view(raw_opt, spot_df, contracts)
     session_terms = {d: (sc.expiry.isoformat(), sc.strike_step) for d, sc in contracts.items()}
     default_expiry = next(iter(contracts.values())).expiry.isoformat() if contracts else "UNSPECIFIED"
-    strategies = [_build_strategy_instance(d, default_expiry, brokerage) for d in cfg.strategies]
+    effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
+    strategies = [
+        _build_strategy_instance(
+            d, default_expiry, brokerage, config_fingerprint=strategy_fingerprint(d, effective_execution)
+        ) for d in cfg.strategies
+    ]
     sens_raw = compare_exit_modes(
         spot_df,
         opts_view,
@@ -602,11 +596,10 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
         slippage_ticks=slippage_ticks,
     )
     src_meta = source_revision_and_hashes()
-    effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
     db_sha = _sha256_file(db_path)
     cfg_sha = _sha256_file(cfg_path)
     run_manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "run_id": out_dir.name,
         "config_path": str(cfg_path),
         "config_sha256": cfg_sha,
@@ -624,6 +617,7 @@ def _cmd_backtest_db(args: argparse.Namespace) -> int:
                 "version": d.version,
                 "kind": d.kind,
                 "fingerprint": strategy_fingerprint(d, effective_execution),
+                **release_contract(d, args.exit_mode),
                 "optimization_parameters": optimization_parameters(d, exit_mode=args.exit_mode),
             }
             for d in cfg.strategies
@@ -694,55 +688,23 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_paper(args: argparse.Namespace) -> int:
-    if not args.authorize_sandbox_orders:
-        print(
-            "Refusing paper execution: pass --authorize-sandbox-orders explicitly. Live execution is disabled.",
-            file=sys.stderr,
-        )
-        return 2
-    cfg = load_strategy_registry(args.config)
-    date.fromisoformat(args.expiry)
-    matches = [s for s in cfg.strategies if s.id == args.strategy_id]
-    if len(matches) != 1:
-        print(f"Unknown strategy-id {args.strategy_id!r}", file=sys.stderr)
-        return 2
-    if not args.openalgo_dir:
-        print(
-            "Refusing paper execution: --openalgo-dir is required for isolation audit.",
-            file=sys.stderr,
-        )
-        return 2
-    from prism.live.isolation import audit_openalgo
-
-    iso = audit_openalgo(args.openalgo_dir)
-    if not iso.isolated:
-        print(f"Isolation audit failed: {'; '.join(iso.failures)}", file=sys.stderr)
-        return 2
-    print(
-        json.dumps(
-            {
-                "status": "isolation_check_passed",
-                "mode": "sandbox",
-                "live_enabled": False,
-                "strategy_id": args.strategy_id,
-                "expiry": args.expiry,
-                "isolation_fingerprint": iso.config_fingerprint,
-                "session_started": False,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
-    return 0
-
-
 def _cmd_export(args: argparse.Namespace) -> int:
     from prism.export import export_strategy
 
     try:
-        manifest_path = export_strategy(Path(args.run), args.strategy, Path(args.out))
-    except (FileExistsError, FileNotFoundError, ValueError) as exc:
+        if args.format == "single-py":
+            from prism.single_file import build_single_file
+            purpose = args.purpose or "analyzer"
+            script = build_single_file(Path(args.run), args.strategy, Path(args.out),
+                                       purpose=purpose)
+            print(json.dumps({"script": str(script), "purpose": purpose, "live_enabled": False}))
+            return 0
+        if args.purpose not in (None, "offline"):
+            raise ValueError("Analyzer requires single-py format")
+        manifest_path = export_strategy(
+            Path(args.run), args.strategy, Path(args.out), execution_owner=args.execution_owner
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 2
     print(json.dumps({"status": "exported", "manifest": str(manifest_path), "live_enabled": False}, indent=2))
@@ -788,29 +750,6 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    if str(args.mode).strip().lower() != "sandbox":
-        print(f"Refusing non-sandbox mode {args.mode!r}: live execution is disabled.", file=sys.stderr)
-        return 2
-    if int(args.ce_rms_id) <= 0 or int(args.pe_rms_id) <= 0 or int(args.ce_rms_id) == int(args.pe_rms_id):
-        print("Invalid RMS IDs: --ce-rms-id and --pe-rms-id must be distinct positive integers.", file=sys.stderr)
-        return 2
-    if not args.expiry:
-        print("run refused: --expiry YYYY-MM-DD is required for the signal contract.", file=sys.stderr)
-        return 2
-    try:
-        date.fromisoformat(args.expiry)
-    except ValueError as exc:
-        print(f"Invalid --expiry: {exc}", file=sys.stderr)
-        return 2
-    if not args.openalgo_feed:
-        print("Sandbox requires --openalgo-feed to attach spot data.", file=sys.stderr)
-        return 2
-    from prism.live.runner import run_openalgo_feed
-
-    return run_openalgo_feed(args)
-
-
 def _cmd_data_prepare(args: argparse.Namespace) -> int:
     from prism.data.contract_planner import prepare_dataset
 
@@ -840,14 +779,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_data_prepare(args)
     if args.command == "compare":
         return _cmd_compare(args)
+    if args.command == "parity":
+        try:
+            if args.check == "bars":
+                from prism.parity import compare
+                return compare.run(args.left, args.right, args.out)
+            if args.check == "execution":
+                from prism.parity import execution
+                return execution.run(args.events, args.rms, args.run, args.out)
+            from prism.parity import report
+            return report.run(args.run, args.strategy, args.events, args.out, against=args.against,
+                              receipt=args.receipt, installed=args.installed)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            print(f"parity failed: {exc}", file=sys.stderr)
+            return 2
     if args.command == "export":
         return _cmd_export(args)
     if args.command == "backtest":
         return _cmd_backtest(args)
-    if args.command == "run":
-        return _cmd_run(args)
-    if args.command == "paper":
-        return _cmd_paper(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

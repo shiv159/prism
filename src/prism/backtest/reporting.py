@@ -395,8 +395,11 @@ def write_run_artifacts(
         raise FileExistsError(f"Run directory already exists: {out}")
     out.mkdir(parents=True, exist_ok=False)
 
+    from hashlib import sha256
+    comparison = report.to_json(indent=2).encode()
+    manifest = dict(manifest, comparison_sha256=sha256(comparison).hexdigest())
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True, default=str), encoding="utf-8")
-    (out / "comparison.json").write_text(report.to_json(indent=2), encoding="utf-8")
+    (out / "comparison.json").write_bytes(comparison)
 
     # decisions.jsonl
     with (out / "decisions.jsonl").open("w", encoding="utf-8") as fh:

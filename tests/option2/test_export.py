@@ -79,6 +79,38 @@ def _prepare_run_dir(tmp_path: Path, *, cfg_path: Path = CONFIG_PATH, offline_on
     return run_dir
 
 
+def test_openalgo_export_only_verifies(tmp_path: Path) -> None:
+    from prism.app import main
+    from prism.live.session import launch_from_package
+
+    run = _prepare_run_dir(tmp_path)
+    pkg = tmp_path / "external"
+    assert main([
+        "export", "--run", str(run), "--strategy", "orb_nifty_1m",
+        "--out", str(pkg), "--execution-owner", "openalgo", "--format", "directory",
+    ]) == 0
+    manifest = verify_package_manifest(pkg)
+    assert manifest["execution_owner"] == "openalgo"
+    assert not (pkg / "src/prism/live").exists()
+    assert not load_strategy_registry(pkg / "strategy.yaml").routes
+    command = [sys.executable, "-I", str(pkg / "launcher.py")]
+    result = json.loads(subprocess.check_output(command, cwd=tmp_path, text=True))
+    assert result["status"] == "verified_only"
+    assert result["session_started"] is False
+    assert result["offline_only"] is True
+    assert result["live_enabled"] is False
+    assert result["config_fingerprint"] == manifest["config_fingerprint"]
+    with pytest.raises(PermissionError, match="externally managed"):
+        launch_from_package(pkg)
+
+    (pkg / "strategy.yaml").write_text("changed", encoding="utf-8")
+    proc = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "Hash mismatch" in proc.stderr
+    with pytest.raises(ValueError, match="Hash mismatch"):
+        launch_from_package(pkg)
+
+
 def test_export_rejects_drift(tmp_path: Path) -> None:
     cfg_copy = tmp_path / "strategies.yaml"
     cfg_copy.write_bytes(CONFIG_PATH.read_bytes())
@@ -111,6 +143,8 @@ def test_export_rejects_drift(tmp_path: Path) -> None:
     manifest_path = export_strategy(run_dir, "orb_nifty_1m", pkg_dir)
     assert manifest_path.is_file()
     verified = verify_package_manifest(pkg_dir)
+    assert verified["execution_owner"] == "prism"
+    assert (pkg_dir / "src/prism/live/session.py").is_file()
     assert verified["offline_only"] is True
     assert verified["live_enabled"] is False
     assert verified["mode_expected"] == "sandbox"

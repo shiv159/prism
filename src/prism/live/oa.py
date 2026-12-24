@@ -6,7 +6,7 @@ Plain ASCII logging only.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from prism.core.bars import normalize_ws_tick as normalize_ws_tick
 import logging
 from typing import Literal
 
@@ -29,37 +29,6 @@ class SandboxBlockedError(RuntimeError):
 def spot_feed_client(api_key: str, host: str, ws_url: str | None):
     """Create the SDK client used for spot history and LTP only."""
     return openalgo_api(api_key=api_key, host=host, ws_url=ws_url, auto_reconnect=False)
-
-
-def normalize_ws_tick(msg: dict) -> dict:
-    """Normalize OpenAlgo WebSocket LTP ticks (ISO-8601 UTC strings or int epoch timestamps)."""
-    inner = msg.get("data") if isinstance(msg.get("data"), dict) else msg
-    symbol = inner.get("symbol") or msg.get("symbol")
-    exchange = inner.get("exchange") or msg.get("exchange")
-    ltp_raw = inner.get("ltp") if inner.get("ltp") is not None else msg.get("ltp")
-    ts_raw = inner.get("timestamp") if inner.get("timestamp") is not None else msg.get("timestamp")
-    if symbol is None or ltp_raw is None or ts_raw is None:
-        raise ValueError("WebSocket tick missing required symbol, ltp, or timestamp field")
-
-    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
-        ts_epoch = float(ts_raw)
-        if ts_epoch > 1e11:
-            # Normalize epoch milliseconds once at the feed boundary.
-            ts_epoch /= 1000.0
-    elif isinstance(ts_raw, str):
-        parsed = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        ts_epoch = parsed.timestamp()
-    else:
-        raise ValueError(f"Unsupported tick timestamp type: {type(ts_raw).__name__}")
-
-    return {
-        "symbol": str(symbol),
-        "exchange": str(exchange) if exchange is not None else "",
-        "ltp": float(ltp_raw),
-        "ts": ts_epoch,
-    }
 
 
 def _assert_fno_safe(exchange: str | None, product: str | None) -> None:

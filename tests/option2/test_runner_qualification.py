@@ -666,7 +666,7 @@ def test_delayed_ce_result_updates_pe_budget(tmp_path, exit_price, starts):
 
 def test_sandbox_feed_buffers_during_history_and_disconnects(monkeypatch, tmp_path):
     from prism.live import oa
-    from prism.app import main
+    from types import SimpleNamespace
     from prism.live import runner
 
     venue = _FakeVenue()
@@ -696,9 +696,10 @@ def test_sandbox_feed_buffers_during_history_and_disconnects(monkeypatch, tmp_pa
     monkeypatch.setattr(oa, "openalgo_api", lambda **kw: feed)
     monkeypatch.setattr(runner, "wall_time", lambda: next(clock))
     monkeypatch.setattr(runner, "RmsClient", lambda **kw: _client_for(venue))
-    rc = main(["run", "--openalgo-feed", "--config", str(CONFIG_PATH), "--strategy", "orb_nifty_1m",
-          "--ce-rms-id", "10", "--pe-rms-id", "11", "--expiry", "2026-03-10",
-          "--data-dir", str(tmp_path)])
+    rc = runner.run_openalgo_feed(SimpleNamespace(
+        config=str(CONFIG_PATH), strategy="orb_nifty_1m", ce_rms_id=10, pe_rms_id=11,
+        mode="sandbox", expiry="2026-03-10", data_dir=str(tmp_path),
+    ))
     assert venue.starts == [10]
     assert feed.closed
     assert rc == 0

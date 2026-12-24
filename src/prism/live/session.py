@@ -33,6 +33,8 @@ def launch_from_package(
     from prism.export import verify_package_manifest
 
     manifest = verify_package_manifest(Path(pkg_dir))
+    if manifest.get("execution_owner", "prism") != "prism":
+        raise PermissionError("Prism cannot authorize a session for an externally managed package")
     if manifest.get("offline_only"):
         raise PermissionError(
             f"Package {manifest.get('strategy_id')!r} is offline_only and cannot start a session"

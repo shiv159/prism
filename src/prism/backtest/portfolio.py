@@ -389,7 +389,8 @@ def run_portfolio_backtest(
             expiry, step = session_terms[day_iso]
             strategies = [
                 build_strategy_instance(replace(s.resolved.definition, strike_step=step),
-                                        expiry, s.brokerage_per_order)
+                                        expiry, s.brokerage_per_order,
+                                        config_fingerprint=s.config_fingerprint)
                 for s in base_strategies
             ]
         gaps_before, misses_before = gaps, missed_entries

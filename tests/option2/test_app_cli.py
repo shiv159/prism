@@ -82,26 +82,10 @@ def test_cli_backtest_writes_independent_comparison_json(tmp_path: Path) -> None
     assert set(payload["strategies"].keys()) == {"orb_nifty_1m", "ema_nifty_1m"}
 
 
-def test_cli_paper_has_no_live_flag_and_requires_explicit_authorization(capsys) -> None:
-    parser = build_parser()
-    # Ensure NO --live flag exists anywhere on the paper subparser!
+@pytest.mark.parametrize("command", ["run", "paper", "approve-observation"])
+def test_cli_does_not_manage_openalgo(command):
     with pytest.raises(SystemExit):
-        parser.parse_args(["paper", "--live"])
-
-    rc = main(
-        [
-            "paper",
-            "--config",
-            str(REPO_ROOT / "config" / "strategies.yaml"),
-            "--strategy-id",
-            "orb_nifty_1m",
-            "--expiry",
-            "2026-03-10",
-        ]
-    )
-    assert rc == 2
-    err = capsys.readouterr().err.lower()
-    assert "authorize-sandbox-orders" in err
+        build_parser().parse_args([command])
 
 
 def test_cli_compare_and_duplicate_run_dir_refused(tmp_path: Path, capsys) -> None:
@@ -273,11 +257,31 @@ def test_prepared_rollover_evidence_and_export(tmp_path):
     trades = pd.read_csv(run / "trades.csv")
     assert trades.expiry.tolist() == ["2026-03-10", "2026-03-17"]
     assert trades.qty.tolist() == [65, 50]
+    from prism.core.context import compute_decision_id
+    release = json.loads((run / "manifest.json").read_text())["strategies"][0]
+    for trade in trades.itertuples():
+        assert trade.decision_id == compute_decision_id(
+            session_date=trade.session_date, strategy_id=trade.strategy,
+            strategy_version=release["version"], config_fingerprint=release["fingerprint"],
+            underlying=trade.underlying, bar_ts=trade.decision_ts, direction=1 if trade.opt_type == "CE" else -1,
+        )
     pkg = tmp_path / "package"
-    assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m", "--out", str(pkg)]) == 0
+    assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m", "--format", "directory", "--out", str(pkg)]) == 0
     frozen = yaml.safe_load((pkg / "strategy.yaml").read_text())
     assert frozen["account"]["capital"] == 30000
     assert frozen["execution"]["slippage_ticks"] == 0
+    upload = tmp_path / "single"
+    assert main(["export", "--run", str(run), "--strategy", "orb_nifty_1m",
+                 "--out", str(upload)]) == 0
+    assert len(list(upload.glob("*.py"))) == 1
+    receipt = json.loads((upload / "release.json").read_text())
+    assert receipt["purpose"] == "analyzer"
+    assert receipt["execution_owner"] == "openalgo"
+    assert receipt["orders_enabled"] is False
+    script = next(upload.glob("*.py")).read_text()
+    assert "client.history(" in script
+    for unwanted in ("prism.live", "PRISM_APPROVAL_FILE", "subscribe_ltp", "placeorder", "hosted.runtime"):
+        assert unwanted not in script
     replay[-1] = str(tmp_path / "changed")
     for path in (reg, terms):
         original = path.read_bytes()
@@ -290,55 +294,12 @@ def test_prepared_rollover_evidence_and_export(tmp_path):
     assert "2026-03-12" in json.loads((tmp_path / "missing/coverage.json").read_text())["session_issues"]
 
 
-def test_cli_phase1_four_commands_help_defaults_and_live_refusal(tmp_path: Path, capsys) -> None:
+def test_cli_research_commands(tmp_path: Path, capsys) -> None:
     import duckdb
 
     parser = build_parser()
-    # Help text lists all four Phase 1 commands.
-    help_text = parser.format_help()
-    for cmd in ("download", "backtest", "compare", "run"):
-        assert cmd in help_text
-
-    # `run` defaults to sandbox mode and refuses live mode with exit 2.
-    ns = parser.parse_args(
-        ["run", "--config", str(REPO_ROOT / "config" / "strategies.yaml"), "--strategy", "orb_nifty_1m", "--ce-rms-id", "10", "--pe-rms-id", "11"]
-    )
-    assert ns.mode == "sandbox"
-
-    rc_live = main(
-        [
-            "run",
-            "--config",
-            str(REPO_ROOT / "config" / "strategies.yaml"),
-            "--strategy",
-            "orb_nifty_1m",
-            "--ce-rms-id",
-            "10",
-            "--pe-rms-id",
-            "11",
-            "--mode",
-            "live",
-        ]
-    )
-    assert rc_live == 2
-
-    # Identical CE/PE RMS IDs refused with exit 2.
-    rc_dup_id = main(
-        [
-            "run",
-            "--config",
-            str(REPO_ROOT / "config" / "strategies.yaml"),
-            "--strategy",
-            "orb_nifty_1m",
-            "--ce-rms-id",
-            "10",
-            "--pe-rms-id",
-            "10",
-            "--mode",
-            "sandbox",
-        ]
-    )
-    assert rc_dup_id == 2
+    for cmd in ("download", "backtest", "compare", "export"):
+        assert cmd in parser.format_help()
 
     # `download` validates band and dates before touching creds/network.
     rc_bad_band = main(
@@ -393,10 +354,10 @@ def test_cli_phase1_four_commands_help_defaults_and_live_refusal(tmp_path: Path,
     env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"))
     proc = subprocess.run([sys.executable, "-m", "prism.app", "--help"], capture_output=True, text=True, env=env)
     assert proc.returncode == 0
-    assert "download" in proc.stdout and "run" in proc.stdout
+    assert "download" in proc.stdout and "export" in proc.stdout
 
 
-def test_review_fixes_backtest_db_multi_expiry_dual_flag_and_run_refuses_unattached(tmp_path: Path) -> None:
+def test_review_fixes_backtest_db_multi_expiry_dual_flag(tmp_path: Path) -> None:
     import duckdb
     import yaml
 
@@ -468,23 +429,3 @@ def test_review_fixes_backtest_db_multi_expiry_dual_flag_and_run_refuses_unattac
     assert "strategies" in run_man and "execution" in run_man and "source_files" in run_man
 
     assert all("rr" not in row["optimization_parameters"] for row in run_man["strategies"])
-
-    # Without explicit feed opt-in, run stays offline.
-    rc_unattached = main(
-        [
-            "run",
-            "--config",
-            str(cfg_path),
-            "--strategy",
-            "orb_nifty_1m",
-            "--ce-rms-id",
-            "10",
-            "--pe-rms-id",
-            "11",
-            "--mode",
-            "sandbox",
-            "--expiry",
-            "2026-03-30",
-        ]
-    )
-    assert rc_unattached == 2

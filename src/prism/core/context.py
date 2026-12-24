@@ -39,6 +39,15 @@ class DataRequirements:
     indicator_init: str = "current_session"
     reset_policy: str = "daily"
     require_full_prior_session: bool = False
+    signal_symbol: str = "NIFTY"
+    signal_exchange: str = "NSE_INDEX"
+    required_fields: tuple[str, ...] = ("open", "high", "low", "close")
+    optional_fields: tuple[str, ...] = ("volume", "oi")
+    derived_intervals: tuple[str, ...] = ()
+    calendar: str = "NSE/Asia_Kolkata"
+    bar_label: str = "utc_epoch_open_seconds"
+    completion: str = "closed_only"
+    gap_policy: str = "halt"
 
 
 @dataclass(frozen=True)

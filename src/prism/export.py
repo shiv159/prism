@@ -1,6 +1,6 @@
 """Offline frozen strategy package exporter and integrity verifier (Task 9).
 
-Copies only the minimal importable Prism core and session adapter for ONE selected
+Copies the tested core and, for Prism ownership, the session adapter for one
 strategy into a fresh immutable release directory. Never includes secrets, DuckDB,
 market archives, or ledgers, and never contacts any broker or host.
 """
@@ -22,11 +22,9 @@ from prism.core.registry import strategy_fingerprint, load_strategy_registry
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "src"
 
-_PACKAGE_REL_FILES: tuple[str, ...] = (
+_CORE_FILES = (
     "prism/__init__.py",
-    "prism/credentials.py",
     "prism/export.py",
-    "prism/lock.py",
     "prism/core/__init__.py",
     "prism/core/context.py",
     "prism/core/decisions.py",
@@ -36,6 +34,12 @@ _PACKAGE_REL_FILES: tuple[str, ...] = (
     "prism/core/reference.py",
     "prism/core/registry.py",
     "prism/core/strike.py",
+)
+
+_PACKAGE_REL_FILES = _CORE_FILES + (
+    "prism/core/bars.py",
+    "prism/credentials.py",
+    "prism/lock.py",
     "prism/live/__init__.py",
     "prism/live/bar_builder.py",
     "prism/live/direct_ledger.py",
@@ -77,6 +81,34 @@ if __name__ == "__main__":
 '''
 
 
+_OPENALGO_LAUNCHER_SOURCE = '''"""Verify an OpenAlgo-owned package offline. Never authorize or start a session."""
+
+import json
+from pathlib import Path
+import sys
+
+
+if __name__ == "__main__":
+    root = Path(__file__).resolve().parent
+    sys.path.insert(0, str(root / "src"))
+    from prism.export import verify_package_manifest
+
+    manifest = verify_package_manifest(root)
+    if manifest.get("execution_owner") != "openalgo":
+        raise ValueError("Expected an OpenAlgo-owned package")
+    print(json.dumps({
+        "status": "verified_only",
+        "execution_owner": "openalgo",
+        "strategy_id": manifest["strategy_id"],
+        "origin_run_id": manifest["origin_run_id"],
+        "config_fingerprint": manifest["config_fingerprint"],
+        "offline_only": manifest["offline_only"],
+        "live_enabled": False,
+        "session_started": False,
+    }))
+'''
+
+
 def _sha256_bytes(data: bytes) -> str:
     return sha256(data).hexdigest()
 
@@ -112,11 +144,14 @@ def _runtime_versions() -> dict[str, str]:
     return versions
 
 
-def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
+def export_strategy(run_dir: Path, strategy_id: str, out: Path, *, execution_owner: str = "prism") -> Path:
     """Export one selected tested strategy from `run_dir` into fresh release dir `out`.
 
     Returns the path to the generated release `manifest.json`.
     """
+    if execution_owner not in ("prism", "openalgo"):
+        raise ValueError(f"Unknown execution owner: {execution_owner!r}")
+    external = execution_owner == "openalgo"
     run_path = Path(run_dir)
     out_path = Path(out)
     if out_path.exists():
@@ -182,7 +217,7 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
     out_path.mkdir(parents=True, exist_ok=False)
     try:
         file_hashes: dict[str, str] = {}
-        for rel in _PACKAGE_REL_FILES:
+        for rel in (_CORE_FILES if external else _PACKAGE_REL_FILES):
             src_file = _SRC_ROOT / rel
             if not src_file.is_file():
                 raise FileNotFoundError(f"Missing required package source file: {src_file}")
@@ -206,7 +241,7 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
             "mode_expected": "sandbox",
             "account": {"capital": float(run_manifest.get("capital", cfg.capital))},
             "execution": execution,
-            "routes": {
+            "routes": {} if external else {
                 "analyzer": {
                     "adapter": "direct",
                     "mode_expected": "sandbox",
@@ -250,12 +285,13 @@ def export_strategy(run_dir: Path, strategy_id: str, out: Path) -> Path:
         (out_path / "strategy.yaml").write_bytes(yaml_bytes)
         file_hashes["strategy.yaml"] = _sha256_bytes(yaml_bytes)
 
-        launcher_bytes = _LAUNCHER_SOURCE.encode("utf-8")
+        launcher_bytes = (_OPENALGO_LAUNCHER_SOURCE if external else _LAUNCHER_SOURCE).encode("utf-8")
         (out_path / "launcher.py").write_bytes(launcher_bytes)
         file_hashes["launcher.py"] = _sha256_bytes(launcher_bytes)
 
         release_manifest: dict[str, Any] = {
             "schema_version": 1,
+            "execution_owner": execution_owner,
             "origin_run_id": str(run_manifest.get("run_id", run_path.name)),
             "strategy_id": defn.id,
             "strategy_version": defn.version,

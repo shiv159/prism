@@ -5,6 +5,18 @@ import probe_dhan as dhan
 import probe_sdk as sdk
 
 
+def test_offline_research_requires_explicit_live_disable():
+    strategy = dict(mode="research")
+    cfg = dict(mode_expected="sandbox", account=dict(capital=1), strategies=[strategy])
+    with pytest.raises(ValueError):
+        cli.validate_config(cfg)
+    strategy["live_enabled"] = True
+    with pytest.raises(ValueError):
+        cli.validate_config(cfg)
+    strategy["live_enabled"] = False
+    cli.validate_config(cfg)
+
+
 def test_sdk():
     r = sdk.check_sdk()
     assert r["trades"] == {"Alpha": 6, "Beta": 6}

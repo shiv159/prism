@@ -160,14 +160,7 @@ def test_session_closes_without_ticks(tmp_path: Path) -> None:
     assert server.net_qty("NIFTY10MAR2625000CE") == 0
 
 
-def test_custom_rule_across_modes_and_paper_audit_never_starts(tmp_path: Path, capsys) -> None:
-    from prism.app import main
-
-    # paper CLI stays audit-only and refuses without --authorize-sandbox-orders.
-    rc = main(["paper", "--strategy-id", "orb_nifty_1m", "--expiry", "2026-03-10"])
-    assert rc == 2
-    assert "authorize-sandbox-orders" in capsys.readouterr().err.lower()
-
+def test_custom_rule_across_modes(tmp_path: Path) -> None:
     # Custom causal Python rule works directly inside PaperEngine without modifying runner code.
     def custom_fn(bars):
         if len(bars) >= 1 and float(bars.iloc[-1]["close"]) >= 25010.0:

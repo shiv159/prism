@@ -14,8 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 def validate_config(config):
     if config["mode_expected"] != "sandbox" or not config["account"]["capital"] > 0:
         raise ValueError("unsafe account")
-    if not config["strategies"] or any(s["mode"] != "shadow" for s in config["strategies"]):
-        raise ValueError("offline strategies must be shadow")
+    if not config["strategies"] or any(
+        s.get("mode") not in ("research", "shadow")
+        or s.get("live_enabled", s.get("mode") != "shadow") is not False
+        for s in config["strategies"]
+    ):
+        raise ValueError("offline strategies require shadow or live-disabled research mode")
 
 
 def main():
