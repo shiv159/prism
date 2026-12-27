@@ -39,6 +39,10 @@ def positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
+def nonnegative(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def settings(raw):
     if extra := raw.keys() - DEFAULTS.keys():
         raise ValueError(f"Unsupported RMS fields: {sorted(extra)}")
@@ -48,21 +52,25 @@ def settings(raw):
     for key in ("lots", "max_trades_per_day"):
         if type(rms[key]) is not int or rms[key] <= 0:
             raise ValueError(f"Expected positive integer {key}")
+    if rms["lots"] > 50:
+        raise ValueError("OpenAlgo Strategy RMS supports at most 50 lots")
     for key in ("stop_loss_pct", "target_pct", "overall_stop_loss", "max_daily_loss"):
         if not positive(rms[key]):
             raise ValueError(f"Expected positive {key}")
     for key in ("trail_x", "trail_y", "fee_reserve", "slippage_reserve"):
-        n = rms[key]
-        if not (positive(n) or (type(n) in (int, float) and n == 0)):
+        if not nonnegative(rms[key]):
             raise ValueError(f"Invalid {key}")
     if rms["trail_y"] and not rms["trail_x"]:
         raise ValueError("trail_y requires trail_x")
     if (
         rms["stop_loss_pct"] >= 100
+        or rms["target_pct"] > 100
+        or rms["trail_x"] > 100
+        or rms["trail_y"] > 100
         or (rms["overall_stop_loss"] + rms["fee_reserve"] + rms["slippage_reserve"])
         > rms["max_daily_loss"]
     ):
-        raise ValueError("Invalid stop loss or daily limit")
+        raise ValueError("Invalid stop loss, target, trailing or daily limit")
     lock = rms["lock_profit"]
     if lock is not None:
         if not isinstance(lock, dict) or lock.get("mode") not in (
@@ -73,9 +81,11 @@ def settings(raw):
         keys = {"if_profit_reaches", "lock_profit"}
         if lock["mode"] == "lock_and_trail":
             keys.add("trail_step")
+        positive_keys = keys - {"lock_profit"}
         if (
             lock.keys() != keys | {"mode"}
-            or not all(positive(lock[k]) for k in keys)
+            or not all(positive(lock[k]) for k in positive_keys)
+            or not nonnegative(lock["lock_profit"])
             or lock["lock_profit"] >= lock["if_profit_reaches"]
         ):
             raise ValueError("Invalid profit lock thresholds")
@@ -180,6 +190,8 @@ def backtest(args, source, meta):
         raise ValueError(
             "Plugin replay requires --prepared and --out. Use plugin RMS and prepared execution settings."
         )
+    if Path(args.out).exists():
+        raise FileExistsError(args.out)
     prepared = Path(args.prepared)
     data = prepared.read_bytes()
     plan = json.loads(data)
@@ -220,16 +232,20 @@ def _interpreters(purpose):
         configured = os.environ.get("PRISM_HOST_PYTHON")
         host = Path(configured or "C:/trading/prism-paper/.venv/Scripts/python.exe")
         if configured or (os.name == "nt" and host.is_file()):
-            check = subprocess.run(
-                [
-                    str(host.resolve()),
-                    "-I",
-                    "-c",
-                    "import importlib.metadata as m,json; print(json.dumps({k:m.version(k) for k in ('numpy','pandas','openalgo')}))",
-                ],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                check = subprocess.run(
+                    [
+                        str(host.resolve()),
+                        "-I",
+                        "-c",
+                        "import importlib.metadata as m,json; print(json.dumps({k:m.version(k) for k in ('numpy','pandas','openalgo')}))",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("Host dependency probe timed out") from exc
             if check.returncode:
                 raise ValueError(
                     f"Host dependencies unavailable: {check.stderr[-400:]}"
@@ -239,6 +255,8 @@ def _interpreters(purpose):
 
 
 def export(args, source, meta):
+    if Path(args.out).exists():
+        raise FileExistsError(args.out)
     run = Path(args.run)
     expected = fingerprint(source, meta)
     record = json.loads((run / "plugin.json").read_bytes())

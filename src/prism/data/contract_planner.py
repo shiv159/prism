@@ -1228,16 +1228,35 @@ def compare_download_estimates(
     return pd.DataFrame(rows)
 
 
+def _normalize_extra_columns(
+    extra_columns: Iterable[str],
+    reserved: Iterable[str],
+) -> tuple[str, ...]:
+    extra = tuple(str(col) for col in extra_columns)
+    if len(set(extra)) != len(extra):
+        raise ValueError(f"Duplicate extra_columns requested: {extra}")
+    overlap = sorted(set(extra) & set(reserved))
+    if overlap:
+        raise ValueError(f"extra_columns overlap with reserved columns: {overlap}")
+    return extra
+
+
 def filter_observed_options(
     raw_rolling: pd.DataFrame,
     spot: pd.DataFrame,
     *,
     expiry_registry: Mapping[RegistryKey, ExpiryVerification],
     strict: bool = True,
+    extra_columns: Iterable[str] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Filter raw rolling rows directly to verified non-quarantined REAL bars (no Black-76 synthesis)."""
+    extra = _normalize_extra_columns(extra_columns, _REBUILD_COLS)
+    out_cols = _REBUILD_COLS + list(extra)
     if raw_rolling.empty or spot.empty:
-        return pd.DataFrame(columns=_REBUILD_COLS), pd.DataFrame()
+        return pd.DataFrame(columns=out_cols), pd.DataFrame()
+    missing_extra = [col for col in extra if col not in raw_rolling.columns]
+    if missing_extra:
+        raise ValueError(f"raw_rolling missing requested extra_columns: {missing_extra}")
 
     attached = attach_verified_expiries(raw_rolling, expiry_registry, strict=strict)
     if strict and attached["expiry"].isna().any():
@@ -1246,14 +1265,20 @@ def filter_observed_options(
     if not _valid_raw_mask(attached).all():
         raise ValueError("Invalid observed option OHLC or volume")
     keys = ["underlying", "expiry", "strike", "opt_type", "ts"]
-    if attached.drop_duplicates(keys + list(_OHLC_COLS)).duplicated(keys).any():
-        raise ValueError("Conflicting duplicate OHLC rows")
     work = attached.copy()
-    work["underlying"] = work["underlying"].astype(str).str.upper()
-    work["opt_type"] = work["opt_type"].astype(str).str.upper()
+    work["underlying"] = work["underlying"].astype(str).str.strip().str.upper()
+    work["opt_type"] = (
+        work["opt_type"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .replace({"CALL": "CE", "PUT": "PE"})
+    )
     work["strike"] = work["strike"].astype(float)
     work["expiry"] = work["expiry"].astype(str)
     work["ts"] = work["ts"].astype("int64")
+    if work.drop_duplicates(keys + list(_OHLC_COLS)).duplicated(keys).any():
+        raise ValueError("Conflicting duplicate OHLC rows")
 
     if "rel_strike" in work.columns:
         work["_abs_rel"] = work["rel_strike"].astype(float).abs()
@@ -1271,7 +1296,7 @@ def filter_observed_options(
     spot_ts_set = set(spot["ts"].astype("int64").tolist())
     work = work.loc[work["ts"].isin(spot_ts_set)].copy()
     if work.empty:
-        return pd.DataFrame(columns=_REBUILD_COLS), pd.DataFrame()
+        return pd.DataFrame(columns=out_cols), pd.DataFrame()
 
     kept_parts: list[pd.DataFrame] = []
     quarantined_parts: list[pd.DataFrame] = []
@@ -1289,14 +1314,14 @@ def filter_observed_options(
             clean["volume"] = clean["volume"].astype(float)
             clean["fill_source"] = "REAL"
             clean["estimated"] = False
-            kept_parts.append(clean[_REBUILD_COLS])
+            kept_parts.append(clean[out_cols])
 
     combined = (
         pd.concat(kept_parts, ignore_index=True)
         .sort_values(["ts", "underlying", "expiry", "strike", "opt_type"], kind="mergesort")
         .reset_index(drop=True)
         if kept_parts
-        else pd.DataFrame(columns=_REBUILD_COLS)
+        else pd.DataFrame(columns=out_cols)
     )
     quarantined = (
         pd.concat(quarantined_parts, ignore_index=True)
@@ -1440,15 +1465,21 @@ def build_verified_option_view(
     expiry_registry: Mapping[RegistryKey, ExpiryVerification],
     contract_terms: Mapping[TermsKey, ContractTerms] | None = None,
     strict: bool = True,
+    extra_columns: Iterable[str] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Build unique (underlying, expiry, strike, opt_type, ts) observed REAL option view with terms.
 
     Preserves distinct expiries and underlyings at identical strike/ts, rejects
     conflicting OHLC observations, zero-volume bars, and missing terms when strict=True.
     """
-    view_cols = _REBUILD_COLS + ["lot_size", "tick_size", "strike_step", "terms_evidence_ref"]
+    base_cols = _REBUILD_COLS + ["lot_size", "tick_size", "strike_step", "terms_evidence_ref"]
+    extra = _normalize_extra_columns(extra_columns, base_cols)
+    view_cols = base_cols + list(extra)
     if raw_rolling.empty or spot_1m.empty:
         return pd.DataFrame(columns=view_cols), pd.DataFrame()
+    missing_extra = [col for col in extra if col not in raw_rolling.columns]
+    if missing_extra:
+        raise ValueError(f"raw_rolling missing requested extra_columns: {missing_extra}")
 
     # Check raw volume > 0 for observed verified bars (never fill on zero volume).
     work_in = raw_rolling.copy()
@@ -1471,7 +1502,11 @@ def build_verified_option_view(
         return pd.DataFrame(columns=view_cols), dropped_zv
 
     clean, quarantined = filter_observed_options(
-        work_in, spot_1m, expiry_registry=expiry_registry, strict=strict
+        work_in,
+        spot_1m,
+        expiry_registry=expiry_registry,
+        strict=strict,
+        extra_columns=extra,
     )
     if clean.empty:
         q_all = pd.concat([dropped_zv, quarantined], ignore_index=True) if not dropped_zv.empty else quarantined

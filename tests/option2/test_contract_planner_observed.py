@@ -220,3 +220,99 @@ def test_missing_locked_strike_is_incomplete(tmp_path) -> None:
         ]
     )
     assert rc2 == 2
+
+
+def test_build_verified_option_view_extra_columns_preserves_selected_row_and_empty_schema(tmp_path) -> None:
+    spot, raw = _spot_and_raw()
+    # Add duplicate row for bar 0 at rel_strike=1 with identical OHLC but different oi/iv.
+    dup = raw.iloc[[0]].copy()
+    dup["rel_strike"] = 1
+    dup["spot"] = 24950.0
+    dup["oi"] = 9999.0
+    dup["iv"] = 99.0
+    dup["opt_type"] = " call "
+    combined_raw = pd.concat([dup, raw], ignore_index=True)
+
+    reg = cp.load_expiry_registry(
+        [
+            cp.ExpiryVerification(
+                "2026-03-09", "NIFTY", "WEEK", 1, "2026-03-10", "VERIFIED", "nse_bhavcopy", "ref-1"
+            )
+        ]
+    )
+    terms_csv = tmp_path / "terms.csv"
+    pd.DataFrame(
+        [
+            {
+                "session_ist": "2026-03-09",
+                "underlying": "NIFTY",
+                "expiry": "2026-03-10",
+                "strike": "25000",
+                "opt_type": "CE",
+                "lot_size": "65",
+                "tick_size": "0.05",
+                "strike_step": "50",
+                "evidence_ref": "circ-1",
+            }
+        ]
+    ).to_csv(terms_csv, index=False)
+    terms = cp.load_contract_terms(terms_csv)
+
+    # Default schema unchanged (no oi/iv).
+    base_view, _ = cp.build_verified_option_view(
+        combined_raw, spot, expiry_registry=reg, contract_terms=terms, strict=True
+    )
+    assert "oi" not in base_view.columns and "iv" not in base_view.columns
+
+    # Opt-in extra_columns preserves oi/iv from smallest abs(rel_strike) row (rel_strike=0).
+    ext_view, _ = cp.build_verified_option_view(
+        combined_raw,
+        spot,
+        expiry_registry=reg,
+        contract_terms=terms,
+        strict=True,
+        extra_columns=("oi", "iv"),
+    )
+    first = ext_view.loc[ext_view["ts"] == int(spot.iloc[0]["ts"])].iloc[0]
+    assert (float(first["oi"]), float(first["iv"])) == (1000.0, 15.0)
+
+    # Empty input preserves requested extra columns.
+    empty_view, _ = cp.build_verified_option_view(
+        pd.DataFrame(),
+        spot,
+        expiry_registry=reg,
+        contract_terms=terms,
+        strict=True,
+        extra_columns=("oi", "iv"),
+    )
+    assert empty_view.empty
+    assert list(empty_view.columns[-2:]) == ["oi", "iv"]
+
+    # Overlapping, duplicate, or missing extra column names are rejected.
+    with pytest.raises(ValueError):
+        cp.filter_observed_options(raw, spot, expiry_registry=reg, extra_columns=("close",))
+    with pytest.raises(ValueError):
+        cp.filter_observed_options(raw, spot, expiry_registry=reg, extra_columns=("oi", "oi"))
+    with pytest.raises(ValueError):
+        cp.filter_observed_options(raw, spot, expiry_registry=reg, extra_columns=("missing_col",))
+
+
+def test_filter_observed_options_normalizes_opt_type_before_conflict_check() -> None:
+    spot, raw = _spot_and_raw()
+    conflict = raw.iloc[[0]].copy()
+    conflict["opt_type"] = " call "
+    conflict["close"] = 101.0
+    reg = cp.load_expiry_registry(
+        [
+            cp.ExpiryVerification(
+                "2026-03-09", "NIFTY", "WEEK", 1, "2026-03-10", "VERIFIED", "nse_bhavcopy", "ref-1"
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="Conflicting duplicate OHLC"):
+        cp.filter_observed_options(
+            pd.concat([raw.iloc[[0]], conflict], ignore_index=True),
+            spot,
+            expiry_registry=reg,
+            strict=True,
+        )

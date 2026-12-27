@@ -107,3 +107,79 @@ def run(runtime):
 def test_invalid_signal_does_not_produce_a_trade():
     with pytest.raises(ValueError, match="signal"):
         Runtime(HEADER + "def calculate_signals(df): return True", None).step(0, FRAME)
+
+
+@pytest.mark.parametrize("bad_state", [{"extra": 1}, {}, {"count": 1, "extra": 2}])
+def test_restored_state_keys_validated_in_init(bad_state):
+    source = (
+        HEADER
+        + """
+PERSISTENT_STATE = {"count": 0}
+def evaluate(client, df, state, now):
+    return None
+"""
+    )
+    with pytest.raises(ValueError, match="PERSISTENT_STATE"):
+        Runtime(source, None, state=bad_state)
+
+
+def test_allows_ordinary_names_and_df_query_while_blocking_restricted_ops():
+    source = (
+        HEADER
+        + """
+def calculate_signals(df):
+    query = 1
+    load = 2
+    save = False
+    if query and load and not save:
+        filtered = df.query("close > 10")
+        return "CE" if len(filtered) else None
+    return None
+"""
+    )
+    assert Runtime(source, None).step(0, FRAME) == "CE"
+    for bad in (
+        "import numpy as np\ndef f(): return np.load('x.npy')",
+        "import numpy as np\ndef f(): return np.save('x.npy', [])",
+        "import numpy as np\ndef f(): return np.load",
+        "def f(): return eval('1')",
+        "def f(): return exec('pass')",
+        "def f(client): return client.placeorder()",
+        "def f(): return load('x.npy')",
+    ):
+        with pytest.raises(ValueError):
+            inspect_plugin(HEADER + "def calculate_signals(df): return None\n" + bad)
+
+
+def test_resample_minutes_preserves_missing_closing_iv_and_oi_and_handles_empty_bucket():
+    from datetime import timedelta, timezone
+    from prism.plugin_runtime import resample_minutes
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    idx = pd.to_datetime(
+        [
+            "2026-03-02 09:15:00",
+            "2026-03-02 09:16:00",
+            # Empty 2m bucket at 09:17-09:18
+            "2026-03-02 09:19:00",
+            "2026-03-02 09:20:00",
+        ]
+    ).tz_localize(ist)
+    frame = pd.DataFrame(
+        dict(
+            open=[100.0, 101.0, 102.0, 103.0],
+            high=[101.0, 102.0, 103.0, 104.0],
+            low=[99.0, 100.0, 101.0, 102.0],
+            close=[101.0, 102.0, 103.0, 104.0],
+            volume=[100.0, float("nan"), 50.0, 25.0],
+            iv=[21.0, float("nan"), float("nan"), 22.5],
+            oi=[123.0, float("nan"), 400.0, 450.0],
+        ),
+        index=idx,
+    )
+    out = resample_minutes(frame, "2m")
+    assert len(out) == 2
+    assert pd.isna(out["volume"].iloc[0])
+    assert pd.isna(out["iv"].iloc[0])
+    assert pd.isna(out["oi"].iloc[0])
+    assert (out["volume"].iloc[1], out["iv"].iloc[1], out["oi"].iloc[1]) == (75.0, 22.5, 450.0)

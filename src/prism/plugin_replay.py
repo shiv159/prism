@@ -23,7 +23,7 @@ from .data.contract_planner import (
     load_expiry_registry,
     session_contracts,
 )
-from .plugin_runtime import Runtime
+from .plugin_runtime import Runtime, check_session_dates, resample_minutes
 
 
 def _sessions(path):
@@ -67,13 +67,13 @@ def _sessions(path):
                 "AND ts>=? AND ts<? ORDER BY ts",
                 [flag, grid.start, grid.stop],
             ).df()
-            view, _ = build_verified_option_view(
-                raw, spot, expiry_registry=registry, contract_terms=terms
+            options, _ = build_verified_option_view(
+                raw,
+                spot,
+                expiry_registry=registry,
+                contract_terms=terms,
+                extra_columns=("oi", "iv"),
             )
-            keys = ["ts", "strike", "opt_type"]
-            raw.opt_type = raw.opt_type.replace({"CALL": "CE", "PUT": "PE"})
-            extra = raw.loc[raw.volume > 0, keys + ["oi", "iv"]].drop_duplicates()
-            options = view.merge(extra, on=keys, validate="one_to_one")
             bars = (
                 spot[["open", "high", "low", "close", "volume"]]
                 .astype(float)
@@ -153,6 +153,10 @@ class _Client:
         end_date=None,
         source="api",
     ):
+        if not re.fullmatch(r"[1-9]\d*m", interval):
+            raise ValueError("Expected minute interval")
+        session_day = pd.Timestamp(int(self.frame.ts.iloc[-1]), unit="s", tz=IST).date().isoformat()
+        check_session_dates(session_day, start_date, end_date)
         if (symbol, exchange) == ("NIFTY", "NSE_INDEX"):
             df = self.frame.copy()
         elif exchange == "NFO" and symbol in self.by_symbol:
@@ -170,18 +174,7 @@ class _Client:
         df.index.name = "timestamp"
         if start_date or end_date:
             df = df.loc[start_date:end_date]
-        if not re.fullmatch(r"[1-9]\d*m", interval):
-            raise ValueError("Expected minute interval")
-        n = int(interval[:-1])
-        if n == 1:
-            return df
-        agg = dict(open="first", high="max", low="min", close="last", volume="sum")
-        agg.update({k: "last" for k in ("oi", "iv") if k in df})
-        parts = []
-        for _, day in df.groupby(df.index.date):
-            groups = day.resample(f"{n}min", origin="start_day", offset="9h15min")
-            parts.append(groups.agg(agg)[groups.size() == n])
-        return pd.concat(parts) if parts else df
+        return resample_minutes(df, interval)
 
     def _quote(self, bar, symbol=None):
         result = dict(ltp=float(bar.close))
@@ -345,14 +338,45 @@ class _Position:
             return bar.open, "scheduled"
         extremes = (bar.high, bar.low) if high_first else (bar.low, bar.high)
         target = self.entry + self.entry * rms["target_pct"] / 100
-        for i, price in enumerate((bar.open, *extremes, bar.close)):
-            floor, reason = self.floor(rms)
-            if price <= floor:
-                return (price if i == 0 else floor), reason
-            if price >= target:
-                return target, "target"
-            self.peak = max(self.peak, price)
-            self.last = price
+        unit = self.entry / 100
+        stop = self.entry - unit * rms["stop_loss_pct"]
+        x, y = rms["trail_x"] * unit, rms["trail_y"] * unit
+
+        # Evaluate candle open as a point to preserve genuine opening gaps.
+        self.peak = max(self.peak, bar.open)
+        floor, reason = self.floor(rms)
+        if bar.open <= floor:
+            return bar.open, reason
+        if bar.open >= target:
+            return target, "target"
+        self.last = bar.open
+
+        prev = bar.open
+        for nxt in (*extremes, bar.close):
+            if nxt < prev:
+                floor, reason = self.floor(rms)
+                if nxt <= floor:
+                    return floor, reason
+                self.last = nxt
+            elif nxt > prev:
+                events = []
+                if x and y > x:
+                    # Earliest stepped-trail boundary at or after peak where stop + k*y >= entry + k*x.
+                    k_catch = max(1, math.ceil((self.entry - stop) / (y - x) - 1e-10))
+                    k_next = max(1, math.floor((self.peak - self.entry) / x + 1e-10) + 1)
+                    s_star = self.entry + max(k_catch, k_next) * x
+                    if self.peak < s_star <= nxt:
+                        events.append((s_star, 0, "trailing_stop"))
+                if self.peak < target <= nxt:
+                    events.append((target, 1, "target"))
+                if events:
+                    hit_price, _, hit_reason = min(events)
+                    self.peak = max(self.peak, hit_price)
+                    self.last = hit_price
+                    return hit_price, hit_reason
+                self.peak = max(self.peak, nxt)
+                self.last = nxt
+            prev = nxt
         return None
 
 
@@ -502,14 +526,19 @@ def replay(source: str, prepared: Path, rms: dict, *, approximation=False):
         if entries.get(ts) != alternate_entries.get(ts)
     ]
     alternative = round(sum(t["net_pnl"] for t in other), 2)
+    warnings = []
+    if approximation:
+        warnings.append("Quotes approximated by completed candle closes")
+    if rms.get("trail_y", 0) > rms.get("trail_x", 0):
+        warnings.append(
+            "trail_y exceeds trail_x; trailing stop may clamp to the peak and exit immediately"
+        )
     return dict(
         decisions=decisions,
         trades=trades,
         tape=tape,
         net_pnl=net,
-        warnings=["Quotes approximated by completed candle closes"]
-        if approximation
-        else [],
+        warnings=warnings,
         sensitivity=dict(
             net_pnl=alternative,
             delta=round(alternative - net, 2),

@@ -141,11 +141,19 @@ def test_discovery_does_not_import_and_rejects_duplicate(tmp_path):
     "invalid",
     [
         {"lots": True},
+        {"lots": 51},
         {"strike": "OTM0"},
         {"stop_loss_pct": 100},
+        {"target_pct": 100.01},
+        {"trail_x": 100.01},
+        {"trail_x": 10, "trail_y": 100.01},
         {"entry_until": "16:00"},
         {"trail_y": 2},
         {"lock_profit": {}},
+        {"lock_profit": {"mode": "lock", "if_profit_reaches": 1000, "lock_profit": 1000}},
+        {"lock_profit": {"mode": "lock", "if_profit_reaches": 1000, "lock_profit": -1}},
+        {"lock_profit": {"mode": "lock", "if_profit_reaches": 1000, "lock_profit": False}},
+        {"lock_profit": {"mode": "lock", "if_profit_reaches": 0, "lock_profit": 0}},
         {"unknown": 0},
     ],
 )
@@ -154,9 +162,71 @@ def test_invalid_settings(invalid):
         settings(invalid)
 
 
+def test_valid_boundary_settings():
+    assert settings({"lots": 50, "target_pct": 100, "trail_x": 100, "trail_y": 100})["lots"] == 50
+    lock_zero = {"mode": "lock", "if_profit_reaches": 1000, "lock_profit": 0}
+    assert settings({"lock_profit": lock_zero})["lock_profit"] == lock_zero
+    lock_trail_zero = {
+        "mode": "lock_and_trail",
+        "if_profit_reaches": 1000,
+        "lock_profit": 0,
+        "trail_step": 500,
+    }
+    assert settings({"lock_profit": lock_trail_zero})["lock_profit"] == lock_trail_zero
+
+
 def test_future_read_and_unapproved_orders(tmp_path):
     for expr in ("df.close.shift(-1)", "client.placeorder()"):
         (tmp_path / "bad.py").write_text(
             HEADER + "def calculate_signals(df): return " + expr
         )
         assert not discover(tmp_path)[0]
+
+
+def test_empty_strategy_cli_argument_rejected(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "strategies").mkdir()
+    assert main(["backtest", "--strategy", "", "--prepared", "p.json", "--out", "out"]) == 2
+    assert "No valid plugin" in capsys.readouterr().err
+
+
+def test_backtest_and_export_reject_existing_out_before_running(tmp_path, monkeypatch, capsys):
+    from prism import plugins
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "strategies").mkdir()
+    (tmp_path / "strategies" / "s.py").write_text(CALC)
+    prepared = tmp_path / "prepared.json"
+    prepared.write_text(json.dumps(dict(status="VERIFIED_READY", evidence_complete=True)))
+    existing = tmp_path / "existing"
+    existing.mkdir()
+
+    def boom(*a, **k):
+        raise AssertionError("expensive work should not run when --out exists")
+
+    monkeypatch.setattr(plugin_replay, "replay", boom)
+    assert main(["backtest", "--strategy", "dropin", "--prepared", str(prepared), "--out", str(existing)]) == 2
+    assert "should not run" not in capsys.readouterr().err
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "plugin.json").write_text(json.dumps(dict(live_enabled=False, artifacts={})))
+    monkeypatch.setattr(plugins, "_verify_release", boom)
+    monkeypatch.setattr(plugins, "_interpreters", boom)
+    assert main(["export", "--strategy", "dropin", "--run", str(run_dir), "--out", str(existing)]) == 2
+    err = capsys.readouterr().err
+    assert "should not run" not in err and str(existing) in err
+
+
+def test_interpreters_probe_timeout(monkeypatch):
+    from prism import plugins
+
+    monkeypatch.setenv("PRISM_HOST_PYTHON", sys.executable)
+
+    def timeout_run(*args, **kwargs):
+        assert kwargs.get("timeout") is not None
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(plugins.subprocess, "run", timeout_run)
+    with pytest.raises(ValueError, match="timed out"):
+        plugins._interpreters("analyzer")

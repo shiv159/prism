@@ -784,7 +784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if (args.command in {"strategies", "validate"}
-            or (args.command == "backtest" and args.strategy)
+            or (args.command == "backtest" and args.strategy is not None)
             or (args.command in {"export", "compare"} and (Path(args.run) / "plugin.json").is_file())):
         from prism.plugins import dispatch
         try:

@@ -29,14 +29,30 @@ _IMPORTS = {
     "collections",
     "zoneinfo",
 }
-_BLOCKED = set(
+_BLOCKED_BUILTINS = set(
     """
 exec eval compile globals locals vars getattr setattr delattr breakpoint input
+""".split()
+)
+_BLOCKED_OPS = set(
+    """
 placeorder placesmartorder placeoptionsorder optionsorder optionsmultiorder basketorder
 splitorder cancelorder cancelallorder modifyorder closeposition strategystart strategystop
 strategyrestart strategycreate strategyupdate strategydelete system popen sleep utcnow today
-load loadtxt save savez savetxt memmap fromfile tofile pickle dump dumps query
+load loadtxt save savez savetxt memmap fromfile tofile pickle dump dumps
 """.split()
+)
+_BLOCKED_PREFIXES = (
+    "__",
+    "read_",
+    "to_csv",
+    "to_json",
+    "to_pickle",
+    "to_sql",
+    "to_excel",
+    "to_parquet",
+    "to_hdf",
+    "to_feather",
 )
 _IST = timezone(timedelta(hours=5, minutes=30), "IST")
 
@@ -79,6 +95,10 @@ def _check_tree(tree):
             ):
                 raise ValueError(f"Unsupported strategy import on line {node.lineno}")
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                fn = node.func.id.lower().replace("_", "")
+                if fn in _BLOCKED_BUILTINS or fn in _BLOCKED_OPS:
+                    raise ValueError(f"Unsupported strategy operation {node.func.id}")
             if isinstance(node.func, ast.Attribute) and node.func.attr in {
                 "shift",
                 "diff",
@@ -108,22 +128,14 @@ def _check_tree(tree):
                 if isinstance(node, ast.Name)
                 else (node.attr if isinstance(node, ast.Attribute) else node.name)
             )
+            normalized = name.lower().replace("_", "")
             if (
-                name.startswith(
-                    (
-                        "__",
-                        "read_",
-                        "to_csv",
-                        "to_json",
-                        "to_pickle",
-                        "to_sql",
-                        "to_excel",
-                        "to_parquet",
-                        "to_hdf",
-                        "to_feather",
-                    )
+                name.startswith(_BLOCKED_PREFIXES)
+                or normalized in _BLOCKED_BUILTINS
+                or (
+                    isinstance(node, (ast.Attribute, ast.alias))
+                    and normalized in _BLOCKED_OPS
                 )
-                or name.lower().replace("_", "") in _BLOCKED
             ):
                 raise ValueError(f"Unsupported strategy operation {name}")
 
@@ -206,6 +218,49 @@ def _validate_json(data):
         ) from exc
 
 
+def check_session_dates(session_day: str, start_date=None, end_date=None) -> None:
+    """Allow omitted dates or requests strictly scoped to the active IST session."""
+    for label, value in (("start_date", start_date), ("end_date", end_date)):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError(
+                f"Only current session date {session_day} is supported ({label}={value!r})"
+            )
+        if value != session_day:
+            raise ValueError(
+                f"Only current session date {session_day} is supported ({label}={value!r})"
+            )
+
+
+def resample_minutes(frame: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Aggregate complete same-session buckets anchored at 09:15 IST, preserving NaN volume."""
+    if not re.fullmatch(r"[1-9]\d*m", interval):
+        raise ValueError("Expected minute interval")
+    n = int(interval[:-1])
+    if n == 1 or frame.empty:
+        return frame
+    agg = dict(
+        open="first",
+        high="max",
+        low="min",
+        close="last",
+        volume=lambda s: s.sum(min_count=n),
+    )
+    agg.update(
+        {
+            k: (lambda s: s.iloc[-1] if len(s) else float("nan"))
+            for k in ("oi", "iv")
+            if k in frame
+        }
+    )
+    parts = []
+    for _, day in frame.groupby(frame.index.date):
+        groups = day.resample(f"{n}min", origin="start_day", offset="9h15min")
+        parts.append(groups.agg(agg)[groups.size() == n])
+    return pd.concat(parts) if parts else frame
+
+
 def inspect_plugin(source: str) -> dict:
     """Read metadata and validate the strategy without importing or executing it."""
     return _inspect(source)[0]
@@ -239,6 +294,8 @@ class Runtime:
             if not isinstance(state, dict):
                 raise ValueError("Expected state dictionary")
             _validate_json(state)
+            if set(state) != self._declared:
+                raise ValueError("Declare all persistent keys in PERSISTENT_STATE")
             self.state.update(json.loads(json.dumps(state)))
         namespace["PERSISTENT_STATE"] = self.state
         reads = {key: getattr(client, key) for key in _READS if hasattr(client, key)}

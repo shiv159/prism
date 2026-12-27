@@ -174,3 +174,275 @@ def test_quotes_and_history_recording():
     assert ce["volume"] == 20 and ce["iv"] is None
     client.session(expiry, step, options.iloc[1:])
     assert "volume" not in client.optionchain()["chain"][0]["ce"]
+
+
+def test_sessions_duckdb_duplicates_and_lowercase_opt_type(tmp_path):
+    from datetime import datetime
+    import duckdb
+    from prism.data.contract_planner import _sha256_file, expected_sessions
+
+    db_path = tmp_path / "market.duckdb"
+    ts_list = list(expected_sessions(datetime(2026, 3, 2).date(), datetime(2026, 3, 2).date())["2026-03-02"])
+    spot_df = pd.DataFrame(
+        dict(
+            underlying="NIFTY",
+            ts=ts_list,
+            open=25000.0,
+            high=25010.0,
+            low=24990.0,
+            close=25000.0,
+            volume=10.0,
+        )
+    )
+    opt_df = pd.DataFrame(
+        [
+            # rel_strike=1 listed first with different oi/iv; rel_strike=0 must win.
+            dict(underlying="NIFTY", expiry_flag="WEEK", expiry_code=1, rel_strike=1, opt_type=" call ", ts=ts_list[0], strike=25000.0, spot=24950.0, open=100.0, high=101.0, low=99.0, close=100.0, volume=10.0, iv=25.0, oi=999.0),
+            dict(underlying="NIFTY", expiry_flag="WEEK", expiry_code=1, rel_strike=0, opt_type="CALL", ts=ts_list[0], strike=25000.0, spot=25000.0, open=100.0, high=101.0, low=99.0, close=100.0, volume=10.0, iv=21.5, oi=123.0),
+            dict(underlying="NIFTY", expiry_flag="WEEK", expiry_code=1, rel_strike=0, opt_type=" put ", ts=ts_list[0], strike=25000.0, spot=25000.0, open=95.0, high=96.0, low=94.0, close=95.0, volume=8.0, iv=22.5, oi=456.0),
+        ]
+    )
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE TABLE index_1m AS SELECT * FROM spot_df")
+        con.execute("CREATE TABLE opt_rolling_1m AS SELECT * FROM opt_df")
+    reg_path = tmp_path / "reg.csv"
+    reg_path.write_text(
+        "session_ist,underlying,expiry_flag,expiry_code,verified_expiry,verification_status,evidence_source,evidence_ref\n"
+        "2026-03-02,NIFTY,WEEK,1,2026-03-03,VERIFIED,nse_bhavcopy,ref1\n"
+    )
+    terms_path = tmp_path / "terms.csv"
+    terms_path.write_text(
+        "session_ist,underlying,expiry,strike,opt_type,lot_size,tick_size,strike_step,evidence_ref\n"
+        "2026-03-02,NIFTY,2026-03-03,25000,CE,65,0.05,50,ref1\n"
+        "2026-03-02,NIFTY,2026-03-03,25000,PE,65,0.05,50,ref1\n"
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            dict(
+                database_path=str(db_path),
+                database_sha256=_sha256_file(db_path),
+                contract_terms_path=str(terms_path),
+                contract_terms_sha256=_sha256_file(terms_path),
+                expiry_registry_path=str(reg_path),
+                expiry_registry_sha256=_sha256_file(reg_path),
+                start_date="2026-03-02",
+                end_date="2026-03-02",
+                expected_sessions=["2026-03-02"],
+            )
+        )
+    )
+    (_, day, expiry, step, bars, options, count), = list(sim._sessions(manifest))
+    assert (day, expiry, step, count, len(bars)) == ("2026-03-02", "2026-03-03", 50, 375, 375)
+    assert len(options) == 2
+    ce = options.loc[options["opt_type"] == "CE"].iloc[0]
+    pe = options.loc[options["opt_type"] == "PE"].iloc[0]
+    assert (float(ce["oi"]), float(ce["iv"])) == (123.0, 21.5)
+    assert (float(pe["oi"]), float(pe["iv"])) == (456.0, 22.5)
+
+
+def test_history_preserves_missing_volume_and_rejects_cross_session_dates():
+    _, _, expiry, step, bars, options, _ = sample()
+    vol_bars = bars.copy()
+    vol_bars["volume"] = [float("nan"), float("nan"), 10.0]
+    client = sim._Client(False)
+    client.session(expiry, step, options)
+    client.frame = vol_bars
+    client.ts = int(client.frame.ts.iloc[-1])
+    client.atm = 25000
+    client.close = 25000.0
+    assert pd.isna(client.history(interval="2m")["volume"].iloc[0])
+    vol_bars_partial = bars.copy()
+    vol_bars_partial["volume"] = [100.0, float("nan"), 10.0]
+    client.frame = vol_bars_partial
+    assert pd.isna(client.history(interval="2m")["volume"].iloc[0])
+    vol_bars_valid = bars.copy()
+    vol_bars_valid["volume"] = [100.0, 50.0, 10.0]
+    client.frame = vol_bars_valid
+    assert client.history(interval="2m")["volume"].iloc[0] == 150.0
+    assert len(client.history(start_date="2026-03-02", end_date="2026-03-02")) == 3
+    for start, end in [
+        ("2026-03-01", "2026-03-02"),
+        ("2026-03-02", "2026-03-03"),
+        ("2026-03-01", "2026-03-01"),
+        ("bad-date", "2026-03-02"),
+    ]:
+        with pytest.raises(ValueError, match="session date"):
+            client.history(start_date=start, end_date=end)
+
+
+@pytest.mark.parametrize("high_first", [False, True])
+def test_trailing_updates_peak_before_exit_matching_openalgo(high_first):
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=40,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    bar = SimpleNamespace(open=110.0, high=115.0, low=109.0, close=112.0)
+    assert p.evaluate(bar, rms, high_first, False) == (110.0, "trailing_stop")
+
+
+def test_trailing_and_target_simultaneous_breach_prefers_stop():
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=40,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    # Genuine opening gap straight to target=140 breaches both clamped trail and target.
+    bar = SimpleNamespace(open=140.0, high=140.0, low=100.0, close=140.0)
+    assert p.evaluate(bar, rms, True, False) == (140.0, "trailing_stop")
+
+
+def test_lock_profit_zero_floor_exits_at_entry():
+    rms = DEFAULTS | dict(
+        lock_profit=dict(mode="lock", if_profit_reaches=1000, lock_profit=0)
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p.evaluate(SimpleNamespace(open=100.0, high=109.0, low=99.0, close=105.0), rms, True, False) is None
+    assert p.evaluate(SimpleNamespace(open=105.0, high=110.0, low=105.0, close=105.0), rms, True, False) is None
+    assert p.evaluate(SimpleNamespace(open=105.0, high=106.0, low=100.0, close=101.0), rms, True, False) == (
+        100.0,
+        "lock_profit",
+    )
+
+
+def test_replay_warns_when_trail_y_exceeds_trail_x(monkeypatch):
+    monkeypatch.setattr(sim, "_sessions", lambda path: [sample()])
+    result = sim.replay(SOURCE, "manifest.json", DEFAULTS | dict(trail_x=5, trail_y=15))
+    assert any("trail_y" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("high", [140.0, 145.0, 180.0])
+@pytest.mark.parametrize("high_first", [False, True])
+def test_intrabar_threshold_crossing_exits_at_first_steep_trail_step(high, high_first):
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=40,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    bar = SimpleNamespace(open=100.0, high=high, low=99.0, close=120.0)
+    assert p.evaluate(bar, rms, high_first, False) == (110.0, "trailing_stop")
+
+
+def test_intrabar_target_before_steep_trail_and_opening_gap_preserved():
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=8,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    # Target 108 triggers before steep trail boundary 110.
+    assert p.evaluate(SimpleNamespace(open=100.0, high=140.0, low=99.0, close=120.0), rms, False, False) == (
+        108.0,
+        "target",
+    )
+    # Tie at target == steep trail boundary (110) prefers stop.
+    rms_tie = rms | dict(target_pct=10)
+    p_tie = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_tie.evaluate(SimpleNamespace(open=100.0, high=140.0, low=99.0, close=120.0), rms_tie, False, False) == (
+        110.0,
+        "trailing_stop",
+    )
+    # Genuine opening gap straight to 115 exits at 115 (not synthetic 110).
+    rms_gap = rms | dict(target_pct=40)
+    p_gap = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_gap.evaluate(SimpleNamespace(open=115.0, high=120.0, low=110.0, close=115.0), rms_gap, False, False) == (
+        115.0,
+        "trailing_stop",
+    )
+
+
+@pytest.mark.parametrize("high", [115.0, 135.0, 150.0])
+@pytest.mark.parametrize("high_first", [False, True])
+def test_opening_gap_past_first_boundary_hits_next_steep_trail_step(high, high_first):
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=40,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    bar = SimpleNamespace(open=112.0, high=high, low=111.0, close=114.0)
+    assert p.evaluate(bar, rms, high_first, False) == (115.0, "trailing_stop")
+
+
+@pytest.mark.parametrize(
+    ("high_first", "expected_price"),
+    [(False, 110.0), (True, 115.0)],
+)
+def test_opening_gap_path_order_between_existing_floor_and_next_step(high_first, expected_price):
+    rms = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=40,
+        trail_x=5,
+        trail_y=15,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    bar = SimpleNamespace(open=112.0, high=135.0, low=109.0, close=120.0)
+    assert p.evaluate(bar, rms, high_first, False) == (expected_price, "trailing_stop")
+
+
+def test_multiple_skipped_boundaries_prior_peak_and_target_ordering():
+    # entry=100, stop=80, x=5, y=8 -> k_catch=7 (s_7=135, trail=136).
+    rms_multi = DEFAULTS | dict(
+        stop_loss_pct=20,
+        target_pct=60,
+        trail_x=5,
+        trail_y=8,
+        overall_stop_loss=5000,
+        max_daily_loss=6000,
+    )
+    p_open_hit = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_open_hit.evaluate(SimpleNamespace(open=135.5, high=160.0, low=135.0, close=140.0), rms_multi, True, False) == (
+        135.5,
+        "trailing_stop",
+    )
+    p_survive = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_survive.evaluate(SimpleNamespace(open=137.0, high=160.0, low=136.5, close=140.0), rms_multi, True, False) == (
+        140.0,
+        "trailing_stop",
+    )
+
+    # Prior bar establishes peak=114 without exiting; next bar hits s_3=115.
+    rms_steep = rms_multi | dict(target_pct=40, trail_x=5, trail_y=15)
+    p_prior = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_prior.evaluate(SimpleNamespace(open=112.0, high=114.0, low=111.0, close=113.0), rms_steep, False, False) is None
+    assert p_prior.evaluate(SimpleNamespace(open=113.0, high=135.0, low=112.0, close=120.0), rms_steep, False, False) == (
+        115.0,
+        "trailing_stop",
+    )
+
+    # Target at 114 triggers before next trailing boundary 115; tie at 115 prefers stop.
+    p_target = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_target.evaluate(
+        SimpleNamespace(open=112.0, high=150.0, low=111.0, close=120.0),
+        rms_steep | dict(target_pct=14),
+        True,
+        False,
+    ) == (114.0, "target")
+    p_tie = sim._Position((25000, "CE"), 0, 100.0, 100, 0.05, 100.0, 100.0)
+    assert p_tie.evaluate(
+        SimpleNamespace(open=112.0, high=150.0, low=111.0, close=120.0),
+        rms_steep | dict(target_pct=15),
+        True,
+        False,
+    ) == (115.0, "trailing_stop")

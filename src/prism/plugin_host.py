@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import pandas as pd
 
-from prism.plugin_runtime import Runtime
+from prism.plugin_runtime import Runtime, check_session_dates, resample_minutes
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -47,6 +47,42 @@ def _analyzer(client):
         or reply["data"].get("mode") != "analyze"
     ):
         raise RuntimeError("Analyzer mode required")
+
+
+def _history_error(symbol, interval, reply):
+    if isinstance(reply, dict):
+        parts = []
+        for field in ("error_type", "code", "status"):
+            value = reply.get(field)
+            if value not in (None, ""):
+                parts.append(str(value))
+        message = reply.get("message")
+        if message not in (None, ""):
+            parts.append(str(message))
+        reason = "; ".join(parts) or "unknown_error"
+    else:
+        reason = f"expected timezone-aware DataFrame, got {type(reply).__name__}"
+    api_key = os.environ.get("OPENALGO_API_KEY", "").strip()
+    if api_key:
+        reason = reason.replace(api_key, "[redacted]")
+    reason = re.sub(
+        r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)[^\s\"',;}]+",
+        r"\1[redacted]",
+        reason,
+    )
+    reason = re.sub(
+        r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}",
+        r"\1 [redacted]",
+        reason,
+    )
+    reason = re.sub(
+        r"(?i)([\"']?(?:x[-_])?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|password|passwd|secret(?:[-_]?key)?|webhook[-_]?token|client[-_]?secret|authorization|cookie|set[-_]cookie|token)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s&;,}\"']+)",
+        r"\1[redacted]",
+        reason,
+    )
+    if len(reason) > 240:
+        reason = reason[:237] + "..."
+    return f"OpenAlgo history request failed for {symbol} ({interval}): {reason}"
 
 
 def _bars(raw, opening, close):
@@ -197,13 +233,13 @@ class _Reads:
     ):
         if not re.fullmatch(r"[1-9]\d*m", interval):
             raise ValueError("Expected minute interval")
-        n = int(interval[:-1])
+        close = pd.Timestamp(int(self.frame.ts.iloc[-1]) + 60, unit="s", tz=IST)
+        day = close.date().isoformat()
+        check_session_dates(day, start_date, end_date)
         if (symbol, exchange) == ("NIFTY", "NSE_INDEX"):
             df = self.frame.copy()
             df.index = pd.to_datetime(df.pop("ts"), unit="s", utc=True)
         elif exchange == "NFO":
-            close = pd.Timestamp(int(self.frame.ts.iloc[-1]) + 60, unit="s", tz=IST)
-            day = close.date().isoformat()
             df = self.client.history(
                 symbol=symbol,
                 exchange=exchange,
@@ -212,11 +248,9 @@ class _Reads:
                 end_date=day,
                 source="api",
             )
-            if (
-                not isinstance(df, pd.DataFrame)
-                or not isinstance(df.index, pd.DatetimeIndex)
-                or df.index.tz is None
-            ):
+            if not isinstance(df, pd.DataFrame):
+                raise ValueError(_history_error(symbol, interval, df))
+            if not isinstance(df.index, pd.DatetimeIndex) or df.index.tz is None:
                 raise ValueError("Expected timezone-aware option history")
             df = df.loc[
                 (df.index >= close.replace(hour=9, minute=15)) & (df.index < close)
@@ -239,12 +273,7 @@ class _Reads:
         df.index = df.index.tz_convert(IST).rename("timestamp")
         if start_date or end_date:
             df = df.loc[start_date:end_date]
-        if n == 1 or df.empty:
-            return df
-        agg = dict(open="first", high="max", low="min", close="last", volume="sum")
-        agg.update({k: "last" for k in ("oi", "iv") if k in df})
-        groups = df.resample(f"{n}min", origin="start_day", offset="9h15min")
-        return groups.agg(agg)[groups.size() == n]
+        return resample_minutes(df, interval)
 
 
 def _check_config(reply, sid, side, rms):
@@ -263,6 +292,7 @@ def _check_config(reply, sid, side, rms):
         overall_target_mtm=None,
         trail_sl_to_entry=False,
         lock_profit=rms.get("lock_profit"),
+        daily_loss_limit_inr=None,
     )
     if (
         reply["status"] != "success"
@@ -343,9 +373,14 @@ def _fresh(close):
         raise RuntimeError("Stale candle")
 
 
-def _start(client, sid, close):
-    _analyzer(client)
-    _fresh(close)
+def _start(client, sid, close, *, before_dispatch=None):
+    try:
+        _analyzer(client)
+        _fresh(close)
+    except Exception:
+        if before_dispatch is not None:
+            before_dispatch()
+        raise
     reply = client.strategystart(strategy_id=sid, mode="sandbox")
     if (
         reply.get("status") != "success"
@@ -403,6 +438,8 @@ def _session(db, name, client, source, rms, day, ids):
             end_date=date,
             source="api",
         )
+        if not isinstance(raw, pd.DataFrame):
+            raise ValueError(_history_error("NIFTY", "1m", raw))
         frame = _bars(raw, opening, close)
         reads.frame = frame
         ts = close - 60
@@ -438,7 +475,20 @@ def _session(db, name, client, source, rms, day, ids):
             if row.rowcount != 1:
                 raise RuntimeError("Concurrent or duplicate plugin runner")
         if reason is None:
-            run_id = _start(client, ids[SIDES.index(signal)], close)
+            def _clear_pre_dispatch():
+                with db:
+                    db.execute(
+                        "UPDATE checkpoint SET pending=0 "
+                        "WHERE name=? AND day=? AND ts=? AND pending=1",
+                        (*key, ts),
+                    )
+
+            run_id = _start(
+                client,
+                ids[SIDES.index(signal)],
+                close,
+                before_dispatch=_clear_pre_dispatch,
+            )
             with db:
                 db.execute(
                     "UPDATE checkpoint SET pending=0, run_id=? WHERE name=? AND day=?",

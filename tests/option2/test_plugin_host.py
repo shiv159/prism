@@ -32,7 +32,7 @@ RMS = dict(
     max_trades_per_day=2,
     trail_x=5,
     trail_y=2,
-    lock_profit=dict(if_profit_reaches=500, lock_profit=250),
+    lock_profit=dict(mode="lock", if_profit_reaches=500, lock_profit=250),
 )
 
 
@@ -85,6 +85,7 @@ def runner(monkeypatch):
             overall_target_mtm=None,
             trail_sl_to_entry=False,
             lock_profit=RMS["lock_profit"],
+            daily_loss_limit_inr=None,
             entry_time=None,
             live_enabled=False,
             legs=[leg],
@@ -272,3 +273,224 @@ def test_late_sandbox(runner):
     with pytest.raises(RuntimeError, match="Gap"):
         run([1, 2])
     client.strategystart.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("volumes", "expected"),
+    [
+        ([float("nan"), float("nan")], None),
+        ([100.0, float("nan")], None),
+        ([100.0, 50.0], 150.0),
+    ],
+)
+def test_reads_history_preserves_partial_and_full_missing_volume(runner, volumes, expected):
+    client = runner[1]
+    reads = host._Reads(client)
+    reads.frame = host._bars(client.history.return_value, OPEN, OPEN + 120)
+    opt_frame = pd.DataFrame(
+        dict(open=100.0, high=101.0, low=99.0, close=100.0, volume=volumes),
+        index=pd.date_range(DAY, periods=2, freq="min"),
+    )
+    client.history.return_value = opt_frame
+    got = reads.history("NIFTYCE", "NFO", "2m")["volume"].iloc[0]
+    if expected is None:
+        assert pd.isna(got)
+    else:
+        assert got == expected
+
+
+def test_reads_history_rejects_cross_session_dates_before_broker_call(runner):
+    client = runner[1]
+    client.history.reset_mock()
+    reads = host._Reads(client)
+    reads.frame = host._bars(
+        pd.DataFrame(
+            dict(open=100, high=101, low=99, close=100),
+            index=pd.date_range(DAY, periods=2, freq="min"),
+        ),
+        OPEN,
+        OPEN + 120,
+    )
+    for start, end in [
+        ("2026-12-23", "2026-12-24"),
+        ("2026-12-24", "2026-12-25"),
+        ("2026-12-23", "2026-12-23"),
+        ("24-12-2026", "2026-12-24"),
+    ]:
+        with pytest.raises(ValueError, match="session date"):
+            reads.history("NIFTYCE", "NFO", "1m", start_date=start, end_date=end)
+    client.history.assert_not_called()
+    # Same-day request proceeds normally.
+    assert len(reads.history("NIFTY", "NSE_INDEX", "1m", start_date="2026-12-24", end_date="2026-12-24")) == 2
+
+
+def test_fixture_rms_passes_plugin_settings():
+    from prism.plugins import settings
+
+    assert settings(RMS)["lock_profit"]["mode"] == "lock"
+
+
+def test_rejects_independent_daily_loss_limit_inr(runner):
+    db, client, clock, run = runner
+    original = client.strategystatus.side_effect
+
+    def with_daily_limit(strategy_id):
+        reply = original(strategy_id)
+        reply["data"]["daily_loss_limit_inr"] = 2000.0
+        return reply
+
+    client.strategystatus.side_effect = with_daily_limit
+    with pytest.raises(RuntimeError, match="RMS configuration mismatch"):
+        run([1, 2])
+    client.strategystart.assert_not_called()
+
+
+def test_pre_dispatch_failure_clears_pending_and_keeps_state(runner):
+    db, client, clock, run = runner
+    calls = {"analyzer": 0}
+    ok_status = dict(status="success", data=dict(analyze_mode=True, mode="analyze"))
+
+    def analyzer():
+        calls["analyzer"] += 1
+        # Fail on the final pre-dispatch check (after checkpoint commit, before strategystart).
+        if calls["analyzer"] == 2:
+            return dict(status="success", data=dict(analyze_mode=False, mode="live"))
+        return ok_status
+
+    client.analyzerstatus.side_effect = analyzer
+    with pytest.raises(RuntimeError, match="Analyzer"):
+        run([1, 2])
+    client.strategystart.assert_not_called()
+    assert db.execute("SELECT ts, state, pending, run_id FROM checkpoint").fetchone() == (
+        OPEN,
+        '{"n": 1}',
+        0,
+        None,
+    )
+
+
+def test_post_dispatch_timeout_keeps_pending_locked(runner):
+    db, client, clock, run = runner
+    client.strategystart.side_effect = TimeoutError("timed out")
+    with pytest.raises(TimeoutError):
+        run([1, 2])
+    client.strategystart.assert_called_once()
+    assert db.execute("SELECT ts, state, pending, run_id FROM checkpoint").fetchone() == (
+        OPEN,
+        '{"n": 1}',
+        1,
+        None,
+    )
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        run([1, 2])
+    client.strategystart.assert_called_once()
+
+
+def test_history_api_error_diagnostics_preserve_reason_without_secrets(runner):
+    client = runner[1]
+    reads = host._Reads(client)
+    reads.frame = host._bars(client.history.return_value, OPEN, OPEN + 120)
+    client.history.return_value = dict(
+        status="error",
+        error_type="no_data",
+        message="No data available for apikey=secret123",
+    )
+    with pytest.raises(ValueError, match="NIFTYCE.*1m.*No data available") as exc:
+        reads.history("NIFTYCE", "NFO", "1m")
+    assert "secret123" not in str(exc.value)
+    # Also verify NIFTY index error dict in _session gives diagnostic instead of IndexError/tz error.
+    with pytest.raises(ValueError, match="NIFTY.*1m.*No data available"):
+        runner[3]()
+
+
+@pytest.mark.parametrize(
+    ("raw_message", "secret"),
+    [
+        ("token=FAKE_TOKEN", "FAKE_TOKEN"),
+        ('{"access_token":"FAKE_TOKEN"}', "FAKE_TOKEN"),
+        ('{"nested":{"access_token":"FAKE_NESTED"}}', "FAKE_NESTED"),
+        ("Authorization: Bearer FAKE_BEARER_TOKEN", "FAKE_BEARER_TOKEN"),
+        ('password="FAKE SECRET PASS"', "FAKE SECRET PASS"),
+        ("https://example.test/api?apikey=FAKE_QUERY&foo=1", "FAKE_QUERY"),
+        ("X-API-Key: 'FAKE_HEADER_KEY'", "FAKE_HEADER_KEY"),
+    ],
+)
+def test_history_error_redacts_structured_and_header_credentials(monkeypatch, raw_message, secret):
+    monkeypatch.setenv("OPENALGO_API_KEY", "CONFIGURED_KEY")
+    msg = host._history_error(
+        "NIFTYCE",
+        "1m",
+        dict(status="error", error_type="http_error", code=401, message=raw_message),
+    )
+    assert secret not in msg
+    assert "http_error" in msg and "401" in msg
+
+
+def test_history_error_keeps_benign_message(monkeypatch):
+    monkeypatch.setenv("OPENALGO_API_KEY", "CONFIGURED_KEY")
+    msg = host._history_error(
+        "NIFTYCE",
+        "1m",
+        dict(status="error", error_type="no_data", message="No data available for the specified period"),
+    )
+    assert "No data available for the specified period" in msg
+
+
+def test_generated_analyzer_launcher_loads_plugin_host_and_restarts(monkeypatch, tmp_path):
+    import sys
+    import types
+    from prism.plugins import build_script, versions
+
+    payload = dict(
+        source=SOURCE,
+        host_versions=versions(),
+        rms=RMS,
+        versions=versions(),
+        python=list(sys.version_info[:2]),
+        session=DAY.date().isoformat(),
+        ids=None,
+        tape_sha256="0" * 64,
+    )
+    script = build_script(payload, "analyzer")
+    script_path = tmp_path / "example_v1.py"
+    script_path.write_bytes(script)
+
+    clock = [OPEN]
+    monkeypatch.setenv("OPENALGO_HOST", "http://127.0.0.1:5000")
+    monkeypatch.setenv("OPENALGO_API_KEY", "test-key")
+    monkeypatch.setenv("STRATEGY_ID", "demo_launch")
+    monkeypatch.setattr(sys, "argv", [str(script_path)])
+
+    fake_client = Mock()
+    fake_client.analyzerstatus.return_value = dict(
+        status="success", data=dict(analyze_mode=True, mode="analyze")
+    )
+    fake_client.history.return_value = pd.DataFrame(
+        dict(open=100, high=101, low=99, close=100),
+        index=pd.date_range(DAY, periods=5, freq="min"),
+    )
+    fake_openalgo = types.ModuleType("openalgo")
+    fake_openalgo.api = lambda **kwargs: fake_client
+    monkeypatch.setitem(sys.modules, "openalgo", fake_openalgo)
+
+    # Patch host home & clock inside exec'd launcher via Path.home and time.time/sleep.
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("time.time", lambda: clock[0])
+
+    def stop_on_publish(delay):
+        if clock[0] % 60 == 2:
+            raise StopIteration
+        clock[0] += delay
+
+    monkeypatch.setattr("time.sleep", stop_on_publish)
+
+    ns = {"__name__": "__main__"}
+    with pytest.raises(StopIteration):
+        exec(compile(script, str(script_path), "exec"), ns)
+    clock[0] = OPEN + 60
+    with pytest.raises(StopIteration):
+        exec(compile(script, str(script_path), "exec"), ns)
+
+    with sqlite3.connect(tmp_path / ".prism" / "plugin-host.sqlite3") as db:
+        row = db.execute("SELECT state, ts, pending FROM checkpoint").fetchone()
+    assert row == ('{"n": 2}', OPEN + 60, 0)
