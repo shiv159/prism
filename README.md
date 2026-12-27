@@ -1,5 +1,7 @@
 # Prism
 
+**[Drop-in Python strategies](docs/python-plugins.md)** — Save a reviewed Python file in `strategies/`, run `./start.ps1 strategies list`, then validate, backtest and export it without editing the registry. Start with [EMA crossover](strategies/ema_cross.py) or [state and SDK reads](strategies/momentum.py).
+
 [![Offline checks](https://github.com/shiv159/prism/actions/workflows/checks.yml/badge.svg)](https://github.com/shiv159/prism/actions/workflows/checks.yml)
 
 Prism is a local workbench for intraday NIFTY option buying. Write a rule once, backtest separate strategies on verified contracts, compare after costs and hand one selected version to OpenAlgo Analyzer.

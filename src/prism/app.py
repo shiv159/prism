@@ -45,6 +45,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Prism NIFTY options research, backtesting, comparison and export.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    listing = sub.add_parser("strategies", help="Inspect drop-in Python strategies without importing them.")
+    listing.add_argument("action", choices=["list"])
+    validation = sub.add_parser("validate", help="Validate a trusted strategy plugin.")
+    validation.add_argument("--strategy", required=True)
 
     p_dl = sub.add_parser(
         "download", help="Resume validated 30-day historical data windows into DuckDB."
@@ -59,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
         "backtest", help="Run independent offline multi-strategy comparison."
     )
     p_bt.add_argument("--config", default="config/strategies.yaml")
+    p_bt.add_argument("--strategy", help="Plugin ID from the strategies folder (requires --prepared).")
+    p_bt.add_argument("--approximate-quotes", action="store_true",
+                      help="Allow a completed-close proxy for plugin quotes.")
     p_bt.add_argument("--prepared", default=None, help="Prepared manifest.json from 'data prepare'.")
     p_bt.add_argument("--db", default=None, help="Read-only DuckDB market database path.")
     p_bt.add_argument("--start", default=None, help="Inclusive IST start date (YYYY-MM-DD) for --db mode.")
@@ -120,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_exp.add_argument("--sandbox-session", type=date.fromisoformat, help="Single IST date for Analyzer orders")
     p_exp.add_argument("--rms-ids", type=int, nargs=2, metavar=("CE", "PE"))
+    for command in (listing, validation, p_bt, p_exp):
+        command.add_argument("--plugins", type=Path, default=Path("strategies"))
     parity = sub.add_parser("parity").add_subparsers(dest="check", required=True)
     for name, fields in (("bars", ("left", "right")), ("replay", ("run", "events", "strategy"))):
         cmd = parity.add_parser(name)
@@ -774,6 +783,17 @@ def _cmd_data_prepare(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if (args.command in {"strategies", "validate"}
+            or (args.command == "backtest" and args.strategy)
+            or (args.command in {"export", "compare"} and (Path(args.run) / "plugin.json").is_file())):
+        from prism.plugins import dispatch
+        try:
+            return dispatch(args)
+        except (ValueError, OSError, TypeError, RuntimeError, ImportError, KeyError, SyntaxError) as exc:
+            print(f"{args.command} failed: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "backtest" and args.approximate_quotes:
+        parser.error("--approximate-quotes requires --strategy")
     if args.command == "download":
         return _cmd_download(args)
     if args.command == "data" and args.data_command == "prepare":
