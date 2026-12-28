@@ -104,11 +104,14 @@ def test_analyzer_clock_and_no_live_fallback(monkeypatch, capsys):
     assert waits[0] == 47
     decision = json.loads(capsys.readouterr().out)
     assert decision["signal"]["side"] == "CE"
+    assert set(decision["timing_ms"]) == {"analyzer", "history", "evaluate", "reconcile", "checkpoint", "dispatch"}
     assert decision["bar"]["ts"] == OPEN + 900
 
 
 @pytest.mark.parametrize("case", ["start", "busy", "live", "limit", "loss", "drift", "partial", "stale"])
-def test_rms_handoff(monkeypatch, case):
+def test_rms_handoff(monkeypatch, case, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("STRATEGY_ID", "test_yaml")
     rule = RULES[1]
     close = OPEN + 960
     monkeypatch.setattr(analyzer, "now", lambda: close + (6 if case == "stale" else 2))
@@ -126,14 +129,14 @@ def test_rms_handoff(monkeypatch, case):
                         product="MIS", pricetype="MARKET", strategy_kind="batch",
                         strategy_type="intraday", exit_time="15:05", scheduler=None,
                         overall_sl_mtm=2400, overall_target_mtm=None, trail_sl_to_entry=False,
-                        lock_profit=None, entry_time=None, live_enabled=False, legs=[leg],
+                        lock_profit=None, daily_loss_limit_inr=None, entry_time=None, live_enabled=False, legs=[leg],
                         status="running" if case == "busy" else "stopped", current_run_id=None)
             return dict(status="success", data=data, run=None)
 
         def strategyruns(self, *, strategy_id, limit):
             rows = []
             if case == "limit" or (case == "loss" and strategy_id == 1):
-                rows.append(dict(strategy_id=strategy_id, started_at="2026-12-24T09:20:00+05:30",
+                rows.append(dict(id=strategy_id, strategy_id=strategy_id, started_at="2026-12-24T09:20:00+05:30",
                                  stopped_at="2026-12-24T09:21:00+05:30", mode="sandbox",
                                  pnl_realized=-2500 if case == "loss" else 0))
             return dict(status="success", data=rows)
@@ -149,8 +152,16 @@ def test_rms_handoff(monkeypatch, case):
     if case in ("live", "drift", "partial", "stale"):
         with pytest.raises(RuntimeError):
             start()
+        if case == "partial":
+            with pytest.raises(RuntimeError, match="Unconfirmed"):
+                start()
     elif case == "start":
         assert start() == dict(run_id=8, symbol="TESTPE")
+        assert start() == "duplicate"
     else:
         assert start() == ("busy" if case == "busy" else "daily_limit")
+    if case in ("partial", "start"):
+        monkeypatch.setattr(analyzer, "sleep", lambda _: pytest.fail())
+        with pytest.raises(RuntimeError, match="Unconfirmed|missing"):
+            analyzer.record_session(Host(), rule, sandbox_session="2026-12-24", rms_ids=[1, 2])
     assert calls == ([dict(strategy_id=2, mode="sandbox")] if case in ("start", "partial") else [])

@@ -27,6 +27,12 @@ def launch(bundle, expected_digest):
         body = code[name].replace(
             "from prism.plugin_runtime import ", "from _prism_embedded_runtime import "
         )
+        body = body.replace(
+            "from prism.rms import ", "from _prism_embedded_rms import "
+        )
+        body = body.replace(
+            "from prism.run_monitor import ", "from _prism_embedded_monitor import "
+        )
         exec(compile(body, f"<{name}>", "exec"), module.__dict__)
         return module
 
@@ -40,6 +46,8 @@ def launch(bundle, expected_digest):
         )
         print(json.dumps(decisions, allow_nan=False))
     else:
+        sys.modules["_prism_embedded_monitor"] = load("run_monitor")
+        sys.modules["_prism_embedded_rms"] = load("rms")
         load("plugin_host").host(
             payload["source"], payload["rms"], payload["session"], payload["ids"]
         )

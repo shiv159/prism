@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-import math
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -16,85 +14,9 @@ import tempfile
 from prism.export import _check_no_secrets
 from prism.plugin_runtime import inspect_plugin
 
-DEFAULTS = dict(
-    strike="ATM",
-    lots=1,
-    stop_loss_pct=20,
-    target_pct=40,
-    overall_stop_loss=2400,
-    max_daily_loss=5000,
-    max_trades_per_day=2,
-    entry_until="15:00",
-    exit_at="15:05",
-    trail_x=0,
-    trail_y=0,
-    lock_profit=None,
-    fee_reserve=100,
-    slippage_reserve=0,
-)
+from prism.rms import DEFAULTS as DEFAULTS, settings
+
 ROOT = Path(__file__).parent
-
-
-def positive(value):
-    return type(value) in (int, float) and math.isfinite(value) and value > 0
-
-
-def nonnegative(value):
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
-
-
-def settings(raw):
-    if extra := raw.keys() - DEFAULTS.keys():
-        raise ValueError(f"Unsupported RMS fields: {sorted(extra)}")
-    rms = DEFAULTS | raw
-    if not re.fullmatch(r"ATM|[IO]TM(?:[1-9]|[1-4][0-9]|50)", str(rms["strike"])):
-        raise ValueError("Expected ATM, ITM1..50 or OTM1..50")
-    for key in ("lots", "max_trades_per_day"):
-        if type(rms[key]) is not int or rms[key] <= 0:
-            raise ValueError(f"Expected positive integer {key}")
-    if rms["lots"] > 50:
-        raise ValueError("OpenAlgo Strategy RMS supports at most 50 lots")
-    for key in ("stop_loss_pct", "target_pct", "overall_stop_loss", "max_daily_loss"):
-        if not positive(rms[key]):
-            raise ValueError(f"Expected positive {key}")
-    for key in ("trail_x", "trail_y", "fee_reserve", "slippage_reserve"):
-        if not nonnegative(rms[key]):
-            raise ValueError(f"Invalid {key}")
-    if rms["trail_y"] and not rms["trail_x"]:
-        raise ValueError("trail_y requires trail_x")
-    if (
-        rms["stop_loss_pct"] >= 100
-        or rms["target_pct"] > 100
-        or rms["trail_x"] > 100
-        or rms["trail_y"] > 100
-        or (rms["overall_stop_loss"] + rms["fee_reserve"] + rms["slippage_reserve"])
-        > rms["max_daily_loss"]
-    ):
-        raise ValueError("Invalid stop loss, target, trailing or daily limit")
-    lock = rms["lock_profit"]
-    if lock is not None:
-        if not isinstance(lock, dict) or lock.get("mode") not in (
-            "lock",
-            "lock_and_trail",
-        ):
-            raise ValueError("Invalid lock_profit mode")
-        keys = {"if_profit_reaches", "lock_profit"}
-        if lock["mode"] == "lock_and_trail":
-            keys.add("trail_step")
-        positive_keys = keys - {"lock_profit"}
-        if (
-            lock.keys() != keys | {"mode"}
-            or not all(positive(lock[k]) for k in positive_keys)
-            or not nonnegative(lock["lock_profit"])
-            or lock["lock_profit"] >= lock["if_profit_reaches"]
-        ):
-            raise ValueError("Invalid profit lock thresholds")
-    times = [rms["entry_until"], rms["exit_at"]]
-    if not all(re.fullmatch(r"\d\d:[0-5]\d", str(t)) for t in times) or not (
-        "09:15" < times[0] < times[1] <= "15:29"
-    ):
-        raise ValueError("Expected 09:15 < entry_until < exit_at <= 15:29 IST")
-    return rms
 
 
 def discover(folder):
@@ -346,7 +268,7 @@ def _verify_release(python, staged, run):
 def build_script(payload, purpose):
     modules = ["plugin_runtime", "plugin_offline"]
     if purpose == "analyzer":
-        modules.append("plugin_host")
+        modules.extend(["run_monitor", "rms", "plugin_host"])
     code = {m: (ROOT / f"{m}.py").read_text(encoding="utf-8") for m in modules}
     script = (ROOT / "plugin_launcher.py").read_text(encoding="utf-8")
     bundle = json.dumps([payload, code], allow_nan=False)

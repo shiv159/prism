@@ -150,7 +150,7 @@ def build_single_file(
                 raise ValueError(f"Missing or changed tested source: {path}")
         allowed = _MODULES
         if purpose == "analyzer":
-            allowed = _CORE + ("core.bars", "hosted.analyzer")
+            allowed = _CORE + ("core.bars", "run_monitor", "rms", "hosted.analyzer")
             record["decision_source"] = "OpenAlgo history api"
         modules = [
             ("_frozen." + name, _module(name, hashes, allowed)) for name in allowed

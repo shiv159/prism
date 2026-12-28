@@ -18,6 +18,8 @@ Prism is a local workbench for intraday NIFTY option buying. Write a rule once, 
 
 ## Run a strategy in OpenAlgo Analyzer
 
+See [Analyzer checks](docs/rms-binding.md#analyzer-checks-in-prism) for pair discovery, the isolated sandbox diagnostic and verification of actual entry and exit fills. Run `python -m pytest tests/test_analyzer_scenarios.py` for offline CE and PE scenarios across all four examples.
+
 ~~~powershell
 ./start.ps1 backtest --prepared prepared/manifest.json --out run
 ./start.ps1 compare --run run

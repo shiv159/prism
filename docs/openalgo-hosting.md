@@ -15,7 +15,7 @@ Prism prepares the data, runs the backtest, compares results and exports a stand
 
 Each decision uses the NIFTY NSE_INDEX one-minute broker candles from 09:15 IST through the most recently completed minute. Timestamps identify minute opens in UTC epoch seconds. A mid-session start uses earlier bars for context and waits for the next close. It never emits missed entries.
 
-The script asks for broker history two seconds after the boundary to avoid an early provisional response. It excludes the forming bar, even when returned by the broker. No WebSocket receipt timestamps or local tick aggregation enter the calculation. Missing minutes, an unavailable feed, loss of Analyzer mode or a decision later than the existing five-second budget stop the script. Inspect the OpenAlgo log before restarting.
+The script asks for broker history two seconds after the boundary to avoid an early provisional response. It excludes the forming bar, even when returned by the broker. No WebSocket receipt timestamps or local tick aggregation enter the calculation. Missing minutes, an unavailable feed and loss of Analyzer mode stop the script. Sandbox decisions exceeding five seconds are suppressed. A runner can continue only if state remains reconstructible. Inspect the OpenAlgo log before restarting.
 
 A broker may revise historical data. Compare the logged OHLC and decision fields with a backtest using the same session, source and parameters. The delay is an observed operating choice, not a finality guarantee. Backtest fill prices and strategy eligibility are separate from signal agreement.
 

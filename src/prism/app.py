@@ -127,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_exp.add_argument("--sandbox-session", type=date.fromisoformat, help="Single IST date for Analyzer orders")
     p_exp.add_argument("--rms-ids", type=int, nargs=2, metavar=("CE", "PE"))
+    p_exp.add_argument("--discover-rms", action="store_true", help="Validate and bind Prism_<strategy>_CE and _PE")
+    from prism import analyzer_cli
+    analyzer_cli.register(sub)
     for command in (listing, validation, p_bt, p_exp):
         command.add_argument("--plugins", type=Path, default=Path("strategies"))
     parity = sub.add_parser("parity").add_subparsers(dest="check", required=True)
@@ -783,6 +786,17 @@ def _cmd_data_prepare(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "analyzer" or getattr(args, "discover_rms", False):
+        from prism import analyzer_cli
+        try:
+            if args.command == "analyzer":
+                result = analyzer_cli.execute(args)
+                print(json.dumps(result, allow_nan=False))
+                return 0 if args.action == "pair" or result.get("status") == "passed" else 1
+            analyzer_cli.bind(args)
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+            print(f"Analyzer check failed: {exc}", file=sys.stderr)
+            return 2
     if (args.command in {"strategies", "validate"}
             or (args.command == "backtest" and args.strategy is not None)
             or (args.command in {"export", "compare"} and (Path(args.run) / "plugin.json").is_file())):

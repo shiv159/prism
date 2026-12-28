@@ -2,7 +2,8 @@
 
 STRATEGY = {
     "id": "momentum",
-    "version": "1.0",
+    "version": "1.1",
+    "require_flat_account": True,
     "underlying": "NIFTY",
     "timeframe": "1m",
 }
@@ -28,10 +29,5 @@ def evaluate(client, df, state, now):
     direction = "CE" if fast > slow else "PE" if fast < slow else None
     if direction is None or direction == state["last_direction"]:
         return None
-    book = client.positionbook()
-    if book["status"] != "success":
-        raise ValueError("Position data unavailable")
     state["last_direction"] = direction
-    if not any(int(p["quantity"]) for p in book["data"]):
-        return direction
-    return None
+    return direction
