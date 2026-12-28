@@ -125,8 +125,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="analyzer",
         help="Analyzer records decisions by default; offline disables broker access.",
     )
-    p_exp.add_argument("--sandbox-session", type=date.fromisoformat, help="Single IST date for Analyzer orders")
-    p_exp.add_argument("--rms-ids", type=int, nargs=2, metavar=("CE", "PE"))
+    sandbox = p_exp.add_mutually_exclusive_group()
+    sandbox.add_argument("--sandbox-recurring", action="store_true",
+                         help="Authorize recurring Analyzer sandbox orders")
+    sandbox.add_argument("--sandbox-session", type=date.fromisoformat, help="Single IST date for Analyzer orders")
     for command in (listing, validation, p_bt, p_exp):
         command.add_argument("--plugins", type=Path, default=Path("strategies"))
     parity = sub.add_parser("parity").add_subparsers(dest="check", required=True)
@@ -703,7 +705,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
         script = build_single_file(
             Path(args.run), args.strategy, Path(args.out), purpose=args.purpose,
-            sandbox_session=args.sandbox_session, rms_ids=args.rms_ids,
+            sandbox_session=args.sandbox_session,
+            sandbox_recurring=args.sandbox_recurring,
         )
         print(
             json.dumps(
@@ -783,6 +786,9 @@ def _cmd_data_prepare(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "export" and (args.sandbox_recurring or args.sandbox_session) and args.purpose != "analyzer":
+        print("Sandbox authorization requires --purpose analyzer", file=sys.stderr)
+        return 2
     if (args.command in {"strategies", "validate"}
             or (args.command == "backtest" and args.strategy is not None)
             or (args.command in {"export", "compare"} and (Path(args.run) / "plugin.json").is_file())):

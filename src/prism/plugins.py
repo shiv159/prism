@@ -5,10 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-import math
-import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -16,85 +13,9 @@ import tempfile
 from prism.export import _check_no_secrets
 from prism.plugin_runtime import inspect_plugin
 
-DEFAULTS = dict(
-    strike="ATM",
-    lots=1,
-    stop_loss_pct=20,
-    target_pct=40,
-    overall_stop_loss=2400,
-    max_daily_loss=5000,
-    max_trades_per_day=2,
-    entry_until="15:00",
-    exit_at="15:05",
-    trail_x=0,
-    trail_y=0,
-    lock_profit=None,
-    fee_reserve=100,
-    slippage_reserve=0,
-)
+from prism.rms import DEFAULTS as DEFAULTS, settings
+
 ROOT = Path(__file__).parent
-
-
-def positive(value):
-    return type(value) in (int, float) and math.isfinite(value) and value > 0
-
-
-def nonnegative(value):
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
-
-
-def settings(raw):
-    if extra := raw.keys() - DEFAULTS.keys():
-        raise ValueError(f"Unsupported RMS fields: {sorted(extra)}")
-    rms = DEFAULTS | raw
-    if not re.fullmatch(r"ATM|[IO]TM(?:[1-9]|[1-4][0-9]|50)", str(rms["strike"])):
-        raise ValueError("Expected ATM, ITM1..50 or OTM1..50")
-    for key in ("lots", "max_trades_per_day"):
-        if type(rms[key]) is not int or rms[key] <= 0:
-            raise ValueError(f"Expected positive integer {key}")
-    if rms["lots"] > 50:
-        raise ValueError("OpenAlgo Strategy RMS supports at most 50 lots")
-    for key in ("stop_loss_pct", "target_pct", "overall_stop_loss", "max_daily_loss"):
-        if not positive(rms[key]):
-            raise ValueError(f"Expected positive {key}")
-    for key in ("trail_x", "trail_y", "fee_reserve", "slippage_reserve"):
-        if not nonnegative(rms[key]):
-            raise ValueError(f"Invalid {key}")
-    if rms["trail_y"] and not rms["trail_x"]:
-        raise ValueError("trail_y requires trail_x")
-    if (
-        rms["stop_loss_pct"] >= 100
-        or rms["target_pct"] > 100
-        or rms["trail_x"] > 100
-        or rms["trail_y"] > 100
-        or (rms["overall_stop_loss"] + rms["fee_reserve"] + rms["slippage_reserve"])
-        > rms["max_daily_loss"]
-    ):
-        raise ValueError("Invalid stop loss, target, trailing or daily limit")
-    lock = rms["lock_profit"]
-    if lock is not None:
-        if not isinstance(lock, dict) or lock.get("mode") not in (
-            "lock",
-            "lock_and_trail",
-        ):
-            raise ValueError("Invalid lock_profit mode")
-        keys = {"if_profit_reaches", "lock_profit"}
-        if lock["mode"] == "lock_and_trail":
-            keys.add("trail_step")
-        positive_keys = keys - {"lock_profit"}
-        if (
-            lock.keys() != keys | {"mode"}
-            or not all(positive(lock[k]) for k in positive_keys)
-            or not nonnegative(lock["lock_profit"])
-            or lock["lock_profit"] >= lock["if_profit_reaches"]
-        ):
-            raise ValueError("Invalid profit lock thresholds")
-    times = [rms["entry_until"], rms["exit_at"]]
-    if not all(re.fullmatch(r"\d\d:[0-5]\d", str(t)) for t in times) or not (
-        "09:15" < times[0] < times[1] <= "15:29"
-    ):
-        raise ValueError("Expected 09:15 < entry_until < exit_at <= 15:29 IST")
-    return rms
 
 
 def discover(folder):
@@ -226,34 +147,6 @@ def backtest(args, source, meta):
     return summary
 
 
-def _interpreters(purpose):
-    interpreters = {sys.executable: versions()}
-    if purpose == "analyzer":
-        configured = os.environ.get("PRISM_HOST_PYTHON")
-        host = Path(configured or "C:/trading/prism-paper/.venv/Scripts/python.exe")
-        if configured or (os.name == "nt" and host.is_file()):
-            try:
-                check = subprocess.run(
-                    [
-                        str(host.resolve()),
-                        "-I",
-                        "-c",
-                        "import importlib.metadata as m,json; print(json.dumps({k:m.version(k) for k in ('numpy','pandas','openalgo')}))",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("Host dependency probe timed out") from exc
-            if check.returncode:
-                raise ValueError(
-                    f"Host dependencies unavailable: {check.stderr[-400:]}"
-                )
-            interpreters[str(host.resolve())] = json.loads(check.stdout)
-    return interpreters
-
-
 def export(args, source, meta):
     if Path(args.out).exists():
         raise FileExistsError(args.out)
@@ -268,52 +161,42 @@ def export(args, source, meta):
     for name in ("comparison.json", "result.json", "prepared.json", "tape.json"):
         if digest((run / name).read_bytes()) != record["artifacts"][name]:
             raise ValueError(f"Changed evidence: {name}")
-    ids = args.rms_ids
-    session = args.sandbox_session
-    if ids or session:
-        if (
-            args.purpose != "analyzer"
-            or not session
-            or not ids
-            or min(ids) <= 0
-            or len(set(ids)) != 2
-        ):
-            raise ValueError(
-                "Sandbox requires --purpose analyzer, --sandbox-session and two distinct positive --rms-ids"
-            )
+    from prism.release_permissions import HOST_VERSIONS, make_permissions
+
     purpose = args.purpose
-    interpreters = _interpreters(purpose)
+    permissions = make_permissions(args.strategy, purpose, args.sandbox_session,
+                                   getattr(args, "sandbox_recurring", False))
+    mode = permissions["sandbox_mode"]
     payload = dict(
+        permissions=permissions,
         source=source,
-        host_versions=next(reversed(interpreters.values())),
+        host_versions=HOST_VERSIONS if purpose == "analyzer" else record["versions"],
         rms=meta["rms"],
         versions=record["versions"],
         python=record["python"],
-        session=session and session.isoformat(),
-        ids=ids,
         tape_sha256=record["artifacts"]["tape.json"],
     )
     script = build_script(payload, purpose)
     name = f"{args.strategy}_v{meta['strategy']['version']}.py"
-    with tempfile.TemporaryDirectory() as tmp:
-        staged = Path(tmp) / name
-        staged.write_bytes(script)
-        for python in interpreters:
-            _verify_release(python, staged, run)
     receipt = dict(
-        record,
-        purpose=purpose,
-        sandbox_session=payload["session"],
-        rms_ids=ids,
-        orders_enabled=bool(session),
+        record | permissions,
         offline_parity=True,
         host_versions=payload["host_versions"],
         script=name,
         sha256=digest(script),
     )
+    from prism.single_file import verify_single_file
+
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / name
+        staged.write_bytes(script)
+        _verify_release(sys.executable, staged, run)
+        receipt_path = staged.with_name("release.json")
+        receipt_path.write_bytes(encode(receipt))
+        verify_single_file(staged, receipt_path)
     publish(Path(args.out), {name: script, "release.json": encode(receipt)})
     return dict(
-        script=str(Path(args.out) / name), orders_enabled=bool(session), purpose=purpose
+        script=str(Path(args.out) / name), orders_enabled=mode != "none", purpose=purpose, sandbox_mode=mode
     )
 
 
@@ -346,9 +229,13 @@ def _verify_release(python, staged, run):
 def build_script(payload, purpose):
     modules = ["plugin_runtime", "plugin_offline"]
     if purpose == "analyzer":
-        modules.append("plugin_host")
+        modules.extend(["run_monitor", "rms", "plugin_host"])
     code = {m: (ROOT / f"{m}.py").read_text(encoding="utf-8") for m in modules}
     script = (ROOT / "plugin_launcher.py").read_text(encoding="utf-8")
+    script = script.replace(
+        "from prism.release_permissions import release_permissions",
+        (ROOT / "release_permissions.py").read_text(encoding="utf-8"),
+    )
     bundle = json.dumps([payload, code], allow_nan=False)
     script += f"\nif __name__ == '__main__':\n    launch({bundle!r}, {digest(bundle.encode())!r})\n"
     compile(script, "<release>", "exec")

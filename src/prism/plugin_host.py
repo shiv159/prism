@@ -1,6 +1,6 @@
 """Local OpenAlgo runner. Only a session-bound pair may receive sandbox starts."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
@@ -9,12 +9,23 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from time import sleep, time as now
+from time import perf_counter, sleep, time as now
 from urllib.parse import urlsplit
 
 import pandas as pd
 
+from prism.rms import (
+    _analyzer,
+    _check_config as _check_config,
+    _reconcile as reconcile,
+    _start as start,
+    _fresh as fresh,
+    ownership,
+    find_pair,
+)
 from prism.plugin_runtime import Runtime, check_session_dates, resample_minutes
+from prism.rms import StaleSignal
+from prism.run_monitor import monitor
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -37,16 +48,6 @@ def _environment():
     ):
         raise ValueError("Invalid Analyzer environment")
     return name
-
-
-def _analyzer(client):
-    reply = client.analyzerstatus()
-    if (
-        reply.get("status") != "success"
-        or reply["data"].get("analyze_mode") is not True
-        or reply["data"].get("mode") != "analyze"
-    ):
-        raise RuntimeError("Analyzer mode required")
 
 
 def _history_error(symbol, interval, reply):
@@ -126,6 +127,10 @@ class _Reads:
         self.client = client
         self.ids = dict(zip(SIDES, ids or ()))
         self.expiry = None
+        self.historical = False
+        self._option_cache = {}
+        self._cache_boundary = None
+        self.replay_through = None
 
     def __getattr__(self, key):
         return getattr(self.client, key)
@@ -240,14 +245,22 @@ class _Reads:
             df = self.frame.copy()
             df.index = pd.to_datetime(df.pop("ts"), unit="s", utc=True)
         elif exchange == "NFO":
-            df = self.client.history(
-                symbol=symbol,
-                exchange=exchange,
-                interval="1m",
-                start_date=day,
-                end_date=day,
-                source="api",
-            )
+            # Historical prefixes share a frozen input. Every new live minute
+            # gets its own snapshot, even if the last decision arrived late.
+            boundary = self.replay_through or close
+            if self._cache_boundary != boundary:
+                self._option_cache.clear()
+                self._cache_boundary = boundary
+            if symbol not in self._option_cache:
+                self._option_cache[symbol] = self.client.history(
+                    symbol=symbol,
+                    exchange=exchange,
+                    interval="1m",
+                    start_date=day,
+                    end_date=day,
+                    source="api",
+                )
+            df = self._option_cache[symbol]
             if not isinstance(df, pd.DataFrame):
                 raise ValueError(_history_error(symbol, interval, df))
             if not isinstance(df.index, pd.DatetimeIndex) or df.index.tz is None:
@@ -262,6 +275,22 @@ class _Reads:
             ):
                 raise ValueError("Invalid option history")
             df = df.rename(columns=str.lower)
+            if self.historical:
+                start = close.replace(hour=9, minute=15)
+                if not df.index.tz_convert(IST).equals(
+                    pd.date_range(start, close, freq="min", inclusive="left")
+                ):
+                    raise ValueError("Incomplete historical option candles")
+                for o, h, low, c in df[["open", "high", "low", "close"]].itertuples(
+                    index=False, name=None
+                ):
+                    if (
+                        not all(map(isfinite, (o, h, low, c)))
+                        or low <= 0
+                        or low > min(o, c)
+                        or h < max(o, c)
+                    ):
+                        raise ValueError("Invalid historical option candle")
             if "volume" not in df:
                 df["volume"] = float("nan")
             df = df[
@@ -276,127 +305,102 @@ class _Reads:
         return resample_minutes(df, interval)
 
 
-def _check_config(reply, sid, side, rms):
-    data = reply["data"]
-    expected = dict(
-        id=sid,
-        underlying="NIFTY",
-        underlying_exchange="NSE_INDEX",
-        product="MIS",
-        pricetype="MARKET",
-        strategy_kind="batch",
-        strategy_type="intraday",
-        exit_time=rms["exit_at"],
-        scheduler=None,
-        overall_sl_mtm=rms["overall_stop_loss"],
-        overall_target_mtm=None,
-        trail_sl_to_entry=False,
-        lock_profit=rms.get("lock_profit"),
-        daily_loss_limit_inr=None,
-    )
-    if (
-        reply["status"] != "success"
-        or data["live_enabled"] is not False
-        or data["entry_time"] not in (None, "09:15")
-        or any(data[k] != v for k, v in expected.items())
-    ):
-        raise RuntimeError("RMS configuration mismatch")
-    spec = dict(
-        option_type=side,
-        segment="options",
-        position="B",
-        lots=rms["lots"],
-        expiry="weekly",
-        strike_mode="atm",
-        atm_offset=rms["strike"],
-        risk_unit="percent",
-        sl_pts=rms["stop_loss_pct"],
-        target_pts=rms["target_pct"],
-    )
-    (leg,) = data["legs"]
-    if rms.get("trail_x") or "trail" in leg:
-        spec["trail"] = dict(x=rms.get("trail_x", 0), y=rms.get("trail_y", 0))
-    if {k: v for k, v in leg.items() if k != "id"} != spec:
-        raise RuntimeError("RMS leg mismatch")
-
-
-def _reconcile(client, ids, rms, day, last_run):
-    costs = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
-    starts = loss = 0
-    busy = False
-    seen = set()
-    for side, sid in zip(SIDES, ids, strict=True):
-        reply = client.strategystatus(strategy_id=sid)
-        _check_config(reply, sid, side, rms)
-        data = reply["data"]
-        if (
-            data["status"] != "stopped"
-            or data["current_run_id"] is not None
-            or reply["run"] is not None
-        ):
-            busy = True
-        history = client.strategyruns(strategy_id=sid, limit=100)
-        if history["status"] != "success" or len(history["data"]) >= 100:
-            raise RuntimeError("Incomplete RMS history")
-        for run in history["data"]:
-            started = datetime.fromisoformat(run["started_at"])
-            if (
-                started.tzinfo is None
-                or run["strategy_id"] != sid
-                or started.timestamp() > now()
-            ):
-                raise RuntimeError("Unresolved RMS run")
-            if started.astimezone(IST).date() == day:
-                if run["mode"] != "sandbox" or not isfinite(run["pnl_realized"]):
-                    raise RuntimeError("Unexpected RMS run")
-                starts += 1
-                seen.add(run["id"])
-                loss += max(0, -run["pnl_realized"]) + costs
-            if not run["stopped_at"]:
-                if run["mode"] != "sandbox" or run["id"] != data["current_run_id"]:
-                    raise RuntimeError("Unresolved RMS run")
-                busy = True
-    if last_run is not None and last_run not in seen:
-        raise RuntimeError("Previous sandbox start missing from RMS history")
-    if busy:
-        return "busy"
-    if (
-        starts >= rms["max_trades_per_day"]
-        or loss + rms["overall_stop_loss"] + costs > rms["max_daily_loss"]
-    ):
-        return "daily_limit"
-    return None
+def _reconcile(client, ids, rms, day, last_run, *, rms_names=None):
+    return reconcile(client, ids, rms, day, last_run, clock=now, rms_names=rms_names)
 
 
 def _fresh(close):
-    if not 0 <= now() - close <= 5:
-        raise RuntimeError("Stale candle")
+    fresh(close, clock=now)
 
 
-def _start(client, sid, close, *, before_dispatch=None):
-    try:
-        _analyzer(client)
-        _fresh(close)
-    except Exception:
-        if before_dispatch is not None:
-            before_dispatch()
-        raise
-    reply = client.strategystart(strategy_id=sid, mode="sandbox")
-    if (
-        reply.get("status") != "success"
-        or reply.get("mode") != "sandbox"
-        or not reply.get("run_id")
-        or len(reply.get("legs", [])) != 1
-        or reply["legs"][0].get("ok") is not True
-        or reply["legs"][0].get("acknowledged") is not True
-    ):
-        raise RuntimeError(
-            "Unconfirmed sandbox start. Inspect OpenAlgo before restarting"
-        )
-    return reply["run_id"]
+def _start(client, sid, close, *, before_dispatch=None, journal=None):
+    return start(client, sid, close, before_dispatch=before_dispatch, clock=now, journal=journal)
 
 
-def _session(db, name, client, source, rms, day, ids):
+class _DecisionReads:
+    """Runtime binds these methods once, including across generator yields."""
+
+    def __init__(self, reads):
+        self.reads = reads
+        self.failed = None
+        self.prefix_digest = sha256()
+        self.recorded = []
+
+    def __getattr__(self, key):
+        def read(*args, **kwargs):
+            try:
+                self.reads.historical |= not 0 <= now() - self.close <= 5
+                if key == "history":
+                    frame = self.reads.history(*args, **kwargs)
+                    exchange = args[1] if len(args) > 1 else kwargs.get("exchange")
+                    if exchange == "NFO":
+                        # Generator locals may depend on a single option observation.
+                        # Bind the exact request and the visible result before the
+                        # strategy can mutate it, excluding all future minutes.
+                        schema = list(zip(frame.columns, map(str, frame.dtypes)))
+                        self.prefix_digest.update(
+                            json.dumps(
+                                [args, kwargs, schema, len(frame)], sort_keys=True
+                            ).encode()
+                        )
+                        rows = pd.util.hash_pandas_object(frame, index=True)
+                        self.prefix_digest.update(rows.to_numpy(dtype="<u8").tobytes())
+                    return frame
+                request = json.dumps(
+                    [key, args, kwargs], sort_keys=True, allow_nan=False
+                )
+                if self.reads.historical:
+                    expected, response = self.observations.pop(0)
+                    if request != expected:
+                        raise RuntimeError("Observation request mismatch")
+                    return json.loads(response)
+                result = getattr(self.reads, key)(*args, **kwargs)
+                if not 0 <= now() - self.close <= 5:
+                    raise RuntimeError("Late SDK response")
+                # Snapshot before handing the result to possibly mutating plugin code.
+                response = json.dumps(result, allow_nan=False)
+                if json.loads(response) != result:
+                    raise ValueError("SDK response cannot be round-tripped")
+                self.recorded.append((request, response))
+                return result
+            except Exception as exc:
+                # A plugin catching SDK exceptions cannot authorize a partial replay.
+                self.failed = RuntimeError(f"Unavailable historical input for {key}")
+                raise self.failed from exc
+
+        return read
+
+    def step(self, runtime, frame, historical, observations=None):
+        self.reads.frame = frame
+        self.reads.historical = historical
+        self.observations = observations or []
+        self.recorded = []
+        ts = int(frame.ts.iloc[-1])
+        self.close = ts + 60
+        self.prefix_digest.update(frame.to_numpy(dtype="<f8").tobytes())
+        signal = runtime.step(ts, frame, state_only=historical and not observations)
+        if self.failed:
+            raise self.failed
+        if self.observations:
+            raise RuntimeError("Unused historical SDK observations")
+        return signal
+
+
+def _minutes(client, date, opening, close):
+    raw = client.history(
+        symbol="NIFTY",
+        exchange="NSE_INDEX",
+        interval="1m",
+        start_date=date,
+        end_date=date,
+        source="api",
+    )
+    if not isinstance(raw, pd.DataFrame):
+        raise ValueError(_history_error("NIFTY", "1m", raw))
+    return _bars(raw, opening, close)
+
+
+def _session(db, name, client, source, rms, day, ids, *, journal=None, rms_names=None):
     db.execute("""CREATE TABLE IF NOT EXISTS checkpoint (
         name TEXT, day TEXT, version TEXT, ts INTEGER, state TEXT,
         pending INTEGER, run_id INTEGER, PRIMARY KEY(name, day))""")
@@ -419,44 +423,20 @@ def _session(db, name, client, source, rms, day, ids):
             )
         state = json.loads(payload)
     if ids:
-        _reconcile(client, ids, rms, day, run_id)
-    reads = _Reads(client, ids)
-    runtime = Runtime(source, reads, state)
-    opening = int(datetime.combine(day, time(9, 15), IST).timestamp())
-    end = int(datetime.combine(day, time(15, 30), IST).timestamp())
-    close = max(opening, int(now() // 60) * 60) + 60
-    if ids and close != (opening + 60 if last is None else last + 120):
-        raise RuntimeError("Gap in sandbox plugin state")
-    while close <= end:
-        sleep(max(0, close + 2 - now()))
-        _analyzer(client)
-        raw = client.history(
-            symbol="NIFTY",
-            exchange="NSE_INDEX",
-            interval="1m",
-            start_date=date,
-            end_date=date,
-            source="api",
-        )
-        if not isinstance(raw, pd.DataFrame):
-            raise ValueError(_history_error("NIFTY", "1m", raw))
-        frame = _bars(raw, opening, close)
-        reads.frame = frame
-        ts = close - 60
-        _fresh(close)
-        signal = runtime.step(ts, frame)
-        if signal is not None and signal not in SIDES:
-            raise ValueError("Invalid plugin decision")
-        reason = "log_only"
-        if ids and signal:
-            reason = (
-                "cutoff"
-                if datetime.fromtimestamp(close, IST).time()
-                >= time.fromisoformat(rms["entry_until"])
-                else _reconcile(client, ids, rms, day, run_id)
-            )
-        _fresh(close)
-        # Commit state and claim this minute before dispatch. A timeout leaves a durable interlock.
+        reconcile(client, ids, rms, day, run_id, clock=now, resume=monitor, rms_names=rms_names)
+        db.execute("""CREATE TABLE IF NOT EXISTS plugin_observations (
+            name TEXT, day TEXT, version TEXT, ts INTEGER, payload TEXT,
+            PRIMARY KEY(name, day, version, ts))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS replay_digest (
+            name TEXT, day TEXT, digest TEXT, PRIMARY KEY(name, day))""")
+        prior_digest = db.execute(
+            "SELECT digest FROM replay_digest WHERE name=? AND day=?", key
+        ).fetchone()
+    sdk = _Reads(client, ids)
+    reads = _DecisionReads(sdk) if ids else sdk
+    runtime = Runtime(source, reads, None if ids else state)
+
+    def checkpoint(ts, *, pending):
         with db:
             row = db.execute(
                 """INSERT INTO checkpoint VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -467,14 +447,119 @@ def _session(db, name, client, source, rms, day, ids):
                     version,
                     ts,
                     json.dumps(runtime.state, allow_nan=False),
-                    reason is None,
+                    pending,
                     run_id,
                     last,
                 ),
             )
             if row.rowcount != 1:
                 raise RuntimeError("Concurrent or duplicate plugin runner")
+            if ids:
+                db.execute("""CREATE TABLE IF NOT EXISTS checkpoint_pairs (
+                    name TEXT, day TEXT, ce INTEGER NOT NULL, pe INTEGER NOT NULL,
+                    PRIMARY KEY(name, day))""")
+                db.execute("INSERT OR REPLACE INTO checkpoint_pairs VALUES (?, ?, ?, ?)",
+                           (*key, *ids))
+                db.execute(
+                    "INSERT OR REPLACE INTO replay_digest VALUES (?, ?, ?)",
+                    (*key, reads.prefix_digest.hexdigest()),
+                )
+            if ids and reads.recorded:
+                db.execute(
+                    "INSERT INTO plugin_observations VALUES (?, ?, ?, ?, ?)",
+                    (*key, version, ts, json.dumps(reads.recorded)),
+                )
+
+    opening = int(datetime.combine(day, time(9, 15), IST).timestamp())
+    end = int(datetime.combine(day, time(15, 30), IST).timestamp())
+    through = min(end, max(opening, int(now() // 60) * 60))
+    if last is not None and (last < opening or last >= through or last % 60):
+        raise RuntimeError("Invalid checkpoint minute")
+    # A JSON checkpoint cannot restore generator locals. Rebuild the same stream
+    # before waiting for the next close, checking state at the saved boundary.
+    if ids and through > opening:
+        _analyzer(client)
+        began = perf_counter()
+        prefix = _minutes(client, date, opening, through)
+        sdk.replay_through = through
+        fetched = perf_counter()
+        for i, ts in enumerate(range(opening, through, 60), 1):
+            saved_reads = db.execute(
+                "SELECT payload FROM plugin_observations WHERE name=? AND day=? AND version=? AND ts=?",
+                (*key, version, ts),
+            ).fetchone()
+            if saved_reads and (last is None or ts > last):
+                raise RuntimeError("Uncommitted historical SDK observations")
+            signal = reads.step(
+                runtime,
+                prefix.iloc[:i],
+                historical=True,
+                observations=json.loads(saved_reads[0]) if saved_reads else [],
+            )
+            if ts == last and runtime.state != state:
+                raise RuntimeError("Replay disagrees with checkpoint state")
+            if ts == last and prior_digest != (reads.prefix_digest.hexdigest(),):
+                raise RuntimeError("Revised or unverified candle history at checkpoint")
+            if last is None or ts > last:
+                print(
+                    json.dumps(
+                        dict(strategy=name, ts=ts, signal=signal, execution="replay")
+                    ),
+                    flush=True,
+                )
+        sdk.replay_through = None
+        if last != through - 60:
+            checkpoint(through - 60, pending=False)
+            last = through - 60
+        print(
+            json.dumps(
+                dict(
+                    strategy=name,
+                    execution="recovered",
+                    through=through,
+                    timing_ms=dict(
+                        history=(fetched - began) * 1000,
+                        replay=(perf_counter() - fetched) * 1000,
+                    ),
+                )
+            ),
+            flush=True,
+        )
+    close = through + 60
+    while close <= end:
+        sleep(max(0, close + 2 - now()))
+        began = perf_counter()
+        _analyzer(client)
+        checked = perf_counter()
+        frame = _minutes(client, date, opening, close)
+        fetched = perf_counter()
+        ts = close - 60
+        stale = not 0 <= now() - close <= 5
+        if ids:
+            signal = reads.step(runtime, frame, historical=stale)
+        else:
+            _fresh(close)
+            sdk.frame = frame
+            signal = runtime.step(ts, frame)
+        evaluated = perf_counter()
+        if signal is not None and signal not in SIDES:
+            raise ValueError("Invalid plugin decision")
+        reason = "no_signal" if ids else "log_only"
+        if ids and signal and not stale and 0 <= now() - close <= 5:
+            reason = (
+                "cutoff"
+                if datetime.fromtimestamp(close, IST).time()
+                >= time.fromisoformat(rms["entry_until"])
+                else _reconcile(client, ids, rms, day, run_id, rms_names=rms_names)
+            )
+        reconciled = perf_counter()
+        if stale or not 0 <= now() - close <= 5:
+            reason = "stale"
+        # Commit state and claim this minute before dispatch. A timeout leaves a durable interlock.
+        checkpoint(ts, pending=reason is None)
+        committed = perf_counter()
         if reason is None:
+
             def _clear_pre_dispatch():
                 with db:
                     db.execute(
@@ -483,33 +568,63 @@ def _session(db, name, client, source, rms, day, ids):
                         (*key, ts),
                     )
 
-            run_id = _start(
-                client,
-                ids[SIDES.index(signal)],
-                close,
-                before_dispatch=_clear_pre_dispatch,
-            )
-            with db:
-                db.execute(
-                    "UPDATE checkpoint SET pending=0, run_id=? WHERE name=? AND day=?",
-                    (run_id, *key),
+            try:
+                run_id = _start(
+                    client,
+                    ids[SIDES.index(signal)],
+                    close,
+                    before_dispatch=_clear_pre_dispatch,
+                    journal=journal,
                 )
-            reason = dict(mode="sandbox", run_id=run_id)
+            except StaleSignal:
+                reason = "stale"
+            else:
+                with db:
+                    db.execute(
+                        "UPDATE checkpoint SET pending=0, run_id=? WHERE name=? AND day=?",
+                        (run_id, *key),
+                    )
+                reason = dict(mode="sandbox", run_id=run_id)
+                monitor(client, ids[SIDES.index(signal)], run_id)
+        timing_ms = dict(
+            analyzer=(checked - began) * 1000,
+            history=(fetched - checked) * 1000,
+            evaluate=(evaluated - fetched) * 1000,
+            reconcile=(reconciled - evaluated) * 1000,
+            checkpoint=(committed - reconciled) * 1000,
+            dispatch=(perf_counter() - committed) * 1000,
+        )
         print(
-            json.dumps(dict(strategy=name, ts=ts, signal=signal, execution=reason)),
+            json.dumps(
+                dict(
+                    strategy=name,
+                    ts=ts,
+                    signal=signal,
+                    execution=reason,
+                    timing_ms=timing_ms,
+                )
+            ),
             flush=True,
         )
         last = ts
         close += 60
 
 
-def host(source: str, rms: dict, session: str | None = None, ids: list | None = None):
+def host(source: str, rms: dict, session: str | None = None, ids: list | None = None, *, sandbox_mode: str | None = None, rms_names=None):
     day = datetime.fromtimestamp(now(), IST).date()
+    if ids is not None and rms_names is not None:
+        raise ValueError("Choose one RMS binding")
+    if sandbox_mode is not None and (
+            sandbox_mode not in ("none", "single_date", "recurring")
+            or (session is not None) != (sandbox_mode == "single_date")
+            or (ids is not None or rms_names is not None) != (sandbox_mode != "none")):
+        raise ValueError("Invalid sandbox mode or RMS binding")
     if session is not None and session != day.isoformat():
         print("Outside authorized Analyzer session", flush=True)
         return
     if ids is not None and (
-        not session
+        (session is None and sandbox_mode != "recurring")
+        or not isinstance(ids, list)
         or len(ids) != 2
         or any(type(x) is not int or x <= 0 for x in ids)
         or ids[0] == ids[1]
@@ -527,7 +642,14 @@ def host(source: str, rms: dict, session: str | None = None, ids: list | None = 
         _analyzer(client)
         folder = Path.home() / ".prism"
         folder.mkdir(exist_ok=True, mode=0o700)
-        with closing(sqlite3.connect(folder / "plugin-host.sqlite3")) as db:
-            _session(db, name, client, source, rms, day, ids)
+        if rms_names is not None:
+            ids = find_pair(client, rms_names)
+            reconcile(client, ids, rms, day, None, clock=now, rms_names=rms_names)
+        elif ids:
+            _reconcile(client, ids, rms, day, None)
+        claim = ownership(ids, day, "plugin:" + name, rms_names=rms_names) if ids else nullcontext()
+        with claim as pair_db, closing(sqlite3.connect(folder / "plugin-host.sqlite3")) as db:
+            _session(db, name, client, source, rms, day, ids,
+                     journal=(pair_db, ids) if ids else None, rms_names=rms_names)
     finally:
         client.client.close()

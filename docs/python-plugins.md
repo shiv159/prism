@@ -1,6 +1,6 @@
 # Drop-in Python strategies
 
-Put one reviewed Python file per strategy in `strategies/`. The filename can differ from the ID. Use [ema_cross.py](../strategies/ema_cross.py) for indicator calculations or [momentum.py](../strategies/momentum.py) for a strategy that also remembers state and reads positions. Keep the original EMA and ORB commands for existing YAML strategies.
+Put one reviewed Python file per strategy in `strategies/`. The filename can differ from the ID. Use [ema_cross.py](../strategies/ema_cross.py) for indicator calculations or [momentum.py](../strategies/momentum.py) for a strategy that also remembers state and checks positions. Keep the original EMA and ORB commands for existing YAML strategies.
 
 ## Run a local example
 
@@ -94,10 +94,26 @@ Inspect `comparison.json` for net P&L, trade count, assumptions and sensitivity,
 
 Upload just the generated Python file in OpenAlgo Python Strategies. Keep `release.json` with the run. Default Analyzer exports log signals with orders disabled. Schedule before 09:15 IST and stop after 15:30. Keep Analyzer enabled. Live execution is disabled. No changes to OpenAlgo source are required.
 
-For Analyzer exports on this Windows machine Prism also tests the tape with `C:\trading\prism-paper\.venv\Scripts\python.exe` when present. Set `PRISM_HOST_PYTHON` to test a different interpreter. The script accepts only the tested Python and dependency versions. A successful tape comparison verifies decisions for recorded inputs. It cannot establish that future broker data or fill prices will match.
+Prism verifies replay with its research environment. The uploaded runner checks
+the declared OpenAlgo host versions at startup. A successful tape comparison
+verifies decisions for recorded inputs.
 
 For a replay-only file add `--purpose offline`. Run either generated file with `--replay PATH_TO_TAPE` to check the original inputs offline.
 
-Sandbox execution requires a separate Analyzer export with both `--sandbox-session YYYY-MM-DD` and `--rms-ids CE_ID PE_ID`. Set up two dedicated batch strategies manually and match the file's RMS settings on both. Read the [binding guide](rms-binding.md) for the existing pair model. Plugins also check the selected strike, trailing and profit-lock settings. Avoid other producers. The script refuses unverified starts, changed settings and gaps in sandbox state.
+Sandbox execution requires a separate Analyzer export with `--sandbox-session YYYY-MM-DD` or `--sandbox-recurring`. Set up two dedicated batch strategies manually and match the file's RMS settings on both. Read the [binding guide](rms-binding.md) for the existing pair model. Plugins also check the selected strike, trailing and profit-lock settings. Avoid other producers. The script refuses unverified starts, changed settings and unrecoverable gaps in sandbox state.
 
-The hosted runner uses `~/.prism/plugin-host.sqlite3` under the account running OpenAlgo. It saves the explicitly declared JSON keys and runtime checkpoints separately from RMS trade history. Restored state keys are validated against `PERSISTENT_STATE` before the first step. Generator locals and ordinary variables reset on restart. Store anything needed across restarts in the declared state. If a pre-dispatch check (Analyzer mode or freshness) fails before `strategystart` is invoked, `pending` is cleared while keeping `ts` and `state` committed. If a timeout, crash or unacknowledged response occurs after dispatch, `pending=1` remains locked: inspect the RMS run and logs before taking any action. Do not retry blindly.
+The hosted runner uses `~/.prism/plugin-host.sqlite3` under the account running OpenAlgo. It saves the explicitly declared JSON keys and runtime checkpoints separately from RMS trade history. Restored state keys are validated against `PERSISTENT_STATE` before the first step. Log-only restarts restore declared state and reset generator locals. Sandbox restarts reconstruct generator locals by replaying every completed minute and verify the saved state and candle digest before enabling fresh entries. If a pre-dispatch check (Analyzer mode or freshness) fails before `strategystart` is invoked, `pending` is cleared while keeping `ts` and `state` committed. If a timeout, crash or unacknowledged response occurs after dispatch, `pending=1` remains locked: inspect the RMS run and logs before taking any action. Do not retry blindly.
+
+## Recovering during the session
+
+Sandbox replay never starts an RMS run. It uses only completed candle prefixes and recorded responses to the exact SDK requests in order. Missing historical account, quote or chain observations stop recovery. Option history is cached per symbol during replay and refreshed for each new decision minute. Never delete a checkpoint to bypass a pending start. Earlier releases without a candle digest cannot establish restart parity for an existing checkpoint.
+
+The plugin checkpoint database stores account and market observations locally. Keep it private. No recorded data is forwarded to OpenAlgo during replay.
+
+If an open position only vetoes entry, set `"require_flat_account": true` in STRATEGY. Momentum 1.1 demonstrates this pattern. The direction update happens independently of the veto. The runtime checks positions on every new signal and suppresses the entry if any position is nonzero. Unavailable account data blocks execution. During recovery, no entry is possible and this veto needs no invented account history. Keep actual state-dependent account reads inside the plugin, where missing evidence blocks recovery.
+
+For an upload intended to run across regular NSE sessions, add
+`--sandbox-recurring` to the export command. Use a dedicated,
+live-disabled CE/PE pair and one scheduled upload for that pair. Re-export after
+strategy or settings changes and keep the trusted receipt locally. Review
+[RMS binding](rms-binding.md) for cross-day recovery.

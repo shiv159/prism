@@ -53,7 +53,6 @@ def run(runtime):
 @pytest.mark.parametrize("source,purpose", [(CALC, "offline"), (LOOP, "analyzer")])
 def test_drop_in_to_standalone(tmp_path, monkeypatch, source, purpose):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRISM_HOST_PYTHON", sys.executable)
     path = tmp_path / "strategies"
     path.mkdir()
     plugin = path / "example.py"
@@ -102,6 +101,15 @@ def test_drop_in_to_standalone(tmp_path, monkeypatch, source, purpose):
         == 0
     )
     assert main(["compare", "--run", "run"]) == 0
+    monkeypatch.delenv("OPENALGO_HOST", raising=False)
+    monkeypatch.delenv("OPENALGO_API_KEY", raising=False)
+    monkeypatch.setattr("openalgo.api", lambda **kw: pytest.fail("Export dialed OpenAlgo"))
+    monkeypatch.setattr("socket.create_connection", lambda *a, **kw: pytest.fail("Unexpected network"))
+    if purpose == "analyzer":
+        assert main(["export", "--strategy", "dropin", "--run", "run",
+                     "--sandbox-recurring", "--out", "recurring"]) == 0
+        receipt = json.loads((tmp_path / "recurring/release.json").read_text())
+        assert receipt["rms_names"] == ["Prism_dropin_CE", "Prism_dropin_PE"]
     cmd = [
         "export",
         "--strategy",
@@ -212,16 +220,14 @@ def test_backtest_and_export_reject_existing_out_before_running(tmp_path, monkey
     run_dir.mkdir()
     (run_dir / "plugin.json").write_text(json.dumps(dict(live_enabled=False, artifacts={})))
     monkeypatch.setattr(plugins, "_verify_release", boom)
-    monkeypatch.setattr(plugins, "_interpreters", boom)
     assert main(["export", "--strategy", "dropin", "--run", str(run_dir), "--out", str(existing)]) == 2
     err = capsys.readouterr().err
     assert "should not run" not in err and str(existing) in err
 
 
-def test_interpreters_probe_timeout(monkeypatch):
+def test_standalone_replay_timeout(monkeypatch, tmp_path):
     from prism import plugins
 
-    monkeypatch.setenv("PRISM_HOST_PYTHON", sys.executable)
 
     def timeout_run(*args, **kwargs):
         assert kwargs.get("timeout") is not None
@@ -229,4 +235,4 @@ def test_interpreters_probe_timeout(monkeypatch):
 
     monkeypatch.setattr(plugins.subprocess, "run", timeout_run)
     with pytest.raises(ValueError, match="timed out"):
-        plugins._interpreters("analyzer")
+        plugins._verify_release(sys.executable, tmp_path / "strategy.py", tmp_path)

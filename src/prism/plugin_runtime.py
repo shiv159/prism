@@ -204,6 +204,8 @@ def _inspect(source):
             r"[A-Za-z0-9][A-Za-z0-9_.-]*", value
         ):
             raise ValueError(f"Invalid STRATEGY {key}")
+    if type(result["strategy"].get("require_flat_account", False)) is not bool:
+        raise ValueError("require_flat_account must be boolean")
     _validate_json(result)
     return result, entries[0], tree
 
@@ -289,6 +291,7 @@ class Runtime:
         exec(compile(tree, "<strategy>", "exec"), namespace)
         self._fn = namespace[self._entry]
         self.state = metadata["state"]
+        self._require_flat = metadata["strategy"].get("require_flat_account", False)
         self._declared = set(self.state)
         if state is not None:
             if not isinstance(state, dict):
@@ -304,7 +307,7 @@ class Runtime:
         )
         self._loop = None
 
-    def step(self, ts, frame):
+    def step(self, ts, frame, *, state_only=False):
         context = self._context
         if ts % 60 or frame.empty:
             raise ValueError("Expected a completed minute candle")
@@ -325,4 +328,15 @@ class Runtime:
         if set(self.state) != self._declared:
             raise ValueError("Declare all persistent keys in PERSISTENT_STATE")
         _validate_json(self.state)
-        return _signal(result)
+        signal = _signal(result)
+        if signal and self._require_flat:
+            # This veto cannot affect plugin state. Never consult today's book
+            # to infer whether yesterday's or an earlier minute's trade qualified.
+            if state_only:
+                return None
+            book = context.client.positionbook()
+            if book.get("status") != "success" or not isinstance(book.get("data"), list):
+                raise ValueError("Position data unavailable")
+            if any(str(p["quantity"]) not in ("0", "0.0") for p in book["data"]):
+                return None
+        return signal
