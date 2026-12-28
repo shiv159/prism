@@ -43,6 +43,7 @@ def verify_run(client, strategy_id, run_id):
         data = status["data"]
         if (
             status["status"] != "success"
+            or data.get("live_enabled") is not False
             or data["id"] != strategy_id
             or any(o["run_id"] != run_id for o in orders)
             or any(

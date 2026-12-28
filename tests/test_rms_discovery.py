@@ -1,7 +1,6 @@
 from unittest.mock import Mock
 import pytest
-from prism.app import main
-from prism.analyzer_cli import find_pair, connect
+from prism.rms import find_pair
 
 
 def test_pair_exact_unique():
@@ -11,38 +10,16 @@ def test_pair_exact_unique():
         for i, side in enumerate(("PE", "CE"), 1)
     ]
     client.strategylist.return_value = dict(status="success", data=rows)
-    assert find_pair(client, "ema_cross") == [2, 1]
+    assert find_pair(client, ["Prism_ema_cross_CE", "Prism_ema_cross_PE"]) == [2, 1]
     rows.append(rows[0])
     with pytest.raises(ValueError):
-        find_pair(client, "ema_cross")
+        find_pair(client, ["Prism_ema_cross_CE", "Prism_ema_cross_PE"])
     with pytest.raises(ValueError):
-        find_pair(client, "ema")
+        find_pair(client, ["Prism_ema_CE", "Prism_ema_PE"])
 
 
-def test_local_only(monkeypatch):
-    monkeypatch.setenv("OPENALGO_HOST", "https://example.com")
-    monkeypatch.setenv("OPENALGO_API_KEY", "test")
-    with pytest.raises(ValueError):
-        with connect():
-            pytest.fail()
 
 
-def test_discovery_opt_in():
-    assert (
-        main(
-            [
-                "export",
-                "--strategy",
-                "momentum",
-                "--run",
-                "missing",
-                "--out",
-                "unused",
-                "--discover-rms",
-            ]
-        )
-        == 2
-    )
 
 
 def test_momentum_recovery_keeps_account_guard():

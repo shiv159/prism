@@ -1,11 +1,10 @@
-from contextlib import nullcontext
 from datetime import datetime
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
-from prism import analyzer_tools as tools
+from prism import run_monitor as tools
 
 
 @pytest.fixture
@@ -14,7 +13,7 @@ def client():
     api.strategystatus.return_value = dict(
         status="success",
         run=None,
-        data=dict(id=7, status="stopped", current_run_id=None),
+        data=dict(id=7, status="stopped", current_run_id=None, live_enabled=False),
     )
     run = dict(
         id=42,
@@ -94,47 +93,6 @@ def test_manual_stop(client):
     assert tools.verify_run(client, 7, 42)["status"] == "failed"
 
 
-@pytest.mark.parametrize("uncertain", [False, True])
-def test_smoke_never_retries(monkeypatch, tmp_path, client, uncertain):
-    monkeypatch.setattr(tools.Path, "home", lambda: tmp_path)
-    day = datetime(2026, 12, 28, 10, 0, tzinfo=tools.IST)
-    clock = [day.timestamp()]
-    monkeypatch.setattr(tools, "now", lambda: clock[0])
-    monkeypatch.setattr(tools, "sleep", lambda n: clock.__setitem__(0, clock[0] + n))
-    monkeypatch.setattr(tools.rms, "ownership", lambda *args: nullcontext())
-    monkeypatch.setattr(tools.rms, "_reconcile", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        tools.rms,
-        "_start",
-        Mock(side_effect=TimeoutError if uncertain else None, return_value=42),
-    )
-    client.analyzerstatus.return_value = dict(
-        status="success", data=dict(analyze_mode=True, mode="analyze")
-    )
-    client.strategystatus.side_effect = lambda strategy_id: dict(
-        status="success",
-        data=dict(
-            id=strategy_id, name="Prism_smoke_" + ("CE" if strategy_id == 7 else "PE")
-        ),
-    )
-    client.history.return_value = pd.DataFrame(
-        dict(open=100, high=100, low=100, close=100),
-        index=pd.date_range(day.replace(hour=9, minute=15), periods=50, freq="min"),
-    )
-    if uncertain:
-        with pytest.raises(TimeoutError):
-            tools.smoke(client, [7, 8], day.date(), "CE", "10:05")
-    else:
-        verify = Mock(side_effect=[dict(status="pending"), dict(status="passed")])
-        monkeypatch.setattr(tools, "verify_run", verify)
-        report = tools.smoke(client, [7, 8], day.date(), "CE", "10:05")
-        assert report["status"] == "passed" and report["diagnostic"]
-        assert verify.call_count == 2
-        verify.assert_called_with(client, 7, 42)
-        assert clock[0] == day.timestamp() + 65
-    with pytest.raises(RuntimeError, match="already"):
-        tools.smoke(client, [7, 8], day.date(), "PE", "10:05")
-    tools.rms._start.assert_called_once()
 
 
 @pytest.mark.parametrize("leg, expected", [(1, "passed"), (2, "failed")])
@@ -167,12 +125,6 @@ def test_monitor_pending_then_passed(monkeypatch, capsys, client):
     assert reports[-1]["run_id"] == 42
 
 
-def test_smoke_rejects_holiday(monkeypatch, client):
-    day = datetime(2026, 1, 26, 10, 0, tzinfo=tools.IST)
-    monkeypatch.setattr(tools, "now", lambda: day.timestamp())
-    with pytest.raises(ValueError, match="session"):
-        tools.smoke(client, [7, 8], day.date(), "CE", "10:05")
-    client.analyzerstatus.assert_not_called()
 
 
 def test_reversed_fills_never_pass(client):
@@ -194,3 +146,9 @@ def test_overdue_exit_is_not_reported_as_normal_pending(monkeypatch, client):
     report = tools.verify_run(client, 7, 42)
     assert report["status"] == "failed"
     assert "overdue" in report["reason"]
+
+
+@pytest.mark.parametrize("value", [None, True, 1])
+def test_run_verification_requires_live_disabled(client, value):
+    client.strategystatus.return_value["data"]["live_enabled"] = value
+    assert tools.verify_run(client, 7, 42)["status"] == "failed"

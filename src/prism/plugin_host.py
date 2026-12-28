@@ -21,6 +21,7 @@ from prism.rms import (
     _start as start,
     _fresh as fresh,
     ownership,
+    find_pair,
 )
 from prism.plugin_runtime import Runtime, check_session_dates, resample_minutes
 from prism.rms import StaleSignal
@@ -304,16 +305,16 @@ class _Reads:
         return resample_minutes(df, interval)
 
 
-def _reconcile(client, ids, rms, day, last_run):
-    return reconcile(client, ids, rms, day, last_run, clock=now)
+def _reconcile(client, ids, rms, day, last_run, *, rms_names=None):
+    return reconcile(client, ids, rms, day, last_run, clock=now, rms_names=rms_names)
 
 
 def _fresh(close):
     fresh(close, clock=now)
 
 
-def _start(client, sid, close, *, before_dispatch=None):
-    return start(client, sid, close, before_dispatch=before_dispatch, clock=now)
+def _start(client, sid, close, *, before_dispatch=None, journal=None):
+    return start(client, sid, close, before_dispatch=before_dispatch, clock=now, journal=journal)
 
 
 class _DecisionReads:
@@ -399,7 +400,7 @@ def _minutes(client, date, opening, close):
     return _bars(raw, opening, close)
 
 
-def _session(db, name, client, source, rms, day, ids):
+def _session(db, name, client, source, rms, day, ids, *, journal=None, rms_names=None):
     db.execute("""CREATE TABLE IF NOT EXISTS checkpoint (
         name TEXT, day TEXT, version TEXT, ts INTEGER, state TEXT,
         pending INTEGER, run_id INTEGER, PRIMARY KEY(name, day))""")
@@ -422,7 +423,7 @@ def _session(db, name, client, source, rms, day, ids):
             )
         state = json.loads(payload)
     if ids:
-        reconcile(client, ids, rms, day, run_id, clock=now, resume=monitor)
+        reconcile(client, ids, rms, day, run_id, clock=now, resume=monitor, rms_names=rms_names)
         db.execute("""CREATE TABLE IF NOT EXISTS plugin_observations (
             name TEXT, day TEXT, version TEXT, ts INTEGER, payload TEXT,
             PRIMARY KEY(name, day, version, ts))""")
@@ -454,6 +455,11 @@ def _session(db, name, client, source, rms, day, ids):
             if row.rowcount != 1:
                 raise RuntimeError("Concurrent or duplicate plugin runner")
             if ids:
+                db.execute("""CREATE TABLE IF NOT EXISTS checkpoint_pairs (
+                    name TEXT, day TEXT, ce INTEGER NOT NULL, pe INTEGER NOT NULL,
+                    PRIMARY KEY(name, day))""")
+                db.execute("INSERT OR REPLACE INTO checkpoint_pairs VALUES (?, ?, ?, ?)",
+                           (*key, *ids))
                 db.execute(
                     "INSERT OR REPLACE INTO replay_digest VALUES (?, ?, ?)",
                     (*key, reads.prefix_digest.hexdigest()),
@@ -544,7 +550,7 @@ def _session(db, name, client, source, rms, day, ids):
                 "cutoff"
                 if datetime.fromtimestamp(close, IST).time()
                 >= time.fromisoformat(rms["entry_until"])
-                else _reconcile(client, ids, rms, day, run_id)
+                else _reconcile(client, ids, rms, day, run_id, rms_names=rms_names)
             )
         reconciled = perf_counter()
         if stale or not 0 <= now() - close <= 5:
@@ -568,6 +574,7 @@ def _session(db, name, client, source, rms, day, ids):
                     ids[SIDES.index(signal)],
                     close,
                     before_dispatch=_clear_pre_dispatch,
+                    journal=journal,
                 )
             except StaleSignal:
                 reason = "stale"
@@ -603,13 +610,21 @@ def _session(db, name, client, source, rms, day, ids):
         close += 60
 
 
-def host(source: str, rms: dict, session: str | None = None, ids: list | None = None):
+def host(source: str, rms: dict, session: str | None = None, ids: list | None = None, *, sandbox_mode: str | None = None, rms_names=None):
     day = datetime.fromtimestamp(now(), IST).date()
+    if ids is not None and rms_names is not None:
+        raise ValueError("Choose one RMS binding")
+    if sandbox_mode is not None and (
+            sandbox_mode not in ("none", "single_date", "recurring")
+            or (session is not None) != (sandbox_mode == "single_date")
+            or (ids is not None or rms_names is not None) != (sandbox_mode != "none")):
+        raise ValueError("Invalid sandbox mode or RMS binding")
     if session is not None and session != day.isoformat():
         print("Outside authorized Analyzer session", flush=True)
         return
     if ids is not None and (
-        not session
+        (session is None and sandbox_mode != "recurring")
+        or not isinstance(ids, list)
         or len(ids) != 2
         or any(type(x) is not int or x <= 0 for x in ids)
         or ids[0] == ids[1]
@@ -627,10 +642,14 @@ def host(source: str, rms: dict, session: str | None = None, ids: list | None = 
         _analyzer(client)
         folder = Path.home() / ".prism"
         folder.mkdir(exist_ok=True, mode=0o700)
-        if ids:
+        if rms_names is not None:
+            ids = find_pair(client, rms_names)
+            reconcile(client, ids, rms, day, None, clock=now, rms_names=rms_names)
+        elif ids:
             _reconcile(client, ids, rms, day, None)
-        claim = ownership(ids, day, "plugin:" + name) if ids else nullcontext()
-        with claim, closing(sqlite3.connect(folder / "plugin-host.sqlite3")) as db:
-            _session(db, name, client, source, rms, day, ids)
+        claim = ownership(ids, day, "plugin:" + name, rms_names=rms_names) if ids else nullcontext()
+        with claim as pair_db, closing(sqlite3.connect(folder / "plugin-host.sqlite3")) as db:
+            _session(db, name, client, source, rms, day, ids,
+                     journal=(pair_db, ids) if ids else None, rms_names=rms_names)
     finally:
         client.client.close()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -148,34 +147,6 @@ def backtest(args, source, meta):
     return summary
 
 
-def _interpreters(purpose):
-    interpreters = {sys.executable: versions()}
-    if purpose == "analyzer":
-        configured = os.environ.get("PRISM_HOST_PYTHON")
-        host = Path(configured or "C:/trading/prism-paper/.venv/Scripts/python.exe")
-        if configured or (os.name == "nt" and host.is_file()):
-            try:
-                check = subprocess.run(
-                    [
-                        str(host.resolve()),
-                        "-I",
-                        "-c",
-                        "import importlib.metadata as m,json; print(json.dumps({k:m.version(k) for k in ('numpy','pandas','openalgo')}))",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("Host dependency probe timed out") from exc
-            if check.returncode:
-                raise ValueError(
-                    f"Host dependencies unavailable: {check.stderr[-400:]}"
-                )
-            interpreters[str(host.resolve())] = json.loads(check.stdout)
-    return interpreters
-
-
 def export(args, source, meta):
     if Path(args.out).exists():
         raise FileExistsError(args.out)
@@ -190,52 +161,42 @@ def export(args, source, meta):
     for name in ("comparison.json", "result.json", "prepared.json", "tape.json"):
         if digest((run / name).read_bytes()) != record["artifacts"][name]:
             raise ValueError(f"Changed evidence: {name}")
-    ids = args.rms_ids
-    session = args.sandbox_session
-    if ids or session:
-        if (
-            args.purpose != "analyzer"
-            or not session
-            or not ids
-            or min(ids) <= 0
-            or len(set(ids)) != 2
-        ):
-            raise ValueError(
-                "Sandbox requires --purpose analyzer, --sandbox-session and two distinct positive --rms-ids"
-            )
+    from prism.release_permissions import HOST_VERSIONS, make_permissions
+
     purpose = args.purpose
-    interpreters = _interpreters(purpose)
+    permissions = make_permissions(args.strategy, purpose, args.sandbox_session,
+                                   getattr(args, "sandbox_recurring", False))
+    mode = permissions["sandbox_mode"]
     payload = dict(
+        permissions=permissions,
         source=source,
-        host_versions=next(reversed(interpreters.values())),
+        host_versions=HOST_VERSIONS if purpose == "analyzer" else record["versions"],
         rms=meta["rms"],
         versions=record["versions"],
         python=record["python"],
-        session=session and session.isoformat(),
-        ids=ids,
         tape_sha256=record["artifacts"]["tape.json"],
     )
     script = build_script(payload, purpose)
     name = f"{args.strategy}_v{meta['strategy']['version']}.py"
-    with tempfile.TemporaryDirectory() as tmp:
-        staged = Path(tmp) / name
-        staged.write_bytes(script)
-        for python in interpreters:
-            _verify_release(python, staged, run)
     receipt = dict(
-        record,
-        purpose=purpose,
-        sandbox_session=payload["session"],
-        rms_ids=ids,
-        orders_enabled=bool(session),
+        record | permissions,
         offline_parity=True,
         host_versions=payload["host_versions"],
         script=name,
         sha256=digest(script),
     )
+    from prism.single_file import verify_single_file
+
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / name
+        staged.write_bytes(script)
+        _verify_release(sys.executable, staged, run)
+        receipt_path = staged.with_name("release.json")
+        receipt_path.write_bytes(encode(receipt))
+        verify_single_file(staged, receipt_path)
     publish(Path(args.out), {name: script, "release.json": encode(receipt)})
     return dict(
-        script=str(Path(args.out) / name), orders_enabled=bool(session), purpose=purpose
+        script=str(Path(args.out) / name), orders_enabled=mode != "none", purpose=purpose, sandbox_mode=mode
     )
 
 
@@ -271,6 +232,10 @@ def build_script(payload, purpose):
         modules.extend(["run_monitor", "rms", "plugin_host"])
     code = {m: (ROOT / f"{m}.py").read_text(encoding="utf-8") for m in modules}
     script = (ROOT / "plugin_launcher.py").read_text(encoding="utf-8")
+    script = script.replace(
+        "from prism.release_permissions import release_permissions",
+        (ROOT / "release_permissions.py").read_text(encoding="utf-8"),
+    )
     bundle = json.dumps([payload, code], allow_nan=False)
     script += f"\nif __name__ == '__main__':\n    launch({bundle!r}, {digest(bundle.encode())!r})\n"
     compile(script, "<release>", "exec")

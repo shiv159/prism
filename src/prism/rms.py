@@ -1,6 +1,6 @@
 """Shared sandbox pair contract and start interlocks."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import math
 from math import isfinite
@@ -133,7 +133,7 @@ def history(client, sid, day):
 
 
 @contextmanager
-def ownership(ids, day, owner):
+def ownership(ids, day, owner, *, rms_names=None):
     """Reserve each leg for the session and lock the pair until process exit."""
     ce, pe = ids
     if any(type(i) is not int or i <= 0 for i in ids) or ce == pe:
@@ -144,27 +144,111 @@ def ownership(ids, day, owner):
         db.execute("""CREATE TABLE IF NOT EXISTS owners (
             day TEXT, sid INTEGER, ce INTEGER, pe INTEGER, owner TEXT,
             PRIMARY KEY(day, sid))""")
-        with db:
-            for sid in ids:
-                key = (str(day), sid)
-                db.execute(
-                    "INSERT OR IGNORE INTO owners VALUES (?, ?, ?, ?, ?)",
-                    (*key, ce, pe, owner),
-                )
-                row = db.execute(
-                    "SELECT ce, pe, owner FROM owners WHERE day=? AND sid=?", key
-                ).fetchone()
-                if row != (ce, pe, owner):
-                    raise RuntimeError("RMS pair already assigned")
-        # Separate lock database lets unrelated pairs run concurrently.
-        with closing(
-            sqlite3.connect(folder / f"pair-{ce}-{pe}.sqlite3", timeout=0)
-        ) as lock:
+        with ExitStack() as locks:
+            # Keep the old pair lock during upgrades and lock each leg across dates.
+            names = [f"pair-{ce}-{pe}", *(f"leg-{sid}" for sid in sorted(ids))]
+            for name in names:
+                lock = locks.enter_context(closing(
+                    sqlite3.connect(folder / f"{name}.sqlite3", timeout=0)
+                ))
+                try:
+                    lock.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as exc:
+                    raise RuntimeError("Concurrent RMS runner") from exc
+            db.execute("""CREATE TABLE IF NOT EXISTS dispatches (
+                day TEXT NOT NULL, candle INTEGER NOT NULL,
+                ce INTEGER NOT NULL, pe INTEGER NOT NULL, sid INTEGER NOT NULL,
+                owner TEXT NOT NULL, run_id INTEGER,
+                PRIMARY KEY(ce, pe, candle))""")
+            if db.execute(
+                "SELECT 1 FROM dispatches WHERE run_id IS NULL "
+                "AND (ce IN (?, ?) OR pe IN (?, ?)) LIMIT 1", (*ids, *ids),
+            ).fetchone():
+                raise RuntimeError("Unconfirmed sandbox dispatch. Inspect OpenAlgo before restarting")
+            if _has_table(db, "yaml_starts") and db.execute(
+                """SELECT 1 FROM yaml_starts AS s
+                WHERE s.run_id IS NULL AND (s.ce IN (?, ?) OR EXISTS (
+                    SELECT 1 FROM owners o WHERE o.day=s.day AND o.ce=s.ce
+                    AND o.sid IN (?, ?))) LIMIT 1""", (*ids, *ids),
+            ).fetchone():
+                raise RuntimeError("Unconfirmed YAML start. Inspect OpenAlgo before restarting")
+            # Legacy plugin rows carry no leg IDs. Treat any pending row as unsafe.
+            legacy = folder / "plugin-host.sqlite3"
+            if legacy.is_file():
+                with closing(sqlite3.connect(legacy.as_uri() + "?mode=ro", uri=True)) as checkpoints:
+                    if _has_table(checkpoints, "checkpoint"):
+                        if _has_table(checkpoints, "checkpoint_pairs"):
+                            pending = checkpoints.execute(
+                                """SELECT 1 FROM checkpoint c LEFT JOIN checkpoint_pairs p
+                                ON p.name=c.name AND p.day=c.day WHERE c.pending=1
+                                AND (p.ce IS NULL OR p.ce IN (?, ?) OR p.pe IN (?, ?)) LIMIT 1""",
+                                (*ids, *ids),
+                            ).fetchone()
+                        else:
+                            pending = checkpoints.execute(
+                                "SELECT 1 FROM checkpoint WHERE pending=1 LIMIT 1"
+                            ).fetchone()
+                        if pending:
+                            raise RuntimeError("Unconfirmed plugin start. Inspect OpenAlgo before restarting")
+            db.execute("""CREATE TABLE IF NOT EXISTS pair_bindings (
+                ce_name TEXT PRIMARY KEY, pe_name TEXT NOT NULL,
+                ce INTEGER NOT NULL, pe INTEGER NOT NULL)""")
+            new_legs = []
+            with db:
+                if rms_names is not None:
+                    db.execute("INSERT OR IGNORE INTO pair_bindings VALUES (?, ?, ?, ?)",
+                               (*rms_names, *ids))
+                    binding = db.execute("SELECT pe_name, ce, pe FROM pair_bindings WHERE ce_name=?",
+                                         (rms_names[0],)).fetchone()
+                    if binding != (rms_names[1], ce, pe):
+                        raise RuntimeError("RMS pair identity changed. Reconcile the saved binding")
+                for sid in ids:
+                    key = (str(day), sid)
+                    inserted = db.execute(
+                        "INSERT OR IGNORE INTO owners VALUES (?, ?, ?, ?, ?)",
+                        (*key, ce, pe, owner),
+                    )
+                    if inserted.rowcount:
+                        new_legs.append(sid)
+                    row = db.execute(
+                        "SELECT ce, pe, owner FROM owners WHERE day=? AND sid=?", key
+                    ).fetchone()
+                    if row != (ce, pe, owner):
+                        raise RuntimeError("RMS pair already assigned")
             try:
-                lock.execute("BEGIN IMMEDIATE")
-            except sqlite3.OperationalError as exc:
-                raise RuntimeError("Concurrent RMS runner") from exc
-            yield db
+                yield db
+            except BaseException:
+                # A request can only be sent after its journal row is committed.
+                # Keep ownership on any attempt with a possible dispatch.
+                if new_legs and not db.execute(
+                    "SELECT 1 FROM dispatches WHERE day=? AND ce=? AND pe=? LIMIT 1",
+                    (str(day), ce, pe),
+                ).fetchone():
+                    with db:
+                        db.executemany("DELETE FROM owners WHERE day=? AND sid=? AND owner=?",
+                                       [(str(day), sid, owner) for sid in new_legs])
+                raise
+
+
+def find_pair(client, names):
+    reply = client.strategylist()
+    if reply.get("status") != "success" or not isinstance(reply.get("data"), list):
+        raise ValueError("RMS strategy list unavailable")
+    ids = []
+    for name in names:
+        matches = [row.get("id") for row in reply["data"] if row.get("name") == name]
+        if len(matches) != 1 or type(matches[0]) is not int or matches[0] <= 0:
+            raise ValueError(f"Expected exactly one dedicated sandbox strategy named {name}")
+        ids.append(matches[0])
+    if len(ids) != 2 or ids[0] == ids[1]:
+        raise ValueError("Expected two distinct RMS IDs")
+    return ids
+
+
+def _has_table(db, name):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
 
 
 def _analyzer(client):
@@ -222,7 +306,7 @@ def _check_config(reply, sid, side, rms):
 
 
 def _reconcile(
-    client, ids, rms, day, last_run, *, clock=None, diagnostic=False, resume=None
+    client, ids, rms, day, last_run, *, clock=None, resume=None, rms_names=None
 ):
     costs = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
     starts = loss = 0
@@ -231,11 +315,10 @@ def _reconcile(
     for side, sid in zip(SIDES, ids, strict=True):
         reply = client.strategystatus(strategy_id=sid)
         name = reply["data"].get("name", "")
-        if diagnostic:
-            if name != f"Prism_smoke_{side}":
-                raise RuntimeError("Expected a dedicated diagnostic pair")
-        elif name.startswith("Prism_smoke_"):
+        if name.startswith("Prism_smoke_"):
             raise RuntimeError("Reserved diagnostic RMS strategy")
+        if rms_names is not None and name != rms_names[SIDES.index(side)]:
+            raise RuntimeError("RMS name changed during startup")
         _check_config(reply, sid, side, rms)
         data = reply["data"]
         if (
@@ -287,7 +370,7 @@ def _fresh(close, *, clock=None):
         raise StaleSignal("Stale candle")
 
 
-def _start(client, sid, close, *, before_dispatch=None, clock=None, details=False):
+def _start(client, sid, close, *, before_dispatch=None, clock=None, details=False, journal=None):
     try:
         _analyzer(client)
         _fresh(close, clock=clock)
@@ -295,6 +378,24 @@ def _start(client, sid, close, *, before_dispatch=None, clock=None, details=Fals
         if before_dispatch is not None:
             before_dispatch()
         raise
+    if journal is not None:
+        db, ids = journal
+        day = datetime.fromtimestamp(close, IST).date().isoformat()
+        (owner,) = db.execute(
+            "SELECT owner FROM owners WHERE day=? AND sid=?", (day, sid)
+        ).fetchone()
+        with db:
+            db.execute("INSERT INTO dispatches VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                       (day, close, *ids, sid, owner))
+        try:
+            _fresh(close, clock=clock)
+        except StaleSignal:
+            with db:
+                db.execute("DELETE FROM dispatches WHERE ce=? AND pe=? AND candle=?",
+                           (*ids, close))
+            if before_dispatch is not None:
+                before_dispatch()
+            raise
     reply = client.strategystart(strategy_id=sid, mode="sandbox")
     if (
         reply.get("status") != "success"
@@ -308,6 +409,9 @@ def _start(client, sid, close, *, before_dispatch=None, clock=None, details=Fals
         raise RuntimeError(
             "Unconfirmed sandbox start. Inspect OpenAlgo before restarting"
         )
-    if details:
-        return dict(run_id=reply["run_id"], symbol=reply["legs"][0]["symbol"])
-    return reply["run_id"]
+    result = dict(run_id=reply["run_id"], symbol=reply["legs"][0]["symbol"]) if details else reply["run_id"]
+    if journal is not None:
+        with db:
+            db.execute("UPDATE dispatches SET run_id=? WHERE ce=? AND pe=? AND candle=?",
+                       (reply["run_id"], *ids, close))
+    return result

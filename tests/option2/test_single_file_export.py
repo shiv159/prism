@@ -62,18 +62,30 @@ def test_offline_release(tmp_path, index):
 
     sandbox = build_single_file(
         run, d.id, tmp_path / "sandbox", purpose="analyzer",
-        sandbox_session=date(2000, 1, 3), rms_ids=[3, 4],
+        sandbox_session=date(2000, 1, 3),
     )
     bound = verify_single_file(sandbox, sandbox.parent / "release.json")
     assert bound["orders_enabled"] and not bound["live_enabled"]
     assert bound["decision_status"] == analyzer_receipt["decision_status"]
-    assert bound["rms_ids"] == [3, 4]
+    assert bound["rms_names"] == [f"Prism_{d.id}_CE", f"Prism_{d.id}_PE"]
     assert b"Outside authorized Analyzer session" in subprocess.check_output(
         [sys.executable, "-I", str(sandbox)], env=dict(os.environ, STRATEGY_ID="test")
     )
-    with pytest.raises(ValueError, match="Sandbox"):
-        build_single_file(run, d.id, tmp_path / "bad-pair", purpose="analyzer",
-                          sandbox_session=date(2000, 1, 3), rms_ids=[1, 1])
+    with pytest.raises(ValueError, match="requires --purpose analyzer|requires Analyzer"):
+        build_single_file(run, d.id, tmp_path / "bad-pair", purpose="offline",
+                          sandbox_session=date(2000, 1, 3))
+    recurring = build_single_file(
+        run, d.id, tmp_path / "recurring", purpose="analyzer",
+        sandbox_recurring=True,
+    )
+    receipt_path = recurring.with_name("release.json")
+    receipt = verify_single_file(recurring, receipt_path)
+    assert receipt["sandbox_mode"] == "recurring"
+    assert receipt["sandbox_session"] is None
+    receipt["rms_names"] = ["Prism_other_CE", "Prism_other_PE"]
+    receipt_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="disagree"):
+        verify_single_file(recurring, receipt_path)
     renamed = tmp_path / "renamed upload.py"
     renamed.write_bytes(script.read_bytes())
     guard = """
@@ -97,7 +109,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     events = tape(tmp_path / "bars.jsonl")
     interpreters = [
         Path(sys.executable),
-        Path("C:/trading/prism-paper/.venv/Scripts/python.exe"),
     ]
     for interpreter in interpreters:
         if interpreter.exists():

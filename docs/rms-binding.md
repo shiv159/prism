@@ -2,7 +2,9 @@
 
 The Python host evaluates signals. OpenAlgo Strategy RMS owns entry orders, positions, exits and run history. Prism keeps no order database in the export.
 
-Candidate selection and sandbox execution are separate. The default Analyzer export records decisions. To enable simulated orders for one IST date, append `--sandbox-session YYYY-MM-DD --discover-rms` or `--sandbox-session YYYY-MM-DD --rms-ids CE_ID PE_ID` to the export command. Legacy YAML exports support only ATM premium exits with nearest verified expiry. Drop-in Python plugin exports also check the plugin's validated strike (`ATM`, `ITM1..50`, `OTM1..50`), lots (`1..50`), stops/targets, trailing stops and `lock_profit` (including a `0` gross breakeven floor); see [python-plugins.md](python-plugins.md). Check the receipt for the date and pair. Neither the date nor the IDs can be overridden by environment variables. Outside the session the script exits before contacting the broker.
+Authorize sandbox orders explicitly at export. For Python plugins the runner
+validates strike, lot size, exits, and any trailing or profit-lock settings.
+YAML releases support ATM premium exits with nearest verified expiry.
 
 Bind two dedicated stopped batch strategies per rule. Use one scheduled producer and no competing manual starts, webhooks or other producers. The API cannot atomically lock the pair.
 
@@ -10,32 +12,52 @@ For legacy YAML exports, configure one weekly ATM NIFTY buy leg per side, MIS ma
 
 Use OpenAlgo runs, orders and events to compare actual contracts, entry and exit times, reasons and fills. RMS resolves ATM at start and monitors ticks. Prism chooses the strike at bar close and models next-open fills and intrabar extremes. A matching signal cannot establish fill parity. Keep promotion on hold pending independent validation.
 
-## Analyzer checks in Prism
+## Export and upload
 
-Use the same local OpenAlgo instance as the Python host. The commands read OPENALGO_HOST and OPENALGO_API_KEY from the process environment. They require Analyze mode and never toggle it. Keep credentials out of scripts, receipts and logs.
+Use `--sandbox-session YYYY-MM-DD` for one IST date or
+`--sandbox-recurring` for scheduled sandbox sessions. The default Analyzer
+export records decisions. Prism exports locally with no OpenAlgo connection.
+Keep `release.json` for verification and upload only the Python file manually.
 
-Create two sandbox-only batch strategies once per rule in the Strategies wizard. Name them exactly Prism_<strategy ID>_CE and Prism_<strategy ID>_PE. Configure each as above with no independent daily loss limit. The pair command checks names only. Export validates settings, status and history before binding the IDs. The ordinary export still defaults to log-only.
+For Momentum, create `Prism_momentum_CE` and `Prism_momentum_PE` in OpenAlgo.
+Use one weekly ATM NIFTY buy leg per side, MIS market, one lot, 20% stop,
+40% target, INR 2400 overall stop, 15:05 exit, and no internal entry schedule
+or independent daily loss setting. Set `live_enabled` to false. The exported
+runner checks this configuration and applies the combined daily risk limits.
 
-~~~powershell
-./start.ps1 analyzer pair --strategy ema_cross
-./start.ps1 export --run run --strategy ema_cross --sandbox-session YYYY-MM-DD --discover-rms --out release
-./start.ps1 analyzer verify --strategy-id 3 --run-id 42
-~~~
+The uploaded runner discovers the two exact names using the OpenAlgo API on
+container loopback. The first validated binding is recorded in `pair_bindings`
+in `~/.prism/pairs.sqlite3`. A renamed leg, duplicate name, or a replacement ID
+stops startup. To replace a pair, pause the schedule, confirm both old and new
+pairs are stopped and flat, and reconcile any pending records. Back up the
+databases, then remove only the confirmed pair's row by `ce_name` in
+`pair_bindings` before validating the new pair on the next run.
 
-Use the actual IST session date, a current tested run and the IDs printed by the host. Pair ownership is local to the host user for one date, stored under ~/.prism. Competing Prism processes on that account cannot share a leg. Other machines, accounts, webhooks and manual starts remain outside that lock. A full run history page must be newest-first and reach before today's session. Changed settings or an uncertain dispatch require inspection.
+Use the OpenAlgo run details, fills, positions, and runner logs to verify
+execution. Before upgrading an existing deployment, stop the old schedule,
+verify that its pair is flat and any pending dispatch is reconciled, and then
+upload the new release. Older exported scripts retain the permissions and
+runtime bundled at export time.
 
-A background observer checks fills and risk events after a start and reattaches to the latest recorded run on restart. The verify command is read-only. A passing report requires matching filled entry and exit quantities for one position, a terminal sandbox run, an RMS exit reason and stopped strategy. An unresolved report is never permission to retry an order.
+### Recover a confirmed dispatch
 
-### One-shot sandbox diagnostic
+1. Disable the affected schedule and stop its runner. Back up the OpenAlgo
+   databases and both Prism SQLite databases while the runner is stopped.
+2. Inspect the `dispatches` table in `pairs.sqlite3` for the CE/PE pair. Match
+   its `sid`, `day` and `candle` to exactly one OpenAlgo sandbox run, then
+   inspect the run, matched entry and exit fills, and events in OpenAlgo.
+   Confirm the pair is stopped and the position is flat.
+3. With the schedule still paused, have the operator reconcile only the exact
+   rows. Set the verified `run_id` on `dispatches` keyed by `(ce, pe, candle)`.
+   For YAML, set it on `yaml_starts` keyed by `(day, ce)` after matching the
+   candle. For plugins, match `checkpoint` by the recorded upload ID and day,
+   confirm its `ts` is `candle - 60`, then set its `run_id` and clear `pending`.
+   Preserve the recorded candle, state, observations and replay digest.
+4. Record the evidence and what was repaired. Run the pair readiness checks
+   before enabling the next scheduled session. If the remote evidence is
+   missing, conflicting, or was restored from a different backup point, keep
+   the schedule paused. There is no automatic override for an uncertain start.
 
-Create Prism_smoke_CE and Prism_smoke_PE separately using the defaults (weekly ATM NIFTY buy, one lot, MIS market, percent 20/40, overall stop 2400, no scheduler, no independent daily loss limit, entry 09:15). Set both exit times to the same short test exit. Never bind this pair to a normal rule. Keep other strategies that depend on account-wide positions isolated during the diagnostic.
-
-For example, between 14:46 and 14:49 IST on an eligible session with both exits configured for 14:52, run the following once with the actual date.
-
-~~~powershell
-./start.ps1 analyzer smoke --sandbox-session YYYY-MM-DD --side CE --exit-at 14:52
-~~~
-
-This starts a simulated trade. The exit must be two to five minutes after the next close and no later than 15:01. Prism validates the next fresh candle and uses a durable daily marker before dispatch. Inspect any failure in OpenAlgo before taking further action. The diagnostic checks the execution path. Only a natural signal proves that the deployed rule chose to enter.
-
-Run the deterministic offline scenarios with `python -m pytest tests/test_analyzer_scenarios.py` from the locked environment. They require no market access or broker credentials.
+A pending checkpoint blocks overlapping RMS legs. Older checkpoint rows can
+lack RMS leg IDs. When ownership is unknown, the runner pauses sandbox starts
+until the checkpoint is reconciled.

@@ -3,9 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import ModuleType
+
+from prism.release_permissions import HOST_VERSIONS, release_permissions
 
 
 def load_release(payload: str, digest: str):
@@ -21,11 +24,27 @@ def load_release(payload: str, digest: str):
     for dependency in ("pandas", "numpy", "yaml", "openalgo"):
         if find_spec(dependency) is None:
             raise SystemExit(f"Missing offline dependency: {dependency}")
-    if (release["offline_only"] is not (release["purpose"] == "offline")
-            or release["live_enabled"] is not False
-            or (release["orders_enabled"] and (release["purpose"] != "analyzer"
-                or not release["sandbox_session"] or not release["rms_ids"]))):
-        raise SystemExit("Invalid release permissions")
+    try:
+        purpose, session, *_ = release_permissions(release)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit("Invalid release permissions") from exc
+    if purpose == "analyzer" and os.environ.get("STRATEGY_ID") and session:
+        from datetime import datetime, timedelta, timezone
+
+        if datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat() != session:
+            print("Outside authorized Analyzer session", flush=True)
+            raise SystemExit(0)
+    if "sandbox_mode" in release:
+        actual = {name: version(name) for name in ("pandas", "numpy")}
+        tested = {name: release["runtime_versions"][name] for name in actual}
+        hosted = HOST_VERSIONS.copy()
+        hosted.pop("openalgo")
+        if release.get("permissions_version") == 2:
+            allowed = (hosted,) if release["purpose"] == "analyzer" and os.environ.get("STRATEGY_ID") else (tested,)
+        else:
+            allowed = (tested, hosted)
+        if actual not in allowed:
+            raise SystemExit("Untested pandas or NumPy versions")
     for name in (
         "_frozen",
         "_frozen.core",
@@ -57,11 +76,11 @@ def main(payload: str, digest: str):
     args = parser.parse_args()
     release, rule = load_release(payload, digest)
     if release["purpose"] == "analyzer":
-        import os
-
         if os.environ.get("STRATEGY_ID"):
             sys.modules["_frozen.hosted.analyzer"].run(
-                rule, sandbox_session=release["sandbox_session"], rms_ids=release["rms_ids"]
+                rule, sandbox_session=release["sandbox_session"], rms_ids=release.get("rms_ids"),
+                rms_names=release.get("rms_names"),
+                sandbox_recurring=release.get("sandbox_mode") == "recurring"
             )
             return
         if args.events:

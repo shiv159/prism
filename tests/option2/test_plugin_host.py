@@ -833,3 +833,43 @@ def run(runtime):
     with expected:
         run([1, 2], source)
     client.strategystart.assert_not_called()
+
+
+def test_standalone_recurring_discovers_and_dispatches_inside_openalgo(runner, monkeypatch, tmp_path):
+    import sys
+    from prism.plugins import build_script, versions
+    from prism.release_permissions import make_permissions
+
+    _, client, clock, _ = runner
+    permissions = make_permissions("example", "analyzer", None, True)
+    names = permissions["rms_names"]
+    client.strategylist.return_value = dict(status="success", data=[
+        dict(name=name, id=i) for i, name in enumerate(names, 1)
+    ])
+    original_status = client.strategystatus.side_effect
+
+    def status(strategy_id):
+        result = original_status(strategy_id)
+        result["data"]["name"] = names[strategy_id - 1]
+        return result
+
+    client.strategystatus.side_effect = status
+    script = build_script(dict(
+        permissions=permissions, source=SOURCE, rms=RMS, host_versions=versions(),
+        versions=versions(), python=[3, 12], tape_sha256="0" * 64,
+    ), "analyzer")
+    monkeypatch.setattr("openalgo.api", lambda **kw: client)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    monkeypatch.setattr("time.sleep", host.sleep)
+    monkeypatch.setattr("threading.Thread.start", lambda self: None)
+    monkeypatch.setattr(sys, "argv", ["export.py"])
+    monkeypatch.setenv("OPENALGO_HOST", "http://127.0.0.1:5000")
+    monkeypatch.setenv("OPENALGO_API_KEY", "mock")
+    monkeypatch.setenv("STRATEGY_ID", "example_upload")
+    with pytest.raises(StopIteration):
+        exec(compile(script, "export.py", "exec"), {"__name__": "__main__"})
+    client.strategylist.assert_called_once_with()
+    client.strategystart.assert_called_once_with(strategy_id=2, mode="sandbox")
+    with sqlite3.connect(tmp_path / ".prism" / "pairs.sqlite3") as db:
+        assert db.execute("SELECT ce, pe, run_id FROM dispatches").fetchone() == (1, 2, 42)

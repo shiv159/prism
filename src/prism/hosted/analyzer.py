@@ -19,6 +19,7 @@ from prism.rms import (
     _start,
     from_definition,
     ownership,
+    find_pair,
 )
 from prism.core.bars import normalize_history
 from prism.core.context import build_session_context
@@ -95,7 +96,7 @@ def _previous(db, key):
     return None, None
 
 
-def _dispatch(client, rule, signal, close, rms_ids, db, timing=None):
+def _dispatch(client, rule, signal, close, rms_ids, db, timing=None, *, rms_names=None):
     """The session holds exclusive ownership while reconciling and starting."""
     if signal["ts"] != close - 60 or signal["side"] not in ("CE", "PE"):
         raise ValueError("Invalid RMS signal")
@@ -110,7 +111,7 @@ def _dispatch(client, rule, signal, close, rms_ids, db, timing=None):
             return "duplicate"
     began = perf_counter()
     reason = _reconcile(
-        client, rms_ids, from_definition(rule), day.date(), last_run, clock=now
+        client, rms_ids, from_definition(rule), day.date(), last_run, clock=now, rms_names=rms_names
     )
     reconciled = perf_counter()
     if timing is not None:
@@ -143,6 +144,7 @@ def _dispatch(client, rule, signal, close, rms_ids, db, timing=None):
         clock=now,
         details=True,
         before_dispatch=cancel,
+        journal=(db, rms_ids),
     )
     with db:
         db.execute(
@@ -154,19 +156,26 @@ def _dispatch(client, rule, signal, close, rms_ids, db, timing=None):
     return result
 
 
-def record_session(client, definition, *, sandbox_session=None, rms_ids=None):
+def record_session(client, definition, *, sandbox_session=None, rms_ids=None, sandbox_recurring=False, rms_names=None):
+    if sandbox_recurring and (sandbox_session is not None or (rms_ids is None and rms_names is None)):
+        raise ValueError("Recurring sandbox requires a pair and no session date")
     rule = resolve_rule(definition)
     start = now()
     day = datetime.fromtimestamp(start, IST).date()
     if sandbox_session is not None and day.isoformat() != sandbox_session:
         print("Outside authorized Analyzer session", flush=True)
         return
-    if rms_ids is not None and not sandbox_session:
+    if rms_names is not None:
+        if rms_ids is not None:
+            raise ValueError("Choose one RMS binding")
+        _require_analyzer_mode(client)
+        rms_ids = find_pair(client, rms_names)
+    if rms_ids is not None and not (sandbox_session or sandbox_recurring):
         raise ValueError("Sandbox requires bound date")
     if rms_ids is not None:
-        _reconcile(client, rms_ids, from_definition(definition), day, None, clock=now)
+        _reconcile(client, rms_ids, from_definition(definition), day, None, clock=now, rms_names=rms_names)
     claim = (
-        ownership(rms_ids, day, _owner(definition))
+        ownership(rms_ids, day, _owner(definition), rms_names=rms_names)
         if rms_ids is not None
         else nullcontext()
     )
@@ -182,11 +191,12 @@ def record_session(client, definition, *, sandbox_session=None, rms_ids=None):
                     last_run,
                     clock=now,
                     resume=monitor,
+                    rms_names=rms_names,
                 )
-        _record(client, definition, rule, start, day, rms_ids, db)
+        _record(client, definition, rule, start, day, rms_ids, db, rms_names=rms_names)
 
 
-def _record(client, definition, rule, start, day, rms_ids, db):
+def _record(client, definition, rule, start, day, rms_ids, db, *, rms_names=None):
     opening = int(datetime.combine(day, time(9, 15), IST).timestamp())
     end = int(datetime.combine(day, time(15, 30), IST).timestamp())
     close = max(opening, int(start // 60) * 60) + 60
@@ -228,6 +238,7 @@ def _record(client, definition, rule, start, day, rms_ids, db):
                     rms_ids,
                     db=db,
                     timing=timing,
+                    rms_names=rms_names,
                 )
             except StaleSignal:
                 decision["execution"] = "stale"
@@ -245,7 +256,7 @@ def _record(client, definition, rule, start, day, rms_ids, db):
         close += 60
 
 
-def run(definition, *, sandbox_session=None, rms_ids=None):
+def run(definition, *, sandbox_session=None, rms_ids=None, sandbox_recurring=False, rms_names=None):
     if (
         sandbox_session
         and datetime.fromtimestamp(now(), IST).date().isoformat() != sandbox_session
@@ -263,7 +274,8 @@ def run(definition, *, sandbox_session=None, rms_ids=None):
     try:
         _require_analyzer_mode(client)
         record_session(
-            client, definition, sandbox_session=sandbox_session, rms_ids=rms_ids
+            client, definition, sandbox_session=sandbox_session, rms_ids=rms_ids,
+            sandbox_recurring=sandbox_recurring, rms_names=rms_names
         )
     finally:
         client.client.close()
