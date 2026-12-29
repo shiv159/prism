@@ -252,6 +252,38 @@ def monte_carlo(series, repetitions=10000, seed=42):
             "bands": [[int(i), *map(float, bands[:, n])] for n, i in enumerate(offsets)]}
 
 
+def risk_profile(series):
+    """Descriptive daily-return risk metrics: annualized Sortino, historical 95% VaR/CVaR, histogram."""
+    arr = np.asarray(series, dtype=float)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return {"sortino": None, "sortino_reason": "Non-finite or empty return series",
+                "var_95": None, "cvar_95": None, "mean_return": None, "std_return": None,
+                "sessions": 0, "histogram": []}
+    mean_ret = float(arr.mean())
+    std_ret = float(arr.std(ddof=1)) if len(arr) >= 2 else None
+    downside = np.minimum(arr, 0.0)
+    downside_dev = float(np.sqrt(np.mean(downside ** 2)))
+    if len(arr) < 2:
+        sortino, sortino_reason = None, "Requires at least 2 sessions"
+    elif downside_dev <= 0.0:
+        sortino, sortino_reason = None, "No negative daily returns"
+    else:
+        sortino, sortino_reason = float((mean_ret / downside_dev) * sqrt(252)), None
+    var_95 = float(np.percentile(arr, 5))
+    tail = arr[arr <= var_95]
+    cvar_95 = float(tail.mean()) if tail.size else var_95
+    if np.ptp(arr) == 0.0:
+        histogram = [[float(arr[0]), int(len(arr))]]
+    else:
+        bins = min(20, max(5, len(arr)))
+        counts, edges = np.histogram(arr, bins=bins)
+        histogram = [[float((edges[i] + edges[i + 1]) / 2.0), int(count)]
+                     for i, count in enumerate(counts)]
+    return {"sortino": sortino, "sortino_reason": sortino_reason,
+            "var_95": var_95, "cvar_95": cvar_95, "mean_return": mean_ret,
+            "std_return": std_ret, "sessions": int(len(arr)), "histogram": histogram}
+
+
 def analyze(trials, settings, selected_id=None, benchmarks=None, progress=None,
             simulation=None):
     simulation = DEFAULT_SIMULATION | (simulation or {})
@@ -265,6 +297,8 @@ def analyze(trials, settings, selected_id=None, benchmarks=None, progress=None,
     report = {"trial_count": len(trials), "usable_trials": len(comparable), "sessions": len(days),
               "start": days[0] if days else None, "end": days[-1] if days else None,
               "preliminary": len(days) < 252}
+    if selected is not None and len(days) >= 1:
+        report["risk_profile"] = risk_profile(values[:, selected])
     if len(days) < 20:
         return report | {"reason": "Fewer than 20 verified sessions for statistical diagnostics"}
     blocks = min(simulation["blocks"], 16 if len(days) >= 750 else 8 if len(days) >= 240 else 4)

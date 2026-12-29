@@ -217,8 +217,11 @@ def build_report(root, target, source_job, profile, progress):
             details["performance"] = trade_metrics(winner, days)
             details["parameters"] = winner["parameters"]
             details["parameter_grid"] = [
-                {"parameters": row["parameters"],
-                 "pnl": sum(pnl for _, pnl in row["trades"])}
+                {
+                    "parameters": row["parameters"],
+                    "pnl": sum(pnl for _, pnl in row["trades"]),
+                    "drawdown": trade_metrics(row, days)["drawdown"],
+                }
                 for row in records if row["daily_returns"] is not None
             ]
             neighbors = adjacent_variants(details["parameters"], details["parameter_grid"])

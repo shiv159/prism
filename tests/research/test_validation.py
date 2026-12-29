@@ -238,3 +238,32 @@ def test_benchmark_history_ignores_bool_and_corrupt_risk_free(tmp_path):
     (tmp_path / "evidence" / "risk-free-daily.json").write_text("{broken", encoding="utf-8")
     hist2 = benchmark_history(tmp_path, tmp_path / "missing")
     assert "risk_free" not in hist2
+
+
+def test_risk_profile_sortino_var_cvar_and_histogram():
+    from math import sqrt
+    from research.validation import risk_profile
+
+    series = np.array([0.02, -0.01, 0.03, -0.02, 0.0, 0.01])
+    res = risk_profile(series)
+    expected_downside = sqrt(np.mean(np.minimum(series, 0.0) ** 2))
+    expected_sortino = (series.mean() / expected_downside) * sqrt(252)
+    assert res["sortino"] == pytest.approx(expected_sortino)
+    assert res["sortino_reason"] is None
+    assert res["var_95"] == pytest.approx(np.percentile(series, 5))
+    assert res["cvar_95"] <= res["var_95"]
+    assert res["sessions"] == 6
+    assert sum(count for _, count in res["histogram"]) == 6
+
+    all_pos = risk_profile([0.01, 0.02, 0.005])
+    assert all_pos["sortino"] is None
+    assert all_pos["sortino_reason"] == "No negative daily returns"
+
+    flat = risk_profile([0.0, 0.0, 0.0])
+    assert flat["sortino"] is None
+    assert sum(count for _, count in flat["histogram"]) == 3
+
+    bad = risk_profile([0.01, float("nan"), -0.01])
+    assert bad["sortino"] is None
+    assert bad["var_95"] is None
+    assert bad["histogram"] == []

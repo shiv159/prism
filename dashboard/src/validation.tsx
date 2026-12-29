@@ -13,6 +13,12 @@ type Metric = {
   excluded_oos?: number, excluded_ties?: number,
   histogram?: [number, number][], observed?: number, benchmark?: number
 }
+type RiskProfile = {
+  sortino: number | null, sortino_reason?: string | null,
+  var_95: number | null, cvar_95: number | null,
+  mean_return: number | null, std_return: number | null,
+  sessions: number, histogram: [number, number][],
+}
 type WindowReport = {
   label: string, start?: string, end?: string, sessions?: number, reason?: string,
   basis?: string,
@@ -23,9 +29,10 @@ type WindowReport = {
   regimes?: Record<string, { sessions: number, return: number }>,
   stress?: { scenario: string, pnl: number | null, reason?: string }[],
   stress_baseline_delta?: number | null,
-  parameter_grid?: { parameters: Record<string, number>, pnl: number }[],
+  parameter_grid?: { parameters: Record<string, number>, pnl: number, drawdown?: number }[],
   pbo?: { weighted?: Metric, sharpe?: Metric, reason?: string, shared?: Record<string, Metric> },
   dsr?: Metric, benchmarks?: Record<string, Metric>,
+  risk_profile?: RiskProfile,
   monte_carlo?: { drawdown_95: number | null, bands: [number, number, number, number][], reason?: string }
 }
 type Report = {
@@ -205,6 +212,39 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
   </section>
 }
 
+function VariantScatter({ rows }: { rows: NonNullable<WindowReport['parameter_grid']> }) {
+  const plotted = rows.filter(r => isFiniteNum(r.drawdown) && isFiniteNum(r.pnl))
+  if (!plotted.length) return null
+  return <section className="chart">
+    <div className="chart-head"><span>Variants: drawdown vs. net P&amp;L</span><span className="muted mono">{plotted.length} variant{plotted.length === 1 ? '' : 's'}</span></div>
+    <Chart title="Variant closed-trade drawdown versus net P&L" height={260} option={{
+      ...chartBase,
+      grid: { left: 74, right: 20, top: 20, bottom: 50 },
+      tooltip: {
+        ...chartTooltip,
+        trigger: 'item',
+        formatter: (params: unknown) => {
+          const idx = (params as { dataIndex?: number })?.dataIndex
+          const item = idx !== undefined ? plotted[idx] : undefined
+          if (!item) return ''
+          const label = Object.entries(item.parameters).map(([k, v]) => `${k} ${v}`).join(', ') || 'Default'
+          return `${label}\nNet P&L: ${rupee.format(item.pnl)}\nMax DD: ${item.drawdown!.toFixed(2)}%`
+        },
+      },
+      xAxis: { type: 'value', name: 'Max DD (%)', nameLocation: 'middle', nameGap: 28, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
+      yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(Number(v)) } },
+      series: [{
+        type: 'scatter',
+        symbolSize: 11,
+        data: plotted.map(r => ({
+          value: [r.drawdown!, r.pnl],
+          itemStyle: { color: r.pnl >= 0 ? chartPalette.positive : chartPalette.negative, borderColor: chartPalette.text, borderWidth: 0.75 },
+        })),
+      }],
+    }} />
+  </section>
+}
+
 const tabs = ['Overview', 'Robustness', 'Stress Tests', 'Walk-Forward', 'Statistical Evidence'] as const
 
 export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string }) {
@@ -380,9 +420,18 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         <dl className="research-kpis">
           <div><dt>Net P&amp;L</dt><dd className={win?.performance ? (win.performance.net_pnl >= 0 ? 'pos' : 'neg') : ''}>{win?.performance ? fmtNum(win.performance.net_pnl, rupee.format) : 'Unavailable'}</dd></div>
           <div><dt>Closed-trade drawdown</dt><dd className={win?.performance && win.performance.drawdown > 0 ? 'neg' : ''}>{win?.performance ? fmtNum(win.performance.drawdown / 100, percent) : 'Unavailable'}</dd></div>
+          <div><dt>Sortino (ann.)</dt><dd className={isFiniteNum(win?.risk_profile?.sortino) ? (win!.risk_profile!.sortino! >= 0 ? 'pos' : 'neg') : ''}>{isFiniteNum(win?.risk_profile?.sortino) ? win!.risk_profile!.sortino!.toFixed(2) : 'Unavailable'}</dd></div>
+          <div><dt>Daily VaR (95%)</dt><dd className={isFiniteNum(win?.risk_profile?.var_95) && win!.risk_profile!.var_95! < 0 ? 'neg' : ''}>{isFiniteNum(win?.risk_profile?.var_95) ? percent(win!.risk_profile!.var_95!) : 'Unavailable'}</dd></div>
           <div><dt>Trades</dt><dd>{win?.performance?.trades ?? 'Unavailable'}</dd></div>
           <div><dt>Comparable trials</dt><dd>{win ? `${win.usable_trials}/${win.trial_count}` : 'Unavailable'}</dd></div>
         </dl>
+        {win?.risk_profile && (
+          <p className="muted mono" style={{ fontSize: 12, marginTop: -8, marginBottom: 12 }}>
+            Mean daily {isFiniteNum(win.risk_profile.mean_return) ? percent(win.risk_profile.mean_return) : 'n/a'}
+            {' · '}CVaR (95%) {isFiniteNum(win.risk_profile.cvar_95) ? percent(win.risk_profile.cvar_95) : 'n/a'}
+            {win.risk_profile.sortino_reason ? ` · Sortino: ${win.risk_profile.sortino_reason}` : ''}
+          </p>
+        )}
         {active.windows.length > 1 && <div className="scroll" style={{ marginBottom: 14 }}><table>
           <caption>Four-year and rolling evidence</caption>
           <thead><tr><th>Window</th><th className="num">Weighted PBO</th><th className="num">Sharpe PBO</th><th className="num">Reality Check</th><th className="num">Deflated Sharpe</th></tr></thead>
@@ -396,27 +445,28 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         </table></div>}
         <div className="grid">
           <Bars title="Monthly net returns" rows={win?.monthly_returns ?? []} format={percent} />
-          <section className="chart">
-            <div className="chart-head"><span>Compare strategy family</span></div>
-            <label htmlFor="val-compare">Validated peer report
-              <select id="val-compare" value={compare} onChange={e => setCompare(e.target.value)}>
-                <option value="">Select a validated report</option>
-                {sources.filter(j => j.id !== selected?.id && jobs.some(v => v.operation === 'validation' && v.status === 'complete' && v.result?.source === j.id))
-                  .map(j => <option key={j.id} value={j.id}>{name(j)} · {j.id.slice(0, 8)}</option>)}
-              </select>
-            </label>
-            {compare && (loadingOther ? <p className="muted" role="status">Loading peer report…</p>
-              : peer && peer.performance && win?.performance ? <div className="scroll" style={{ marginTop: 10 }}><table>
-                <thead><tr><th>Metric</th><th className="num">{strategyName(active.strategy)}</th><th className="num">{strategyName(baseline!.strategy)}</th></tr></thead>
-                <tbody>
-                  <tr><th scope="row">Net P&amp;L</th><td className={`num ${win.performance.net_pnl >= 0 ? 'pos' : 'neg'}`}>{rupee.format(win.performance.net_pnl)}</td><td className={`num ${peer.performance.net_pnl >= 0 ? 'pos' : 'neg'}`}>{rupee.format(peer.performance.net_pnl)}</td></tr>
-                  <tr><th scope="row">Closed-trade drawdown</th><td className="num neg">{percent(win.performance.drawdown / 100)}</td><td className="num neg">{percent(peer.performance.drawdown / 100)}</td></tr>
-                  <tr><th scope="row">Trades</th><td className="num">{win.performance.trades}</td><td className="num">{peer.performance.trades}</td></tr>
-                  <tr><th scope="row">Comparable trials</th><td className="num">{win.usable_trials}/{win.trial_count}</td><td className="num">{peer.usable_trials}/{peer.trial_count}</td></tr>
-                </tbody></table></div>
-                : <p className="muted" style={{ marginTop: 10 }}>A comparison requires matching snapshot, dates, engine, capital, and execution settings.</p>)}
-          </section>
+          <Bars title="Daily return distribution" rows={(win?.risk_profile?.histogram ?? []).map(([mid, count]) => [percent(mid), count])} format={String} />
         </div>
+        <section className="chart" style={{ marginTop: 12 }}>
+          <div className="chart-head"><span>Compare strategy family</span></div>
+          <label htmlFor="val-compare">Validated peer report
+            <select id="val-compare" value={compare} onChange={e => setCompare(e.target.value)}>
+              <option value="">Select a validated report</option>
+              {sources.filter(j => j.id !== selected?.id && jobs.some(v => v.operation === 'validation' && v.status === 'complete' && v.result?.source === j.id))
+                .map(j => <option key={j.id} value={j.id}>{name(j)} · {j.id.slice(0, 8)}</option>)}
+            </select>
+          </label>
+          {compare && (loadingOther ? <p className="muted" role="status">Loading peer report…</p>
+            : peer && peer.performance && win?.performance ? <div className="scroll" style={{ marginTop: 10 }}><table>
+              <thead><tr><th>Metric</th><th className="num">{strategyName(active.strategy)}</th><th className="num">{strategyName(baseline!.strategy)}</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Net P&amp;L</th><td className={`num ${win.performance.net_pnl >= 0 ? 'pos' : 'neg'}`}>{rupee.format(win.performance.net_pnl)}</td><td className={`num ${peer.performance.net_pnl >= 0 ? 'pos' : 'neg'}`}>{rupee.format(peer.performance.net_pnl)}</td></tr>
+                <tr><th scope="row">Closed-trade drawdown</th><td className="num neg">{percent(win.performance.drawdown / 100)}</td><td className="num neg">{percent(peer.performance.drawdown / 100)}</td></tr>
+                <tr><th scope="row">Trades</th><td className="num">{win.performance.trades}</td><td className="num">{peer.performance.trades}</td></tr>
+                <tr><th scope="row">Comparable trials</th><td className="num">{win.usable_trials}/{win.trial_count}</td><td className="num">{peer.usable_trials}/{peer.trial_count}</td></tr>
+              </tbody></table></div>
+              : <p className="muted" style={{ marginTop: 10 }}>A comparison requires matching snapshot, dates, engine, capital, and execution settings.</p>)}
+        </section>
       </>}
       {tab === 'Robustness' && <>
         <div className="kpi-strip" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
@@ -435,6 +485,9 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
           <Bars title="Market regimes by NIFTY daily return"
             rows={Object.entries(win?.regimes ?? {}).map(([k, v]) => [`${k} (${v.sessions}d)`, v.return])} format={percent} />
           <ParameterGrid key={`${active.source}:${win?.label}`} rows={win?.parameter_grid ?? []} />
+        </div>
+        <div style={{ marginTop: 12 }}>
+          <VariantScatter rows={win?.parameter_grid ?? []} />
         </div>
       </>}
       {tab === 'Stress Tests' && <>
