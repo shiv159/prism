@@ -604,9 +604,10 @@ def _window_cases(
     end_dt = date.fromisoformat(window_end)
     cases: list[dict] = [
         {
+            # Dhan v2 /charts/intraday treats toDate inclusively (verified live).
             "route": "intraday",
             "day": window_start,
-            "end": (end_dt + timedelta(days=1)).isoformat(),
+            "end": window_end,
             "underlying": underlying,
         }
     ]
@@ -614,15 +615,15 @@ def _window_cases(
     while day <= end_dt:
         if cal.session("NFO", day):
             d_iso = day.isoformat()
-            d_next = (day + timedelta(days=1)).isoformat()
             for expiry_flag in ("WEEK", "MONTH"):
                 for side in ("CE", "PE"):
                     for offset in range(-strike_band, strike_band + 1):
                         cases.append(
                             {
+                                # Dhan v2 /charts/rollingoption treats toDate inclusively (verified live).
                                 "route": "rollingoption",
                                 "day": d_iso,
-                                "end": d_next,
+                                "end": d_iso,
                                 "underlying": underlying,
                                 "expiry": expiry_flag,
                                 "code": 1,
@@ -882,11 +883,12 @@ def download_history(
                             row = payload["data"][case["side"].lower()] if is_rolling else payload
                             if row is None:
                                 raise ValueError("rollingoption side payload is null")
+                            # case["end"] is inclusive on Dhan v2; validate() expects exclusive upper bound.
                             dhan_manifest.validate(
                                 row,
                                 is_rolling,
                                 expected_start=case["day"],
-                                expected_end=case["end"],
+                                expected_end=(date.fromisoformat(case["end"]) + timedelta(days=1)).isoformat(),
                             )
                             _normalize_ts_list(row["timestamp"])
                         except (ValueError, KeyError, TypeError, AttributeError) as exc:

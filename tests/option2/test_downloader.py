@@ -733,3 +733,69 @@ def test_store_raw_duckdb_rejects_strike_and_cross_offset_conflicts(tmp_path: Pa
     }
     with pytest.raises(OHLCConflictError, match="cross-offset OHLC duplicate"):
         store_raw_duckdb(db_path, [cross_item])
+
+
+def test_download_history_uses_inclusive_todate_and_rejects_next_day_leak(tmp_path: Path) -> None:
+    from prism.data.downloader import _window_cases, download_history
+
+    cases = _window_cases("2026-01-01", "2026-01-02", underlying="NIFTY", strike_band=0)
+    intraday = [c for c in cases if c["route"] == "intraday"]
+    rolling = [c for c in cases if c["route"] == "rollingoption"]
+    assert intraday == [
+        {"route": "intraday", "day": "2026-01-01", "end": "2026-01-02", "underlying": "NIFTY"}
+    ]
+    assert {c["end"] for c in rolling if c["day"] == "2026-01-01"} == {"2026-01-01"}
+    assert {c["end"] for c in rolling if c["day"] == "2026-01-02"} == {"2026-01-02"}
+
+    ts_jan01 = 1767239100  # 2026-01-01 09:15 IST
+    ts_jan02 = 1767325500  # 2026-01-02 09:15 IST
+    ts_jan05 = 1767584700  # 2026-01-05 09:15 IST
+    seen_bodies: list[tuple[str, dict]] = []
+
+    def handler_ok(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen_bodies.append((str(req.url), body))
+        if "intraday" in str(req.url):
+            return httpx.Response(200, json=_intraday_payload([ts_jan01, ts_jan02]))
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        ts = ts_jan01 if body["fromDate"] == "2026-01-01" else ts_jan02
+        return httpx.Response(200, json=_rolling_payload(side, [ts]))
+
+    db_ok = tmp_path / "inclusive_ok.duckdb"
+    res = download_history(
+        _creds(), db_ok, "2026-01-01", "2026-01-02", strike_band=0,
+        transport=_mock_transport(handler_ok), check_market_hours=False,
+        max_retries=0, min_spacing_s=0.0, pause_fn=lambda _: None,
+    )
+    assert res["status"] == "COMPLETE"
+    assert seen_bodies[0][1]["fromDate"] == "2026-01-01"
+    assert seen_bodies[0][1]["toDate"] == "2026-01-02"
+    assert all(b["fromDate"] == b["toDate"] for u, b in seen_bodies if "rollingoption" in u)
+
+    def handler_rolling_leak(req: httpx.Request) -> httpx.Response:
+        if "intraday" in str(req.url):
+            return httpx.Response(200, json=_intraday_payload([ts_jan01, ts_jan02]))
+        body = json.loads(req.content)
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [ts_jan01, ts_jan02]))
+
+    db_leak = tmp_path / "rolling_leak.duckdb"
+    res_leak = download_history(
+        _creds(), db_leak, "2026-01-01", "2026-01-02", strike_band=0,
+        transport=_mock_transport(handler_rolling_leak), check_market_hours=False,
+        max_retries=0, min_spacing_s=0.0, pause_fn=lambda _: None,
+    )
+    assert res_leak["status"] == "INCOMPLETE"
+    assert "out-of-window" in (res_leak["stopped_reason"] or "")
+
+    def handler_intraday_leak(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_intraday_payload([ts_jan01, ts_jan05]))
+
+    db_intra_leak = tmp_path / "intra_leak.duckdb"
+    res_intra = download_history(
+        _creds(), db_intra_leak, "2026-01-01", "2026-01-02", strike_band=0,
+        transport=_mock_transport(handler_intraday_leak), check_market_hours=False,
+        max_retries=0, min_spacing_s=0.0, pause_fn=lambda _: None,
+    )
+    assert res_intra["status"] == "INCOMPLETE"
+    assert "out-of-window" in (res_intra["stopped_reason"] or "")
