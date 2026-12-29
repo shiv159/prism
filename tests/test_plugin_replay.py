@@ -465,3 +465,44 @@ def test_entry_affordability_includes_estimated_fees(monkeypatch):
     trade = result["trades"][0]
     assert trade["decision_ts"] < trade["entry_ts"]
     assert {"ts": trade["decision_ts"], "side": trade["side"]} in result["decisions"]
+
+
+def test_entry_delay_validation_and_delayed_fill(monkeypatch):
+    prep, day, expiry, step, bars, options, _ = sample()
+    ts3 = int(bars.ts.iat[-1]) + 60
+    bars = pd.concat([bars, bars.iloc[[-1]].assign(ts=ts3)], ignore_index=True)
+    options = pd.concat([options, options.iloc[[-1]].assign(ts=ts3, low=70.0, high=150.0)], ignore_index=True)
+    prep["execution"]["research_entry_delay"] = 1
+    data = (prep, day, expiry, step, bars, options, len(bars))
+    monkeypatch.setattr(sim, "_sessions", lambda path: [data])
+    result = sim.replay(SOURCE, "manifest.json", DEFAULTS)
+    trade = result["trades"][0]
+    assert trade["entry_ts"] == trade["decision_ts"] + 120
+
+    for bad in (-1, True, 1.5):
+        data[0]["execution"]["research_entry_delay"] = bad
+        with pytest.raises(ValueError, match="non-negative integer"):
+            sim.replay(SOURCE, "manifest.json", DEFAULTS)
+
+
+def test_offline_sessions_rejects_trailing_garbage_after_newline():
+    import io
+    from prism.plugin_offline import sessions
+
+    with pytest.raises(ValueError, match="Unexpected data after tape"):
+        list(sessions(io.StringIO("[{}]\ngarbage")))
+    with pytest.raises(ValueError, match="Unexpected data after tape"):
+        list(sessions(io.StringIO("[]\ngarbage")))
+
+
+def test_research_strike_rejects_nan_close_missing_delta_and_bool():
+    from types import SimpleNamespace
+    from prism.backtest.selection import research_strike
+
+    chain = {(24000, "CE"): SimpleNamespace(close=float("nan"), delta=None, delta_ts=None, iv=20.0)}
+    with pytest.raises(ValueError, match="Non-finite option close"):
+        research_strike({"kind": "premium", "band": 0, "target": 100.0}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")
+    with pytest.raises(ValueError, match="recorded delta"):
+        research_strike({"kind": "recorded_delta", "band": 0, "target": 0.5}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")
+    with pytest.raises(ValueError, match="real number"):
+        research_strike({"kind": "premium", "band": 0, "target": True}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")

@@ -256,11 +256,13 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         return 2
     start_dt = date.fromisoformat(prep["start_date"])
     end_dt = date.fromisoformat(prep["end_date"])
+    from prism.core.decisions import validate_entry_delay
     from prism.core.research_calendar import special_policy
 
-    if prep.get("special_sessions", {}) != special_policy():
-        raise ValueError("Prepared research session policy changed")
     grids = expected_sessions(start_dt, end_dt)
+    active_special = {d: v for d, v in special_policy().items() if d in grids}
+    if prep.get("special_sessions", {}) != active_special:
+        raise ValueError("Prepared research session policy changed")
     if (not grids or list(grids) != prep.get("expected_sessions")
             or args.expected_sessions not in (None, len(grids))):
         print("Calendar mismatch. Prepare again.", file=sys.stderr)
@@ -279,6 +281,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         return 1
     dated = {day: item[:2] for day, item in contracts.items()}
     effective_execution = dict(cfg.execution, slippage_ticks=slippage_ticks)
+    entry_delay = validate_entry_delay(effective_execution.get("research_entry_delay", 0))
     # Stream one calendar month per read-only DuckDB query to keep 5-year memory bounded.
     bound_map = {
         d.id: _build_strategy_instance(
@@ -355,7 +358,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     [bound],
                     capital=running_cash[d.id],
                     slippage_ticks=slippage_ticks,
-                    entry_delay=int(effective_execution.get("research_entry_delay", 0)),
+                    entry_delay=entry_delay,
                     run_id=f"{out_dir.name}:{d.id}:{month_key}",
                     initial_peak=running_peak[d.id],
                     prior_spot_history=prior_spot_tail[d.id],
@@ -393,6 +396,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                 [bound],
                 capital=capital,
                 slippage_ticks=slippage_ticks,
+                entry_delay=entry_delay,
                 run_id=f"{out_dir.name}:{d.id}",
             )
 

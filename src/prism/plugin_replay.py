@@ -13,7 +13,7 @@ import duckdb
 import pandas as pd
 
 from .backtest.fills import option_fill_price
-from .core.decisions import IST, ts_to_ist_time
+from .core.decisions import IST, ts_to_ist_date, ts_to_ist_time, validate_cutoffs, validate_entry_delay
 from .core.reference import costs, option_entry_cost, option_round_trip_cost_breakdown
 from .core.strike import resolve_option_strike
 from .data.contract_planner import (
@@ -42,9 +42,10 @@ def _sessions(path):
     end = date.fromisoformat(prep["end_date"])
     from prism.core.research_calendar import special_policy
 
-    if prep.get("special_sessions", {}) != special_policy():
-        raise ValueError("Prepared research session policy changed")
     grids = expected_sessions(start, end)
+    active_special = {d: v for d, v in special_policy().items() if d in grids}
+    if prep.get("special_sessions", {}) != active_special:
+        raise ValueError("Prepared research session policy changed")
     if not grids or list(grids) != prep["expected_sessions"]:
         raise ValueError("Invalid prepared session calendar")
     contracts = session_contracts(registry, terms, grids)
@@ -52,7 +53,7 @@ def _sessions(path):
     with duckdb.connect(str(files["database"]), read_only=True) as db:
         columns = ("oi", "iv")
         extra_sql = ""
-        if prep.get("research_selector", {}).get("kind") == "recorded_delta":
+        if (prep.get("research_selector") or {}).get("kind") == "recorded_delta":
             available = {row[0] for row in db.execute("DESCRIBE opt_rolling_1m").fetchall()}
             if not {"delta", "delta_ts"} <= available:
                 raise ValueError("Recorded delta and observation time are unavailable in this dataset")
@@ -396,7 +397,11 @@ class _Position:
 
 def _simulate(source, rms, data, high_first, approximation, cash):
     prep, day, expiry, step, bars, options, count = data
-    rms = rms | prep.get("special_sessions", {}).get(day, {})
+    override = prep.get("special_sessions", {}).get(day)
+    if override:
+        rms = rms | override
+        grid = expected_sessions(date.fromisoformat(day), date.fromisoformat(day))[day]
+        validate_cutoffs(rms["exit_at"], rms["square_off_cutoff"], entry_until=rms["entry_until"], session_grid=grid)
     client = _Client(approximation)
     client.cash = cash
     client.session(expiry, step, options)
@@ -412,7 +417,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
     )
     pending = None
     decision_ts = None
-    entry_delay = int(execution.get("research_entry_delay", 0))
+    entry_delay = validate_entry_delay(execution.get("research_entry_delay", 0))
     reserve = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
     loss = 0
     decisions, trades, steps = [], [], []
@@ -495,10 +500,12 @@ def _simulate(source, rms, data, high_first, approximation, cash):
             steps.append(dict(ts=ts, reads=client.reads))
         if side:
             decisions.append(dict(ts=ts, side=side))
+            scheduled_ts = ts + (1 + entry_delay) * 60
             if (
                 not client.pos
                 and not pending
-                and ts_to_ist_time(ts + (1 + entry_delay) * 60).strftime("%H:%M") < rms["entry_until"]
+                and ts_to_ist_date(scheduled_ts) == day
+                and ts_to_ist_time(scheduled_ts).strftime("%H:%M") < rms["entry_until"]
                 and len(client.runs) < rms["max_trades_per_day"]
                 and loss + reserve + rms["overall_stop_loss"] <= rms["max_daily_loss"]
             ):

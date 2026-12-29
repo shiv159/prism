@@ -583,3 +583,38 @@ def test_download_history_fails_closed_on_conflicting_ohlc_overlap_without_retry
             (ts0, 24000.0),
             (ts1, 24000.0),
         ]
+
+
+def test_downloaded_coverage_normalizes_opt_type_dedupes_and_validates_band(tmp_path):
+    from prism.data.downloader import downloaded_coverage, preview_history
+
+    db_path = tmp_path / "cov.duckdb"
+    # 2026-03-02 IST 09:15 = 1772423100
+    ts0 = 1772423100
+    with duckdb.connect(str(db_path)) as db:
+        db.execute("CREATE TABLE index_1m (underlying VARCHAR, ts BIGINT, volume BIGINT)")
+        db.execute("INSERT INTO index_1m VALUES ('NIFTY', ?, 10), ('NIFTY', ?, 10)", [ts0, ts0])
+        db.execute("""
+            CREATE TABLE opt_rolling_1m (
+                underlying VARCHAR, ts BIGINT, expiry_flag VARCHAR, expiry_code INT,
+                rel_strike INT, opt_type VARCHAR, volume BIGINT
+            )
+        """)
+        db.execute(
+            "INSERT INTO opt_rolling_1m VALUES "
+            "('NIFTY', ?, 'week', 1, 0, 'CALL', 100), "
+            "('NIFTY', ?, 'WEEK', 1, 0, 'ce', 100)",
+            [ts0, ts0],
+        )
+
+    cov = downloaded_coverage(db_path, "2026-03-02", "2026-03-02", 0, research=True)
+    spot_ex = next(e for e in cov["examples"] if e["series"] == ["spot"])
+    ce_ex = next(e for e in cov["examples"] if e["series"] == ["WEEK", 0, "CE"])
+    assert spot_ex["observed_minutes"] == 1
+    assert ce_ex["observed_minutes"] == 1
+
+    for bad_band in (-1, 11, True):
+        with pytest.raises(ValueError, match="strike_band"):
+            preview_history(db_path, "2026-03-02", "2026-03-02", bad_band)
+        with pytest.raises(ValueError, match="strike_band"):
+            downloaded_coverage(db_path, "2026-03-02", "2026-03-02", bad_band)

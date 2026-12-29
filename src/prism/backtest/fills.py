@@ -4,6 +4,8 @@ from math import isfinite
 
 
 def option_fill_price(price, tick_size, slippage_ticks, *, buy):
+    if isinstance(price, bool) or isinstance(tick_size, bool):
+        raise ValueError("price and tick_size must be real numbers")
     px = float(price)
     tk = float(tick_size)
     if not isfinite(px) or px <= 0:

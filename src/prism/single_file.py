@@ -116,6 +116,8 @@ def build_single_file(
     run = json.loads((run_dir / "manifest.json").read_bytes())
     if run.get("special_sessions"):
         raise ValueError("Custom historical session cutoffs are research only")
+    if (run.get("execution") or {}).get("research_entry_delay"):
+        raise ValueError("Delayed-entry simulations are research only")
     if run.get("evidence_complete") is False or run.get("evidence_verified") is False:
         raise ValueError("Cannot export run with incomplete evidence")
     if (

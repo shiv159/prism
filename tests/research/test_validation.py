@@ -95,3 +95,146 @@ def test_export_refresh_checks_saved_trade_economics(tmp_path, monkeypatch, chan
             service.export_with_replay(*args)
     else:
         assert service.export_with_replay(*args)["script"] == "ema.py"
+
+
+def test_shared_pbo_uses_total_block_splits_as_denominator():
+    days = [f"2026-03-{i:02}" for i in range(1, 25)]
+    # First variant earns high PnL with low trade count in half the splits;
+    # second/third stay eligible in all splits, so shared < 6.
+    v0 = np.array([.05, 0.0, 0.0, 0.0, 0.0, 0.0] * 4)
+    v1 = np.tile([.01, -.005, .008], 8)
+    v2 = np.tile([-.004, .012, .002], 8)
+    def trades_for(col):
+        return [(d, float(r * 50000)) for d, r in zip(days, col) if r != 0.0]
+    trials = [{"trades": trades_for(col), "stress": None, "capital": 50000} for col in (v0, v1, v2)]
+    settings = {"weights": {"net_pnl": 1}, "minimum_trades": 8, "maximum_drawdown": 100}
+    result = overfitting(days, trials, np.column_stack([v0, v1, v2]), settings, 4)
+    assert result["shared"]["weighted"]["total"] == 6
+    assert result["shared"]["sharpe"]["total"] == 6
+    assert result["shared"]["weighted"]["usable"] <= result["weighted"]["usable"]
+    if result["shared"]["weighted"]["usable"] < 6:
+        assert result["shared"]["weighted"]["reason"]
+
+
+def test_reality_check_and_monte_carlo_reject_non_finite_values():
+    from research.validation import monte_carlo
+
+    values = np.array([[0.01, np.nan], [0.02, 0.01], [-0.01, 0.00]])
+    res = reality_check(values, np.zeros(3), repetitions=100)
+    assert res["value"] is None
+    assert "Non-finite" in res["reason"]
+
+    mc_bad = monte_carlo(np.array([0.01, np.nan, -0.01]), repetitions=100)
+    assert mc_bad["drawdown_95"] is None
+
+    rng = np.random.default_rng(7)
+    series = rng.normal(0.001, 0.01, 120)
+    mc_ok = monte_carlo(series, repetitions=600, seed=11)
+    assert 0 <= mc_ok["drawdown_95"] <= 1
+    assert len(mc_ok["bands"]) == 101
+
+
+def test_archived_trials_skips_corrupt_receipts_and_excluded_siblings(tmp_path):
+    from research.data import publish
+    from research.validation_report import archived_trials
+
+    (tmp_path / "trial-registry").mkdir()
+    (tmp_path / "runs" / "sibling").mkdir(parents=True)
+    anchor_dir = tmp_path / "runs" / "anchor"
+    anchor_dir.mkdir(parents=True)
+    sibling_dir = tmp_path / "runs" / "sibling"
+    (tmp_path / "trial-registry" / "corrupt.json").write_text("{bad json", encoding="utf-8")
+    req = {"strategy": "ema", "dataset": "a" * 64, "start": "2026-03-02", "end": "2026-03-02"}
+    publish(tmp_path / "trial-registry" / "sibling.json", {
+        "path": str(sibling_dir.resolve()), "slippage": None, "entry_delay": 0,
+        "brokerage_factor": 1, "status": "complete", "request": req,
+    })
+    anchor = {"path": str(anchor_dir.resolve()), "request": req, "capital": 50000, "execution": {}}
+    _, counts = archived_trials(tmp_path, anchor, exclude_paths={str(sibling_dir.resolve())})
+    assert counts.get("complete", 0) == 0
+    assert counts.get("unreadable", 0) == 1
+
+
+def test_research_entry_delay_blocks_export_and_changes_fingerprint(tmp_path):
+    from types import SimpleNamespace
+    import json
+    from prism.core.context import strategy_fingerprint
+    from prism.single_file import build_single_file
+
+    defn = SimpleNamespace(
+        id="ema", version="1.0", kind="ema", underlying="NIFTY", exchange="NSE",
+        interval="1m", product="MIS", parameters={"fast": 9}, side_filter="BOTH",
+        strike_step=50, strike_offset=0, expiry_policy="WEEK", lots=1, lot_size=65,
+        entry_until="15:00", exit_at="15:05", square_off_cutoff="15:10",
+        max_daily_loss=5000, max_trades_per_day=3,
+    )
+    fp_base = strategy_fingerprint(defn, {"slippage_ticks": 2})
+    fp_zero = strategy_fingerprint(defn, {"slippage_ticks": 2, "research_entry_delay": 0})
+    fp_delayed = strategy_fingerprint(defn, {"slippage_ticks": 2, "research_entry_delay": 1})
+    assert fp_base == fp_zero
+    assert fp_base != fp_delayed
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "manifest.json").write_text(json.dumps({
+        "schema_version": 3, "live_enabled": False,
+        "execution": {"research_entry_delay": 1},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="Delayed-entry simulations are research only"):
+        build_single_file(run_dir, "ema", tmp_path / "out.py", purpose="analyzer")
+
+    from prism.plugins import artifact_digest, export as export_plugin, fingerprint
+    plugin_src = "STRATEGY = {'id': 'ema', 'version': '1'}\nRMS = {}\nPERSISTENT_STATE = {}\ndef evaluate(c, d, s): return None\n"
+    meta = {"id": "ema", "version": "1"}
+    plugin_dir = tmp_path / "plugin_run"
+    plugin_dir.mkdir()
+    payloads = {
+        "comparison.json": b"{}",
+        "result.json": b"{}",
+        "tape.json": b"[]",
+        "prepared.json": json.dumps({"execution": {"research_entry_delay": 2}}).encode("utf-8"),
+    }
+    for fname, raw in payloads.items():
+        (plugin_dir / fname).write_bytes(raw)
+    record = fingerprint(plugin_src, meta) | {
+        "live_enabled": False,
+        "artifacts": {fname: artifact_digest(raw) for fname, raw in payloads.items()},
+    }
+    (plugin_dir / "plugin.json").write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="Delayed-entry simulations are research only"):
+        export_plugin(SimpleNamespace(
+            run=plugin_dir, strategy="ema", purpose="analyzer",
+            sandbox_session=None, sandbox_recurring=False, out=tmp_path / "pout",
+        ), plugin_src, meta)
+
+
+def test_create_snapshot_rejects_null_timestamps(tmp_path):
+    import duckdb
+    from research.data import create_snapshot
+
+    db_path = tmp_path / "market.duckdb"
+    with duckdb.connect(str(db_path)) as db:
+        db.execute("CREATE TABLE index_1m (ts BIGINT, open DOUBLE)")
+        db.execute("INSERT INTO index_1m VALUES (NULL, 24000.0)")
+        db.execute("CREATE TABLE opt_rolling_1m (ts BIGINT, open DOUBLE)")
+    expiry = tmp_path / "expiry.csv"
+    terms = tmp_path / "terms.csv"
+    expiry.write_text("", encoding="utf-8")
+    terms.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="NULL timestamp"):
+        create_snapshot(tmp_path / "res", db_path, expiry, terms)
+
+
+def test_benchmark_history_ignores_bool_and_corrupt_risk_free(tmp_path):
+    from research.validation_report import benchmark_history
+
+    (tmp_path / "evidence").mkdir()
+    (tmp_path / "evidence" / "risk-free-daily.json").write_text(
+        '{"2026-03-02": false, "2026-03-03": 0.0002}', encoding="utf-8"
+    )
+    hist = benchmark_history(tmp_path, tmp_path / "missing")
+    assert hist["risk_free"] == {"2026-03-03": 0.0002}
+
+    (tmp_path / "evidence" / "risk-free-daily.json").write_text("{broken", encoding="utf-8")
+    hist2 = benchmark_history(tmp_path, tmp_path / "missing")
+    assert "risk_free" not in hist2

@@ -1736,8 +1736,7 @@ def prepare_dataset(
                 if not raw.empty:
                     raw["opt_type"] = raw["opt_type"].str.upper().replace({"CALL": "CE", "PUT": "PE"})
             raw_rows += len(raw)
-            if plugin_evidence and raw.empty:
-                issues.setdefault(day, []).append("missing_options")
+            valid_option_rows_day = 0
             parts = []
             for d in definitions:
                 overrides = session_overrides(day)
@@ -1766,7 +1765,8 @@ def prepare_dataset(
             if not raw.empty:
                 for (rel, side), group in raw.groupby(["rel_strike", "opt_type"], sort=True):
                     raw_gap_checked += 1
-                    valid_mask = _valid_raw_mask(group) & group["volume"].gt(0)
+                    valid_mask = _valid_raw_mask(group) & pd.to_numeric(group["volume"], errors="coerce").gt(0)
+                    valid_option_rows_day += int(valid_mask.sum())
                     valid_ts = set(group.loc[valid_mask, "ts"].astype(int).tolist())
                     missing_ts = [t for t in grid if t not in valid_ts]
                     if not missing_ts and group["ts"].tolist() == list(grid):
@@ -1788,6 +1788,8 @@ def prepare_dataset(
                     view, _ = build_verified_option_view(raw, spot, expiry_registry=reg,
                                                          contract_terms=terms, strict=False)
                     terms_missing_rows += int(view.lot_size.isna().sum())
+            if plugin_evidence and valid_option_rows_day == 0:
+                issues.setdefault(day, []).append("missing_options")
             detail, summary = build_coverage_report(candidates, raw, spot, expiry_registry=reg)
             for key, value in summary.items():
                 if isinstance(value, int):
@@ -1864,7 +1866,7 @@ def prepare_dataset(
         "database_sha256": _sha256_file(db_path),
         "start_date": start_dt.isoformat(),
         "warm_start": warm_start.isoformat(),
-        **({"special_sessions": special_policy()} if special_policy() else {}),
+        **({"special_sessions": active_special} if (active_special := {d: v for d, v in special_policy().items() if d in sessions}) else {}),
         **({"excluded_sessions": excluded_sessions} if excluded_sessions else {}),
         "expected_sessions": list(sessions),
         "end_date": end_dt.isoformat(),

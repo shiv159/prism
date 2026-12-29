@@ -1,5 +1,6 @@
 """Build compact validation reports from saved run evidence."""
 from datetime import date
+from math import isfinite
 from pathlib import Path
 
 import duckdb
@@ -43,14 +44,25 @@ def benchmark_history(root, folder):
                        arg_max(close, ts)
                 FROM index_1m WHERE underlying = 'NIFTY' GROUP BY day ORDER BY day
             """).fetchall()
-        history["nifty"] = {day.isoformat(): close / previous - 1
-                            for (_, previous), (day, close) in zip(closes, closes[1:])
-                            if previous and close}
+        history["nifty"] = {
+            day.isoformat(): close / previous - 1
+            for (_, previous), (day, close) in zip(closes, closes[1:])
+            if (isinstance(previous, (int, float)) and isinstance(close, (int, float))
+                and not isinstance(previous, bool) and not isinstance(close, bool)
+                and isfinite(previous) and isfinite(close) and previous > 0 and close > 0)
+        }
     path = root / "evidence" / "risk-free-daily.json"
     if path.exists():
-        rates = read(path)
-        history["risk_free"] = {day: value for day, value in rates.items()
-                                if isinstance(value, (int, float)) and -1 < value < 1}
+        try:
+            rates = read(path)
+        except (OSError, ValueError):
+            rates = None
+        if isinstance(rates, dict):
+            history["risk_free"] = {
+                day: float(value) for day, value in rates.items()
+                if (isinstance(day, str) and type(value) in (int, float)
+                    and isfinite(value) and -1 < value < 1)
+            }
     return history
 
 
@@ -63,27 +75,42 @@ def saved_trial(folder, result, spec):
     return trial(folder)
 
 
-def archived_trials(root, anchor):
+def archived_trials(root, anchor, exclude_paths=None):
     """Find prior baseline trials in the same family and evidence window."""
     fields = ("strategy", "dataset", "start", "end", "selector", "special_sessions")
     expected = tuple(anchor["request"].get(field) or None for field in fields)
+    runs_root = (root / "runs").resolve()
+    excluded = {Path(anchor["path"]).resolve()}
+    if exclude_paths:
+        excluded.update(Path(p).resolve() for p in exclude_paths)
     counts = {}
     candidates = []
-    for receipt in sorted((root / "trial-registry").glob("*.json")):
-        record = read(receipt)
-        path = Path(record["path"])
-        if (path == Path(anchor["path"]) or path.name.endswith("-stress")
-                or path.name.startswith("scenario-") or record["slippage"] is not None
-                or record["entry_delay"] or record["brokerage_factor"] != 1
-                or not path.is_relative_to(root / "runs")):
+    registry = root / "trial-registry"
+    if not registry.is_dir():
+        return candidates, counts
+    for receipt in sorted(registry.glob("*.json")):
+        try:
+            record = read(receipt)
+            path = Path(record["path"]).resolve()
+            if (path in excluded or path.name.endswith("-stress")
+                    or path.name.startswith("scenario-") or record["slippage"] is not None
+                    or record["entry_delay"] or record["brokerage_factor"] != 1
+                    or not path.is_relative_to(runs_root)):
+                continue
+            spec = record["request"]
+            if tuple(spec.get(field) or None for field in fields) != expected:
+                continue
+            status = record["status"]
+        except (OSError, ValueError, KeyError, TypeError):
+            counts["unreadable"] = counts.get("unreadable", 0) + 1
             continue
-        spec = record["request"]
-        if tuple(spec.get(field) or None for field in fields) != expected:
-            continue
-        status = record["status"]
         counts[status] = counts.get(status, 0) + 1
-        if status == "complete" and (path / "trial.json").exists():
-            previous = trial(path)
+        if status == "complete" and path.exists() and (path / "trial.json").exists():
+            try:
+                previous = trial(path)
+            except (OSError, ValueError, KeyError, TypeError):
+                counts["unreadable"] = counts.get("unreadable", 0) + 1
+                continue
             if previous["capital"] == anchor["capital"] and previous["execution"] == anchor["execution"]:
                 candidates.append(previous)
     return candidates, counts
@@ -99,16 +126,23 @@ def build_report(root, target, source_job, profile, progress):
         "weights": DEFAULT_WEIGHTS, "minimum_trades": 30, "maximum_drawdown": 25,
     }
     windows = []
-    rows = []
+    dev_rows = []
     if not experiment:
         rows = [saved_trial(source, saved, run)]
         windows.append(("Backtest", rows, source.name, source))
     else:
-        for folder in sorted(source.iterdir()):
-            if not folder.is_dir() or not (folder.name == "training" or
-                                           folder.name == "final-training" or
-                                           folder.name.startswith("fold-")):
-                continue
+        def _folder_order(item):
+            if item.name == "training":
+                return (0, 0)
+            if item.name.startswith("fold-"):
+                return (1, int(item.name.rsplit("-", 1)[1]))
+            return (2, 0)
+
+        exp_folders = [
+            f for f in source.iterdir()
+            if f.is_dir() and (f.name in ("training", "final-training") or f.name.startswith("fold-"))
+        ]
+        for folder in sorted(exp_folders, key=_folder_order):
             if folder.name == "training":
                 selection = saved
             elif folder.name == "final-training":
@@ -123,9 +157,12 @@ def build_report(root, target, source_job, profile, progress):
                 continue
             rows = [saved_trial(path, read(path / "finished.json"), read(path / "request.json"))
                     for path in candidates]
+            if folder.name in ("final-training", "training") or not dev_rows:
+                dev_rows = rows
             winner = next(iter(selection.get("ranked", [])), {})
             windows.append((folder.name, rows, winner.get("id"), candidates[0]))
-        if spec["walk_forward"] and rows:
+        if spec["walk_forward"] and dev_rows:
+            rows = dev_rows
             development_end = str(end_month(shift(date.fromisoformat(run["start"]), 47)))
             scores, development_rows = [], []
             for i, row in enumerate(rows):
@@ -151,7 +188,8 @@ def build_report(root, target, source_job, profile, progress):
     reports = []
     for label, candidates, chosen, folder in windows:
         progress(f"Analyzing {label}")
-        prior, attempts = archived_trials(root, candidates[0])
+        exclude_paths = {row["path"] for row in candidates}
+        prior, attempts = archived_trials(root, candidates[0], exclude_paths=exclude_paths)
         winner = next((row for row in candidates if row["id"] == chosen
                        and row["daily_returns"] is not None), None)
         distinct = {}
@@ -159,8 +197,13 @@ def build_report(root, target, source_job, profile, progress):
             parameters = tuple(sorted(row["parameters"].items()))
             distinct.setdefault(parameters, row | {"id": row["path"]})
         records = list(distinct.values())
+        window_settings = ranking_settings
+        if not experiment and not any(row.get("stress") is not None for row in records):
+            weights = {k: v for k, v in ranking_settings["weights"].items() if k != "stressed_pnl"}
+            if weights:
+                window_settings = ranking_settings | {"weights": weights}
         benchmark = benchmark_history(root, folder)
-        details = analyze(records, ranking_settings, winner["path"] if winner else None,
+        details = analyze(records, window_settings, winner["path"] if winner else None,
                           benchmark, progress, profile.get("simulation"))
         details["archived_attempts"] = attempts
         if winner:
@@ -189,8 +232,22 @@ def build_report(root, target, source_job, profile, progress):
                     if details["stress"][0]["pnl"] is not None else None
                 )
         reports.append({"label": label, **details})
+    holdout_status = saved.get("holdout")
+    receipt_path = source / "holdout-job.json"
+    if receipt_path.exists():
+        try:
+            holdout_job_id = read(receipt_path)["id"]
+            holdout_job_file = root / "jobs" / holdout_job_id / "job.json"
+            if holdout_job_file.exists():
+                hj = read(holdout_job_file)
+                if hj["status"] == "complete":
+                    holdout_status = hj.get("result", {}).get("holdout") or "evaluated"
+                elif hj["status"] in ("queued", "running"):
+                    holdout_status = hj["status"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     return {"strategy": run["strategy"], "dataset": run["dataset"], "source": source_job["id"],
-            "profile": profile, "windows": reports, "holdout": saved.get("holdout"),
+            "profile": profile, "windows": reports, "holdout": holdout_status,
             "folds": [{k: v for k, v in fold.items() if k != "selection"}
                       for fold in saved.get("folds", [])]}
 

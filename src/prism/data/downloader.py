@@ -598,8 +598,15 @@ def _window_cases(
     return cases
 
 
+def _validate_strike_band(band) -> int:
+    if type(band) is not int or not 0 <= band <= 10:
+        raise ValueError("strike_band must be an integer between 0 and 10")
+    return band
+
+
 def preview_history(db_path, start, end, band):
     """Count logical requests, excluding requests covered by saved checkpoints."""
+    band = _validate_strike_band(band)
     windows = plan_download_windows(start, end)
     plan = [(first, last, _window_cases(first, last, underlying="NIFTY", strike_band=band))
             for first, last in windows]
@@ -638,6 +645,7 @@ def downloaded_coverage(db_path, start, end, band, *, research=None):
     import os
     from prism.core.reference import calendar
 
+    band = _validate_strike_band(band)
     first = date.fromisoformat(start)
     last = date.fromisoformat(end)
     if research is None:
@@ -670,7 +678,12 @@ def downloaded_coverage(db_path, start, end, band, *, research=None):
             table = "opt_rolling_1m" if option else "index_1m"
             counts = {}
             if table in tables:
-                columns = ", expiry_flag, rel_strike, opt_type" if option else ""
+                columns = (
+                    ", UPPER(TRIM(expiry_flag)) AS expiry_flag, rel_strike, "
+                    "CASE UPPER(TRIM(opt_type)) WHEN 'CALL' THEN 'CE' WHEN 'PUT' THEN 'PE' "
+                    "ELSE UPPER(TRIM(opt_type)) END AS opt_type"
+                    if option else ""
+                )
                 flags = "AND expiry_code=1 AND abs(rel_strike)<=?" if option else ""
                 values = ", ".join("(?, ?, ?)" for _ in sessions)
                 args = [value for row in sessions for value in row]
@@ -679,7 +692,7 @@ def downloaded_coverage(db_path, start, end, band, *, research=None):
                 counts = {
                     tuple(row[:-1]): row[-1] for row in db.execute(
                         f"""WITH sessions(day, first_ts, stop_ts) AS (VALUES {values})
-                        SELECT day {columns}, count(*) FROM {table} JOIN sessions
+                        SELECT day {columns}, count(DISTINCT ts) FROM {table} JOIN sessions
                         ON ts>=first_ts AND ts<stop_ts AND (ts-first_ts)%60=0
                         WHERE underlying='NIFTY' AND {"volume>0" if option else "volume>=0"}
                         {flags} GROUP BY ALL""", args
@@ -687,16 +700,16 @@ def downloaded_coverage(db_path, start, end, band, *, research=None):
                 }
             series = [(flag, rel, side) for flag in ("WEEK", "MONTH")
                       for rel in range(-band, band + 1) for side in ("CE", "PE")] if option else [()]
-            for day, first, last in sessions:
-                expected = (last - first) // 60
+            for day, s_first, s_last in sessions:
+                expected_minutes = (s_last - s_first) // 60
                 for key in series:
                     count = counts.get((day, *key), 0)
                     total += 1
-                    if count < expected:
+                    if count < expected_minutes:
                         missing += 1
                         if len(examples) < 12:
                             examples.append({"day": day, "series": list(key) if key else ["spot"],
-                                             "observed_minutes": count, "missing_minutes": expected - count})
+                                             "observed_minutes": count, "missing_minutes": expected_minutes - count})
     return {"series_checked": total, "series_with_minute_gaps": missing, "examples": examples}
 
 

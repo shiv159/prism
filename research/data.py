@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
+from uuid import uuid4
 
 import duckdb
 
@@ -24,8 +25,8 @@ def key(payload):
 
 
 def publish(path, payload):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
     for attempt in range(10):
         try:
             os.replace(temporary, path)
@@ -62,6 +63,9 @@ def create_snapshot(root, source, expiry, terms):
           duckdb.connect(str(source), read_only=True,
                          config={"temp_directory": str(root / "duckdb-temp")}) as db):
         for table in ("index_1m", "opt_rolling_1m"):
+            null_ts = db.execute(f"SELECT count(*) FROM {table} WHERE ts IS NULL").fetchone()[0]
+            if null_ts:
+                raise ValueError(f"Found {null_ts} row(s) with NULL timestamp in {table}")
             month = "strftime(timezone('Asia/Kolkata', to_timestamp(ts)), '%Y-%m')"
             months = db.execute(
                 f"SELECT {month}, count(*), min(ts), max(ts) FROM {table} GROUP BY 1 ORDER BY 1"

@@ -228,8 +228,16 @@ def evaluate_exit_trigger(
     )
 
 
+def validate_entry_delay(entry_delay) -> int:
+    """Require a non-negative integer bar delay (excluding booleans)."""
+    if type(entry_delay) is not int or entry_delay < 0:
+        raise ValueError("entry_delay must be a non-negative integer")
+    return entry_delay
+
+
 def entry_block(strategy, signal_ts, fill_ts, trades, pnl, *, entry_delay=0):
     """Require the scheduled fill minute within the current session."""
+    entry_delay = validate_entry_delay(entry_delay)
     if fill_ts != signal_ts + (1 + entry_delay) * MINUTE_SECONDS or ts_to_ist_date(
         signal_ts
     ) != ts_to_ist_date(fill_ts):

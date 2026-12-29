@@ -8,7 +8,7 @@ try {
     $ErrorActionPreference = 'Stop'
     Set-Location (Split-Path -Parent $PSScriptRoot)
     if (!$env:PRISM_RESEARCH_DIR) { $env:PRISM_RESEARCH_DIR = 'C:/trading/prism-research' }
-    $researchPython = uv python find --system --no-project 3.12
+    $researchPython = uv python find --no-project 3.12
     if ($LASTEXITCODE) { throw 'Install Python 3.12 with uv before launching Prism Research.' }
     $researchRoot = & $researchPython -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' $env:PRISM_RESEARCH_DIR
     if ($LASTEXITCODE) { throw 'Could not resolve the research directory.' }

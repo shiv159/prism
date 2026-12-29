@@ -192,6 +192,8 @@ def export(args, source, meta):
     prepared = json.loads((run / "prepared.json").read_bytes())
     if prepared.get("research_selector") or prepared.get("special_sessions"):
         raise ValueError("Custom selectors and session cutoffs are research only")
+    if (prepared.get("execution") or {}).get("research_entry_delay"):
+        raise ValueError("Delayed-entry simulations are research only")
     from prism.release_permissions import HOST_VERSIONS, make_permissions
 
     purpose = args.purpose

@@ -24,7 +24,7 @@ def freeze(source, overrides):
     if overrides.keys() - values.keys():
         raise ValueError("Unknown Python strategy parameter")
     for key, value in overrides.items():
-        if not math.isfinite(value) or (type(values[key]) is int and int(value) != value):
+        if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or (type(values[key]) is int and int(value) != value):
             raise ValueError(f"Invalid numeric value for {key}")
         values[key] = type(values[key])(value)
     lines = source.splitlines(keepends=True)

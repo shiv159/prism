@@ -308,6 +308,7 @@ def canonical_strategy_config(defn: Any, execution: dict[str, Any] | None = None
         k: v
         for k, v in (execution or {}).items()
         if k in ("brokerage_per_order", "slippage_ticks", "entry_until", "exit_at", "square_off_cutoff", "rest_timeout_seconds", "max_quote_age_seconds")
+        or (k == "research_entry_delay" and v)
     }
     payload = {
         "schema_version": 2,

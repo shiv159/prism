@@ -215,9 +215,10 @@ def test_run_readiness_keeps_import_preparation_and_replay_distinct(tmp_path, mo
     ("calculated_delta", 0.5, True),
     ("premium", 100, True),
 ])
-def test_selector_target_bounds(kind, target, valid):
+def test_selector_target_bounds(kind, target, valid, tmp_path, monkeypatch):
     from pydantic import ValidationError
 
+    monkeypatch.setenv("PRISM_RESEARCH_DIR", str(tmp_path))
     from api.app import Selector
     from prism.backtest.selection import validate_selector_target
 

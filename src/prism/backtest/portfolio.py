@@ -304,7 +304,9 @@ def run_portfolio_backtest(
 ) -> PortfolioSummary:
     """Replay one or more strategies across IST sessions with causal next-open fills."""
     from prism.backtest.runner import _trades_to_metrics_frame, metrics
+    from prism.core.decisions import validate_entry_delay
 
+    entry_delay = validate_entry_delay(entry_delay)
     if capital <= 0:
         raise ValueError("capital must be positive")
     if not strategies:
@@ -456,7 +458,8 @@ def run_portfolio_backtest(
         }
         exit_times = {name: times[0] for name, times in cutoffs.items()}
         entry_untils = {
-            s.name: (parse_hhmm(s.entry_until, "entry_until") if session_grid is not None
+            s.name: (parse_hhmm(s.entry_until, "entry_until")
+                     if session_grid is not None and s.entry_until is not None
                      else _strategy_entry_until(s))
             for s in strategies
         }
@@ -920,7 +923,9 @@ def run_portfolio_backtest(
                     and ts in sig_maps[s.name]
                 ):
                     sig = sig_maps[s.name][ts]
-                    if is_entry_window_open(ts + MINUTE_SECONDS, entry_untils[s.name]):
+                    scheduled_ts = ts + (1 + entry_delay) * MINUTE_SECONDS
+                    if (ts_to_ist_date(scheduled_ts) == day_iso
+                            and is_entry_window_open(scheduled_ts, entry_untils[s.name])):
                         pending_entry[s.name] = {"decision_ts": ts, "signal": sig}
 
             reserved_now = sum(

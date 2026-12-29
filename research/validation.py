@@ -22,6 +22,8 @@ NORMAL = NormalDist()
 
 
 def capture(folder, result, spec, capital, adverse=None):
+    if isinstance(capital, bool) or not isfinite(capital) or capital <= 0:
+        raise ValueError("Capital must be finite and positive")
     sessions = result["coverage"]["expected_sessions"]
     evidence = {"request": spec, "status": result["status"], "capital": capital,
                 "sessions": sessions, "trades": [], "stress": None, "daily_returns": None}
@@ -33,16 +35,23 @@ def capture(folder, result, spec, capital, adverse=None):
             if day not in daily:
                 raise ValueError("Trade exits outside the verified session calendar")
             pnl = float(trade["net_pnl"])
+            if not isfinite(pnl):
+                raise ValueError("Non-finite trade net P&L")
             daily[day] += pnl / capital
             evidence["trades"].append([day, pnl])
         evidence["daily_returns"] = list(daily.values())
         if adverse and (adverse / "finished.json").exists():
             stress = read(adverse / "finished.json")
             if stress["status"] == "complete":
-                evidence["stress"] = [
-                    [datetime.fromtimestamp(int(t["exit_ts"]), IST).date().isoformat(),
-                     float(t["net_pnl"])] for t in trade_rows(adverse)
-                ]
+                stress_rows = []
+                for t in trade_rows(adverse):
+                    pnl = float(t["net_pnl"])
+                    if not isfinite(pnl):
+                        raise ValueError("Non-finite stressed trade net P&L")
+                    stress_rows.append([
+                        datetime.fromtimestamp(int(t["exit_ts"]), IST).date().isoformat(), pnl
+                    ])
+                evidence["stress"] = stress_rows
     publish(folder / "trial.json", evidence)
 
 
@@ -107,37 +116,62 @@ def overfitting(days, trials, values, settings, blocks, progress=None):
                          if has_stress else None})
         ranked = rank(rows, settings["weights"], settings["minimum_trades"], settings["maximum_drawdown"])["ranked"]
         computed[split] = (sharpe(values[indices]), [(row["id"], row["score"]) for row in ranked])
+    excluded_oos = {"weighted": 0, "sharpe": 0}
+    excluded_ties = {"weighted": 0, "sharpe": 0}
     for split, (training, selected) in computed.items():
         complement = tuple(i for i in range(blocks) if i not in split)
         testing, held_out = computed[complement]
         finite_training = training[np.isfinite(training)]
         if len(finite_training) >= 2 and np.ptp(finite_training) > 0:
-            winner = int(np.nanargmax(training))
-            finite = testing[np.isfinite(testing)]
-            if len(finite) >= 2 and np.ptp(finite) > 0 and np.isfinite(testing[winner]):
-                results["sharpe"][split] = float(((finite < testing[winner]).sum() +
-                                                   (finite == testing[winner]).sum() * .5) / len(finite))
+            top_training = np.max(finite_training)
+            winners = np.flatnonzero(np.isfinite(training) & (training == top_training))
+            if len(winners) != 1:
+                excluded_ties["sharpe"] += 1
+            else:
+                winner = int(winners[0])
+                finite = testing[np.isfinite(testing)]
+                if len(finite) >= 2 and np.ptp(finite) > 0:
+                    if not np.isfinite(testing[winner]):
+                        excluded_oos["sharpe"] += 1
+                    else:
+                        results["sharpe"][split] = float(((finite < testing[winner]).sum() +
+                                                           (finite == testing[winner]).sum() * .5) / len(finite))
         if (len({score for _, score in selected}) > 1
                 and len({score for _, score in held_out}) > 1):
-            winner = selected[0][0]
-            found = next((score for i, score in held_out if i == winner), None)
-            if found is not None:
-                ranks = np.array([score for _, score in held_out])
-                results["weighted"][split] = float(((ranks < found).sum() + (ranks == found).sum() * .5)
-                                                   / len(ranks))
+            if len(selected) >= 2 and selected[0][1] == selected[1][1]:
+                excluded_ties["weighted"] += 1
+            else:
+                winner = selected[0][0]
+                found = next((score for i, score in held_out if i == winner), None)
+                if found is None:
+                    excluded_oos["weighted"] += 1
+                else:
+                    ranks = np.array([score for _, score in held_out])
+                    results["weighted"][split] = float(((ranks < found).sum() + (ranks == found).sum() * .5)
+                                                       / len(ranks))
     from math import comb
 
-    def summary(rows, possible):
+    possible_splits = comb(blocks, blocks // 2)
+
+    def summary(rows, possible, oos_dropped=0, ties_dropped=0):
         bins, edges = np.histogram(list(rows.values()), bins=10, range=(0, 1))
+        notes = []
+        if len(rows) < possible:
+            notes.append("Some splits have tied, ineligible, or undefined ranks")
+        if oos_dropped:
+            notes.append(f"{oos_dropped} IS winner(s) were ineligible or undefined out-of-sample")
+        if ties_dropped:
+            notes.append(f"{ties_dropped} split(s) had tied top in-sample winners")
         return {"value": sum(value < .5 for value in rows.values()) / len(rows) if rows else None,
                 "usable": len(rows), "total": possible,
+                "excluded_oos": oos_dropped, "excluded_ties": ties_dropped,
                 "histogram": [[float(edges[i]), int(count)] for i, count in enumerate(bins)],
-                "reason": "Some splits have tied, ineligible, or undefined ranks"
-                if len(rows) < possible else None}
+                "reason": "; ".join(notes) if notes else None}
 
     shared = results["weighted"].keys() & results["sharpe"].keys()
-    output = {name: summary(rows, comb(blocks, blocks // 2)) for name, rows in results.items()}
-    output["shared"] = {name: summary({s: rows[s] for s in shared}, len(shared))
+    output = {name: summary(rows, possible_splits, excluded_oos[name], excluded_ties[name])
+              for name, rows in results.items()}
+    output["shared"] = {name: summary({s: rows[s] for s in shared}, possible_splits)
                         for name, rows in results.items()}
     return output
 
@@ -148,13 +182,18 @@ def bootstrap_indices(rng, sessions, draws, block):
 
 
 def reality_check(values, benchmark, repetitions=5000, seed=42):
-    differences = values - np.asarray(benchmark).reshape(-1, 1)
+    values_arr = np.asarray(values, dtype=float)
+    bench_arr = np.asarray(benchmark, dtype=float).reshape(-1, 1)
+    if (values_arr.ndim != 2 or values_arr.size == 0 or len(values_arr) != len(bench_arr)
+            or not np.all(np.isfinite(values_arr)) or not np.all(np.isfinite(bench_arr))):
+        return {"value": None, "reason": "Non-finite or misaligned observations in returns or benchmark"}
+    differences = values_arr - bench_arr
     observed = float(differences.mean(axis=0).max())
     centered = differences - differences.mean(axis=0)
     rng = np.random.default_rng(seed)
-    block = max(2, round(len(values) ** (1 / 3)))
+    block = max(2, round(len(values_arr) ** (1 / 3)))
     maxima = np.concatenate([
-        centered[bootstrap_indices(rng, len(values), min(32, repetitions - n), block)]
+        centered[bootstrap_indices(rng, len(values_arr), min(32, repetitions - n), block)]
         .mean(axis=1).max(axis=1) for n in range(0, repetitions, 32)
     ])
     bins, edges = np.histogram(maxima, bins=25)
@@ -192,14 +231,23 @@ def deflated_sharpe(values, selected):
 
 
 def monte_carlo(series, repetitions=10000, seed=42):
+    series_arr = np.asarray(series, dtype=float)
+    if series_arr.size == 0 or not np.all(np.isfinite(series_arr)):
+        return {"drawdown_95": None, "bands": [], "reason": "Non-finite or empty return series"}
     rng = np.random.default_rng(seed)
-    paths = series[bootstrap_indices(rng, len(series), repetitions,
-                                    max(2, round(len(series) ** (1 / 3))))].cumsum(axis=1)
-    equity = 1 + np.column_stack([np.zeros(repetitions), paths])
-    peaks = np.maximum.accumulate(equity, axis=1)
-    drawdowns = ((peaks - equity) / peaks).max(axis=1)
-    offsets = np.unique(np.linspace(0, len(series), min(101, len(series) + 1), dtype=int))
-    bands = np.percentile(equity[:, offsets] - 1, [5, 50, 95], axis=0)
+    block = max(2, round(len(series_arr) ** (1 / 3)))
+    offsets = np.unique(np.linspace(0, len(series_arr), min(101, len(series_arr) + 1), dtype=int))
+    sampled = np.empty((repetitions, len(offsets)), dtype=float)
+    drawdowns = np.empty(repetitions, dtype=float)
+    chunk = 512
+    for start in range(0, repetitions, chunk):
+        draws = min(chunk, repetitions - start)
+        paths = series_arr[bootstrap_indices(rng, len(series_arr), draws, block)].cumsum(axis=1)
+        equity = 1.0 + np.column_stack([np.zeros(draws), paths])
+        peaks = np.maximum.accumulate(equity, axis=1)
+        drawdowns[start:start + draws] = np.where(peaks > 0, (peaks - equity) / peaks, 1.0).max(axis=1)
+        sampled[start:start + draws] = equity[:, offsets] - 1.0
+    bands = np.percentile(sampled, [5, 50, 95], axis=0)
     return {"drawdown_95": float(np.percentile(drawdowns, 95)),
             "bands": [[int(i), *map(float, bands[:, n])] for n, i in enumerate(offsets)]}
 

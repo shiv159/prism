@@ -35,6 +35,15 @@ async def lifespan(app):
         record = read(file)
         if record["status"] in ("queued", "running"):
             publish(file, record | {"status": "interrupted", "error": "Server restarted"})
+    registry = ROOT / "trial-registry"
+    if registry.is_dir():
+        for receipt in registry.glob("*.json"):
+            try:
+                record = read(receipt)
+                if record.get("status") == "running":
+                    publish(receipt, record | {"status": "interrupted"})
+            except (OSError, ValueError):
+                continue
     yield
 
 
@@ -60,7 +69,7 @@ async def local_only(request: Request, call_next):
     same_origin = f"{request.url.scheme}://{request.url.netloc}"
     if request.headers.get("origin") not in LOCAL_ORIGINS | {None, same_origin}:
         return JSONResponse({"detail": "Unknown origin"}, status_code=403)
-    if request.method == "POST" and request.headers.get("content-type", "").split(";")[0] != "application/json":
+    if request.method == "POST" and request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         return JSONResponse({"detail": "JSON required"}, status_code=415)
     return await call_next(request)
 
@@ -98,9 +107,14 @@ class Selector(BaseModel):
 
 
 class SessionCutoffs(BaseModel):
-    entry_until: str = Field(pattern=r"^\d\d:\d\d$")
-    exit_at: str = Field(pattern=r"^\d\d:\d\d$")
-    square_off_cutoff: str = Field(pattern=r"^\d\d:\d\d$")
+    entry_until: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    exit_at: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    square_off_cutoff: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _reject_bool_or_nonfinite(value, label: str):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise ValueError(f"{label} must be a finite real number")
 
 
 class Run(Period):
@@ -110,15 +124,34 @@ class Run(Period):
     selector: Selector | None = None
     special_sessions: dict[str, SessionCutoffs] = Field(default_factory=dict, max_length=64)
 
+    @model_validator(mode="after")
+    def check_run_inputs(self):
+        from datetime import date
+
+        for k, v in self.parameters.items():
+            _reject_bool_or_nonfinite(v, f"parameter {k}")
+        for day in self.special_sessions:
+            date.fromisoformat(day)
+        return self
+
 
 class Experiment(BaseModel):
     run: Run
     grid: dict[str, list[float | int]] = Field(max_length=12)
     weights: dict[str, float] = Field(default_factory=lambda: DEFAULT_WEIGHTS.copy())
     minimum_trades: int = Field(default=30, ge=1)
-    maximum_drawdown: float = Field(default=25, gt=0, le=100)
+    maximum_drawdown: float = Field(default=25, gt=0, le=100, allow_inf_nan=False)
     walk_forward: bool = False
     open_holdout: bool = False
+
+    @model_validator(mode="after")
+    def check_experiment_inputs(self):
+        for k, values in self.grid.items():
+            for v in values:
+                _reject_bool_or_nonfinite(v, f"grid parameter {k}")
+        for k, v in self.weights.items():
+            _reject_bool_or_nonfinite(v, f"weight {k}")
+        return self
 
 
 class Export(BaseModel):
@@ -219,7 +252,7 @@ def download(body: Download):
         log = ROOT / "jobs" / identity / "download.log"
         windows = plan_download_windows(body.start, body.end)
         for n, (first, last) in enumerate(windows, 1):
-            progress(f"Download batch {n}/{len(windows)} Â· {first} to {last}")
+            progress(f"Download batch {n}/{len(windows)} · {first} to {last}")
             if cli(ROOT, ["download", "--db", staging, "--start", first, "--end", last,
                           "--band", body.band], log):
                 raise ValueError("Download incomplete. Submit the same range to resume from its checkpoint.")
@@ -236,8 +269,12 @@ def download(body: Download):
 def backtest(body: Run):
     bounds(body.start, body.end)
     snapshot(ROOT, body.dataset)
-    if body.strategy not in {row["id"] for row in catalog()}:
+    strategies_by_id = {row["id"]: row for row in catalog()}
+    if body.strategy not in strategies_by_id:
         raise ValueError("Unknown strategy")
+    unknown_params = body.parameters.keys() - strategies_by_id[body.strategy]["parameters"].keys()
+    if unknown_params:
+        raise ValueError(f"Unsupported parameters: {sorted(unknown_params)}")
     spec = body.model_dump()
     def work(identity, progress):
         progress("Checking coverage and replaying strategy")
@@ -316,12 +353,25 @@ def validate_research(identity: UUID, _: dict):
         publish(folder / "validation.json", report)
         return {"report": report_id, "strategy": report["strategy"], "source": identity.hex}
     with validation_lock:
-        for existing in jobs():
-            if (existing["operation"] == "validation"
-                    and existing["request"].get("run") == identity.hex
-                    and existing["status"] in ("queued", "running")):
+        for file in (ROOT / "jobs").glob("*/job.json"):
+            try:
+                existing = read(file)
+            except (OSError, ValueError):
+                continue
+            if (existing.get("operation") == "validation"
+                    and existing.get("request", {}).get("run") == identity.hex
+                    and existing.get("status") in ("queued", "running")):
                 return existing
         return enqueue("validation", {"run": identity.hex}, work)
+
+
+@app.get(PREFIX + "/validation/{identity}/holdout")
+def holdout_status(identity: UUID):
+    receipt_path = ROOT / "runs" / identity.hex / "holdout-job.json"
+    if not receipt_path.exists():
+        return {"status": "none", "job": None}
+    saved_job = job(UUID(read(receipt_path)["id"]))
+    return {"status": saved_job["status"], "job": saved_job}
 
 
 @app.get(PREFIX + "/validation/{identity}/report")

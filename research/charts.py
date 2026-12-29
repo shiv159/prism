@@ -38,7 +38,10 @@ def candles(root: Path, folder: Path, index: int):
     result = {"entry_ts": entry, "exit_ts": exit, "spot": [], "option": []}
     with duckdb.connect() as db:
         for table, label in (("index_1m", "spot"), ("opt_rolling_1m", "option")):
-            file = checked(data[table][session[:7]])
+            month_key = session[:7]
+            if month_key not in data[table]:
+                raise ValueError(f"Missing {table} partition for {month_key}")
+            file = checked(data[table][month_key])
             filters = ["underlying='NIFTY'", "ts BETWEEN ? AND ?",
                        "timezone('Asia/Kolkata', to_timestamp(ts))::date=?"]
             args = [file, start, stop, session]
