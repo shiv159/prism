@@ -67,12 +67,13 @@ def launch(bundle, expected_digest):
 
     sys.modules["_prism_embedded_runtime"] = load("plugin_runtime")
     if args.replay:
-        data = args.replay.read_bytes()
-        if hashlib.sha256(data).hexdigest() != payload["tape_sha256"]:
-            raise ValueError("Wrong or changed tape")
-        decisions = load("plugin_offline").decisions(
-            payload["source"], json.loads(data)
-        )
+        offline = load("plugin_offline")
+        with args.replay.open("rb") as tape:
+            if hashlib.file_digest(tape, "sha256").hexdigest() != payload["tape_sha256"]:
+                raise ValueError("Wrong or changed tape")
+            tape.seek(0)
+            import io
+            decisions = offline.decisions(payload["source"], offline.sessions(io.TextIOWrapper(tape, encoding="utf-8")))
         print(json.dumps(decisions, allow_nan=False))
     else:
         sys.modules["_prism_embedded_monitor"] = load("run_monitor")

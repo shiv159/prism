@@ -425,3 +425,161 @@ def test_download_history_windows_resume_retries_and_band(tmp_path: Path) -> Non
     assert res3["status"] == "COMPLETE"
     # 13 total - 2 already confirmed = 11 requests sent on resume!
     assert len(resumed_urls) == 11
+
+
+def test_download_preview_and_gap_report_distinguish_cached_from_covered(tmp_path):
+    from prism.data.downloader import downloaded_coverage, download_history, preview_history
+
+    start = "2026-03-25"
+    target = tmp_path / "history.duckdb"
+    initial = preview_history(target, start, start, 0)
+    assert initial["planned_requests"] == initial["pending_requests"] == 5
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if "intraday" in str(request.url):
+            return httpx.Response(200, json=_intraday_payload([1774410300]))
+        body = json.loads(request.content)
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        if len(calls) == 2:
+            return httpx.Response(200, json={"data": {side.lower(): {"timestamp": []}}})
+        return httpx.Response(200, json=_rolling_payload(side, [1774410300]))
+
+    settings = dict(transport=_mock_transport(handler), check_market_hours=False, max_retries=0, min_spacing_s=0)
+    assert download_history(_creds(), target, start, start, strike_band=0, **settings)["status"] == "INCOMPLETE"
+    assert preview_history(target, start, start, 0)["pending_requests"] == 4
+    assert download_history(_creds(), target, start, start, strike_band=0, **settings)["status"] == "COMPLETE"
+    assert preview_history(target, start, start, 0)["pending_requests"] == 0
+    coverage = downloaded_coverage(target, start, start, 0)
+    assert coverage["series_checked"] == coverage["series_with_minute_gaps"] == 5
+    assert sum("intraday" in url for url in calls) == 1
+
+
+def test_store_raw_duckdb_rejects_conflicting_ohlc_atomically_and_allows_exact(tmp_path: Path) -> None:
+    from prism.data.downloader import OHLCConflictError
+
+    db_path = tmp_path / "conflict.duckdb"
+    ts0, ts1 = 1774410300, 1774410360
+    spot_item = {
+        "case": {"route": "intraday", "day": "2026-03-25", "end": "2026-03-26", "underlying": "NIFTY"},
+        "endpoint": "https://api.dhan.co/v2/charts/intraday",
+        "params": {"securityId": "13", "fromDate": "2026-03-25", "toDate": "2026-03-26"},
+        "row": _intraday_payload([ts0]),
+    }
+    opt_item = {
+        "case": {
+            "route": "rollingoption",
+            "day": "2026-03-25",
+            "end": "2026-03-26",
+            "underlying": "NIFTY",
+            "expiry": "WEEK",
+            "code": 1,
+            "offset": 0,
+            "side": "CE",
+        },
+        "endpoint": "https://api.dhan.co/v2/charts/rollingoption",
+        "params": {"securityId": "13", "fromDate": "2026-03-25", "toDate": "2026-03-26", "req": 1},
+        "row": _rolling_payload("CE", [ts0])["data"]["ce"],
+    }
+    store_raw_duckdb(db_path, [spot_item, opt_item])
+
+    # Exact duplicates remain idempotent.
+    store_raw_duckdb(db_path, [spot_item, opt_item])
+
+    # Conflicting spot OHLC in item 2 must roll back new row in item 1 and preserve original spot OHLC.
+    new_opt_row = _rolling_payload("CE", [ts1])["data"]["ce"]
+    new_opt_item = opt_item | {"params": opt_item["params"] | {"req": 2}, "row": new_opt_row}
+    bad_spot_row = _intraday_payload([ts0])
+    bad_spot_row["close"] = [24999.0]
+    bad_spot_item = spot_item | {"params": spot_item["params"] | {"req": 2}, "row": bad_spot_row}
+
+    with pytest.raises(OHLCConflictError, match="Conflicting OHLC duplicate"):
+        store_raw_duckdb(db_path, [new_opt_item, bad_spot_item])
+
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute("SELECT close FROM index_1m WHERE ts = ?", [ts0]).fetchone() == (24005.0,)
+        assert con.execute("SELECT COUNT(*) FROM opt_rolling_1m").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM download_log").fetchone()[0] == 2
+
+    # Conflicting option OHLC must fail closed and preserve original option row.
+    bad_opt_row = _rolling_payload("CE", [ts0])["data"]["ce"]
+    bad_opt_row["high"] = [199.0]
+    bad_opt_item = opt_item | {"params": opt_item["params"] | {"req": 3}, "row": bad_opt_row}
+    with pytest.raises(OHLCConflictError, match="Conflicting OHLC duplicate"):
+        store_raw_duckdb(db_path, [bad_opt_item])
+
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute("SELECT high FROM opt_rolling_1m WHERE ts = ?", [ts0]).fetchone() == (125.0,)
+        assert con.execute("SELECT COUNT(*) FROM download_log").fetchone()[0] == 2
+
+
+def test_download_history_fails_closed_on_conflicting_ohlc_overlap_without_retry(tmp_path: Path) -> None:
+    from prism.data.downloader import download_history
+
+    db_path = tmp_path / "overlap.duckdb"
+    ts0, ts1 = 1774410300, 1774410360
+    seed_spot = {
+        "case": {"route": "intraday", "day": "2026-03-25", "end": "2026-03-26", "underlying": "NIFTY"},
+        "endpoint": "https://api.dhan.co/v2/charts/intraday",
+        "params": {"securityId": "13", "fromDate": "2026-03-25", "toDate": "2026-03-26"},
+        "row": _intraday_payload([ts0]),
+    }
+    store_raw_duckdb(db_path, [seed_spot])
+
+    calls = []
+
+    def conflicting_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        payload = _intraday_payload([ts0, ts1])
+        payload["open"] = [24111.0, 24000.0]
+        return httpx.Response(200, json=payload)
+
+    res = download_history(
+        _creds(),
+        db_path,
+        "2026-03-25",
+        "2026-03-26",
+        strike_band=0,
+        transport=_mock_transport(conflicting_handler),
+        check_market_hours=False,
+        max_retries=2,
+        min_spacing_s=0.0,
+        pause_fn=lambda _: None,
+    )
+    assert res["status"] == "INCOMPLETE"
+    assert res["retries_used"] == 0
+    assert len(calls) == 1
+    assert "Conflicting OHLC duplicate" in (res["stopped_reason"] or "")
+
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute("SELECT ts, open FROM index_1m ORDER BY ts").fetchall() == [(ts0, 24000.0)]
+        assert con.execute("SELECT COUNT(*) FROM download_log").fetchone()[0] == 1
+        assert con.execute("SELECT status FROM download_windows").fetchone() == ("INCOMPLETE",)
+
+    # Identical overlapping OHLC succeeds and appends only the new timestamp without duplicating ts0.
+    def matching_handler(request: httpx.Request) -> httpx.Response:
+        if "intraday" in str(request.url):
+            return httpx.Response(200, json=_intraday_payload([ts0, ts1]))
+        body = json.loads(request.content)
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [ts0]))
+
+    res_ok = download_history(
+        _creds(),
+        db_path,
+        "2026-03-25",
+        "2026-03-26",
+        strike_band=0,
+        transport=_mock_transport(matching_handler),
+        check_market_hours=False,
+        max_retries=0,
+        min_spacing_s=0.0,
+        pause_fn=lambda _: None,
+    )
+    assert res_ok["status"] == "COMPLETE"
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute("SELECT ts, open FROM index_1m ORDER BY ts").fetchall() == [
+            (ts0, 24000.0),
+            (ts1, 24000.0),
+        ]

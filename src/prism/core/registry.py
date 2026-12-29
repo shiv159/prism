@@ -76,7 +76,7 @@ class _RuleSpec:
     allowed_params: frozenset[str]
     validate_params: Callable[[dict[str, Any]], dict[str, Any]]
     requirements: Callable[[dict[str, Any]], DataRequirements]
-    evaluate: Callable[["StrategyDefinition", StrategyContext, dict[str, Any]], EvaluationResult]
+    evaluate: Callable[["StrategyDefinition", StrategyContext, dict[str, Any], range | None], EvaluationResult]
 
 
 def _check_positive_int(params: dict[str, Any], key: str, default: int) -> int:
@@ -126,7 +126,7 @@ def _validate_prev_day_params(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _eval_orb_ctx(
-    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any]
+    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any], session_grid: range | None
 ) -> EvaluationResult:
     if ctx.session_spot.empty:
         return EvaluationResult(signals=(), ready=False, reason="warming_up")
@@ -141,6 +141,7 @@ def _eval_orb_ctx(
         rr=float(params["rr"]),
         exit_at=defn.exit_at,
         square_off_cutoff=defn.square_off_cutoff,
+        session_grid=session_grid,
         latch=None,
         step=ctx.strike_step,
         strike_offset=defn.strike_offset,
@@ -150,7 +151,7 @@ def _eval_orb_ctx(
 
 
 def _eval_ema_ctx(
-    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any]
+    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any], session_grid: range | None
 ) -> EvaluationResult:
     slow = int(params["slow"])
     if len(ctx.session_spot) <= slow:
@@ -163,6 +164,7 @@ def _eval_ema_ctx(
         stop_pct=float(params["stop_pct"]),
         exit_at=defn.exit_at,
         square_off_cutoff=defn.square_off_cutoff,
+        session_grid=session_grid,
         step=ctx.strike_step,
         strike_offset=defn.strike_offset,
         side_filter=defn.side_filter,
@@ -171,13 +173,14 @@ def _eval_ema_ctx(
 
 
 def _eval_prev_day_ctx(
-    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any]
+    defn: "StrategyDefinition", ctx: StrategyContext, params: dict[str, Any], session_grid: range | None
 ) -> EvaluationResult:
     return evaluate_previous_day_breakout(
         ctx,
         rr=float(params["rr"]),
         exit_at=defn.exit_at,
         square_off_cutoff=defn.square_off_cutoff,
+        session_grid=session_grid,
         side_filter=defn.side_filter,
         strike_offset=defn.strike_offset,
     )
@@ -405,7 +408,8 @@ class ResolvedRule:
     definition: StrategyDefinition
     requirements: DataRequirements
     parameters: dict[str, Any]
-    _evaluator: Callable[[StrategyDefinition, StrategyContext, dict[str, Any]], EvaluationResult]
+    _evaluator: Callable[[StrategyDefinition, StrategyContext, dict[str, Any], range | None], EvaluationResult]
+    session_grid: range | None = None
 
     @property
     def id(self) -> str:
@@ -416,7 +420,7 @@ class ResolvedRule:
         return self.definition.kind
 
     def evaluate_context(self, context: StrategyContext) -> EvaluationResult:
-        return self._evaluator(self.definition, context, self.parameters)
+        return self._evaluator(self.definition, context, self.parameters, self.session_grid)
 
 
 @dataclass(frozen=True)
@@ -519,7 +523,7 @@ class BoundStrategy:
         return evaluate_definition(self.resolved.definition, session_spot)
 
 
-def resolve_rule(defn: StrategyDefinition) -> ResolvedRule:
+def resolve_rule(defn: StrategyDefinition, *, session_grid: range | None = None) -> ResolvedRule:
     """Validate and bind a StrategyDefinition to its single registered rule callable."""
     kind = str(defn.kind).strip().lower()
     spec = _RULE_REGISTRY.get(kind)
@@ -542,13 +546,14 @@ def resolve_rule(defn: StrategyDefinition) -> ResolvedRule:
         raise ValueError(f"Phase 1 requires lots={PHASE1_LOTS} and positive lot_size (id={defn.id!r})")
     if defn.side_filter not in ("BOTH", "CE", "PE"):
         raise ValueError(f"Invalid side_filter {defn.side_filter!r} (id={defn.id!r})")
-    validate_cutoffs(defn.exit_at, defn.square_off_cutoff, entry_until=defn.entry_until)
+    validate_cutoffs(defn.exit_at, defn.square_off_cutoff, entry_until=defn.entry_until, session_grid=session_grid)
     reqs = replace(spec.requirements(validated), signal_symbol=defn.underlying)
     return ResolvedRule(
         definition=defn,
         requirements=reqs,
         parameters=validated,
         _evaluator=spec.evaluate,
+        session_grid=session_grid,
     )
 
 
@@ -564,9 +569,10 @@ def build_strategy_instance(
     brokerage: float = 20.0,
     *,
     config_fingerprint: str = "",
+    session_grid: range | None = None,
 ) -> BoundStrategy:
     """Instantiate a BoundStrategy for any registered rule without rule-kind branches."""
-    resolved = resolve_rule(defn)
+    resolved = resolve_rule(defn, session_grid=session_grid)
     return BoundStrategy(
         resolved=resolved,
         expiry=str(expiry),

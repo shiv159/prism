@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import time as time_mod
@@ -374,6 +375,32 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
     )
 
 
+class OHLCConflictError(ValueError):
+    """Raised when incoming bars conflict with existing OHLC values for the same key."""
+
+
+def _ohlc_equal(left: tuple[float, float, float, float], right: tuple[float, float, float, float]) -> bool:
+    return all(math.isclose(a, b, rel_tol=0.0, abs_tol=1e-9) for a, b in zip(left, right, strict=True))
+
+
+def _check_ohlc_conflicts(
+    key_desc: str,
+    incoming: list[tuple[int, tuple[float, float, float, float]]],
+    existing: dict[int, tuple[float, float, float, float]],
+) -> None:
+    seen: dict[int, tuple[float, float, float, float]] = {}
+    for ts, ohlc in incoming:
+        if ts in seen and not _ohlc_equal(seen[ts], ohlc):
+            raise OHLCConflictError(
+                f"Conflicting OHLC duplicate for {key_desc} ts={ts}: batch={seen[ts]}, incoming={ohlc}"
+            )
+        seen[ts] = ohlc
+        if ts in existing and not _ohlc_equal(existing[ts], ohlc):
+            raise OHLCConflictError(
+                f"Conflicting OHLC duplicate for {key_desc} ts={ts}: existing={existing[ts]}, incoming={ohlc}"
+            )
+
+
 def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None:
     now_epoch = int(datetime.now(timezone.utc).timestamp())
     for item in results:
@@ -399,14 +426,32 @@ def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None
                 )
                 for i, ts in enumerate(times)
             ]
-            con.executemany(
-                """
-                INSERT OR IGNORE INTO index_1m
-                (underlying, ts, open, high, low, close, volume, open_interest)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                records,
-            )
+            if records:
+                min_ts = min(r[1] for r in records)
+                max_ts = max(r[1] for r in records)
+                existing = {
+                    int(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+                    for r in con.execute(
+                        """
+                        SELECT ts, open, high, low, close FROM index_1m
+                        WHERE underlying = ? AND ts BETWEEN ? AND ?
+                        """,
+                        [case["underlying"], min_ts, max_ts],
+                    ).fetchall()
+                }
+                _check_ohlc_conflicts(
+                    f"index_1m {case['underlying']}",
+                    [(r[1], (r[2], r[3], r[4], r[5])) for r in records],
+                    existing,
+                )
+                con.executemany(
+                    """
+                    INSERT OR IGNORE INTO index_1m
+                    (underlying, ts, open, high, low, close, volume, open_interest)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    records,
+                )
         elif case["route"] == "rollingoption":
             records = [
                 (
@@ -428,15 +473,34 @@ def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None
                 )
                 for i, ts in enumerate(times)
             ]
-            con.executemany(
-                """
-                INSERT OR IGNORE INTO opt_rolling_1m
-                (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
-                 open, high, low, close, volume, strike, spot, iv, oi)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                records,
-            )
+            if records:
+                min_ts = min(r[5] for r in records)
+                max_ts = max(r[5] for r in records)
+                existing = {
+                    int(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+                    for r in con.execute(
+                        """
+                        SELECT ts, open, high, low, close FROM opt_rolling_1m
+                        WHERE underlying = ? AND expiry_flag = ? AND expiry_code = ?
+                          AND rel_strike = ? AND opt_type = ? AND ts BETWEEN ? AND ?
+                        """,
+                        [case["underlying"], case["expiry"], int(case["code"]), int(case["offset"]), case["side"], min_ts, max_ts],
+                    ).fetchall()
+                }
+                _check_ohlc_conflicts(
+                    f"opt_rolling_1m {case['underlying']} {case['expiry']}#{case['code']} {case['offset']} {case['side']}",
+                    [(r[5], (r[6], r[7], r[8], r[9])) for r in records],
+                    existing,
+                )
+                con.executemany(
+                    """
+                    INSERT OR IGNORE INTO opt_rolling_1m
+                    (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
+                     open, high, low, close, volume, strike, spot, iv, oi)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    records,
+                )
         else:
             raise ValueError(f"Unsupported route for DuckDB storage: {case['route']}")
 
@@ -458,7 +522,13 @@ def store_raw_duckdb(db_path: Path | str, results: list[dict]) -> None:
     with FileLock(lock_path):
         with duckdb.connect(str(target)) as con:
             _ensure_tables(con)
-            _insert_results(con, results)
+            con.begin()
+            try:
+                _insert_results(con, results)
+            except Exception:
+                con.rollback()
+                raise
+            con.commit()
             con.execute("CHECKPOINT")
 
 
@@ -526,6 +596,108 @@ def _window_cases(
                         )
         day += timedelta(days=1)
     return cases
+
+
+def preview_history(db_path, start, end, band):
+    """Count logical requests, excluding requests covered by saved checkpoints."""
+    windows = plan_download_windows(start, end)
+    plan = [(first, last, _window_cases(first, last, underlying="NIFTY", strike_band=band))
+            for first, last in windows]
+    planned = sum(len(cases) for _, _, cases in plan)
+    cached = set()
+    completed = set()
+    cache_checked = True
+    if Path(db_path).is_file():
+        try:
+            with duckdb.connect(str(db_path), read_only=True) as db:
+                tables = {row[0] for row in db.execute("SHOW TABLES").fetchall()}
+                if "download_log" in tables:
+                    cached = set(db.execute(
+                        "SELECT endpoint, params_hash FROM download_log WHERE rows>0"
+                    ).fetchall())
+                if "download_windows" in tables:
+                    completed = set(db.execute(
+                        "SELECT window_start, window_end FROM download_windows "
+                        "WHERE underlying='NIFTY' AND strike_band=? AND status='COMPLETE'", [band]
+                    ).fetchall())
+        except duckdb.IOException:
+            # The running downloader can hold the database's writer lock.
+            cache_checked = False
+    pending = 0
+    for first, last, cases in plan:
+        if (first, last) not in completed:
+            for case in cases:
+                endpoint, params = dhan_manifest.request(case)
+                pending += (endpoint, _params_hash(endpoint, params)) not in cached
+    return {"windows": len(windows), "planned_requests": planned, "pending_requests": pending,
+            "max_option_requests": planned - len(windows), "cache_checked": cache_checked}
+
+
+def downloaded_coverage(db_path, start, end, band, *, research=None):
+    """Count observed minute openings for requested series, independently of HTTP success."""
+    import os
+    from prism.core.reference import calendar
+
+    first = date.fromisoformat(start)
+    last = date.fromisoformat(end)
+    if research is None:
+        research = os.getenv("PRISM_RESEARCH_EXCLUDE_SPECIAL") == "1"
+    if research:
+        from prism.data.contract_planner import expected_sessions
+
+        expected = expected_sessions(first, last, research=True)
+        sessions = [(day, grid.start, grid.stop) for day, grid in expected.items()]
+        grids = dict.fromkeys(("NSE", "NFO"), sessions)
+    else:
+        cal = calendar.default_calendar()
+        grids = {"NSE": [], "NFO": []}
+        day = first
+        while day <= last:
+            for exchange, sessions in grids.items():
+                hours = cal.session(exchange, day)
+                if hours:
+                    sessions.append((str(day), hours[0] // 10**9, hours[1] // 10**9))
+            day += timedelta(days=1)
+
+    total = missing = 0
+    examples = []
+    with duckdb.connect(str(db_path), read_only=True) as db:
+        tables = {row[0] for row in db.execute("SHOW TABLES").fetchall()}
+        for exchange, sessions in grids.items():
+            if not sessions:
+                continue
+            option = exchange == "NFO"
+            table = "opt_rolling_1m" if option else "index_1m"
+            counts = {}
+            if table in tables:
+                columns = ", expiry_flag, rel_strike, opt_type" if option else ""
+                flags = "AND expiry_code=1 AND abs(rel_strike)<=?" if option else ""
+                values = ", ".join("(?, ?, ?)" for _ in sessions)
+                args = [value for row in sessions for value in row]
+                if option:
+                    args.append(band)
+                counts = {
+                    tuple(row[:-1]): row[-1] for row in db.execute(
+                        f"""WITH sessions(day, first_ts, stop_ts) AS (VALUES {values})
+                        SELECT day {columns}, count(*) FROM {table} JOIN sessions
+                        ON ts>=first_ts AND ts<stop_ts AND (ts-first_ts)%60=0
+                        WHERE underlying='NIFTY' AND {"volume>0" if option else "volume>=0"}
+                        {flags} GROUP BY ALL""", args
+                    ).fetchall()
+                }
+            series = [(flag, rel, side) for flag in ("WEEK", "MONTH")
+                      for rel in range(-band, band + 1) for side in ("CE", "PE")] if option else [()]
+            for day, first, last in sessions:
+                expected = (last - first) // 60
+                for key in series:
+                    count = counts.get((day, *key), 0)
+                    total += 1
+                    if count < expected:
+                        missing += 1
+                        if len(examples) < 12:
+                            examples.append({"day": day, "series": list(key) if key else ["spot"],
+                                             "observed_minutes": count, "missing_minutes": expected - count})
+    return {"series_checked": total, "series_with_minute_gaps": missing, "examples": examples}
 
 
 def download_history(
@@ -648,10 +820,20 @@ def download_history(
                         except (ValueError, KeyError, TypeError, AttributeError) as exc:
                             stopped_reason = f"schema mismatch: {type(exc).__name__}"
                             break
-                        _insert_results(
-                            con,
-                            [{"case": case, "endpoint": endpoint, "params": body, "params_hash": req_hash, "row": row}],
-                        )
+                        con.begin()
+                        try:
+                            _insert_results(
+                                con,
+                                [{"case": case, "endpoint": endpoint, "params": body, "params_hash": req_hash, "row": row}],
+                            )
+                        except OHLCConflictError as exc:
+                            con.rollback()
+                            stopped_reason = str(exc)
+                            break
+                        except Exception:
+                            con.rollback()
+                            raise
+                        con.commit()
                         requests_ok += 1
                         succeeded = True
                         stopped_reason = None

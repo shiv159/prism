@@ -24,10 +24,11 @@ def evaluate_ema_crossover(
     square_off_cutoff: str = "15:10",
     step: int = 50,
     strike_offset: int = 0,
+    session_grid: range | None = None,
     side_filter: Literal["BOTH", "CE", "PE"] = "BOTH",
 ) -> list[SpotSignal]:
     """Evaluate causal single-session EMA fast/slow crossover signals on Spot closes."""
-    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff)
+    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff, session_grid=session_grid)
     if fast < 1 or slow <= fast or rr <= 0 or stop_pct <= 0:
         raise ValueError("Require 1 <= fast < slow, rr > 0, and stop_pct > 0.")
     if bars_1m.empty or len(bars_1m) <= slow:

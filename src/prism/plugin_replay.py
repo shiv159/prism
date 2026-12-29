@@ -12,8 +12,9 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+from .backtest.fills import option_fill_price
 from .core.decisions import IST, ts_to_ist_time
-from .core.reference import costs, option_round_trip_cost_breakdown
+from .core.reference import costs, option_entry_cost, option_round_trip_cost_breakdown
 from .core.strike import resolve_option_strike
 from .data.contract_planner import (
     _sha256_file,
@@ -39,12 +40,24 @@ def _sessions(path):
     terms = load_contract_terms(files["contract_terms"])
     start = date.fromisoformat(prep["start_date"])
     end = date.fromisoformat(prep["end_date"])
+    from prism.core.research_calendar import special_policy
+
+    if prep.get("special_sessions", {}) != special_policy():
+        raise ValueError("Prepared research session policy changed")
     grids = expected_sessions(start, end)
     if not grids or list(grids) != prep["expected_sessions"]:
         raise ValueError("Invalid prepared session calendar")
     contracts = session_contracts(registry, terms, grids)
 
     with duckdb.connect(str(files["database"]), read_only=True) as db:
+        columns = ("oi", "iv")
+        extra_sql = ""
+        if prep.get("research_selector", {}).get("kind") == "recorded_delta":
+            available = {row[0] for row in db.execute("DESCRIBE opt_rolling_1m").fetchall()}
+            if not {"delta", "delta_ts"} <= available:
+                raise ValueError("Recorded delta and observation time are unavailable in this dataset")
+            columns += ("delta", "delta_ts")
+            extra_sql = ", delta, delta_ts"
         for day, grid in grids.items():
             spot = db.execute(
                 "SELECT ts, open, high, low, close, volume FROM index_1m "
@@ -62,7 +75,7 @@ def _sessions(path):
             expiry, step, flag = contracts[day]
             raw = db.execute(
                 "SELECT underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts, "
-                "strike, spot, open, high, low, close, volume, iv, oi FROM opt_rolling_1m "
+                f"strike, spot, open, high, low, close, volume, iv, oi{extra_sql} FROM opt_rolling_1m "
                 "WHERE underlying='NIFTY' AND expiry_code=1 AND expiry_flag=? "
                 "AND ts>=? AND ts<? ORDER BY ts",
                 [flag, grid.start, grid.stop],
@@ -72,7 +85,7 @@ def _sessions(path):
                 spot,
                 expiry_registry=registry,
                 contract_terms=terms,
-                extra_columns=("oi", "iv"),
+                extra_columns=columns,
             )
             bars = (
                 spot[["open", "high", "low", "close", "volume"]]
@@ -312,6 +325,7 @@ class _Position:
     tick: float
     last: float
     peak: float
+    entry_fee: float = 0.0
 
     def floor(self, rms):
         unit = self.entry / 100
@@ -382,6 +396,7 @@ class _Position:
 
 def _simulate(source, rms, data, high_first, approximation, cash):
     prep, day, expiry, step, bars, options, count = data
+    rms = rms | prep.get("special_sessions", {}).get(day, {})
     client = _Client(approximation)
     client.cash = cash
     client.session(expiry, step, options)
@@ -412,14 +427,15 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                 )
             if pending:
                 tick = float(b.tick_size)
-                entry = round(float(b.open) + slip * tick, 8)
+                entry = option_fill_price(b.open, tick, slip, buy=True)
                 qty = int(b.lot_size) * rms["lots"]
-                if entry * qty > client.cash:
+                entry_fee = option_entry_cost(entry, qty, trade_date=day, brokerage=brokerage)
+                if round(entry * qty + entry_fee, 2) > round(client.cash, 2):
                     raise ValueError(
                         f"Insufficient capital for {client.symbol(key)} at {day} {clock}"
                     )
-                client.cash -= entry * qty
-                client.pos = p = _Position(key, ts, entry, qty, tick, entry, entry)
+                client.cash -= entry * qty + entry_fee
+                client.pos = p = _Position(key, ts, entry, qty, tick, entry, entry, entry_fee)
                 pending = None
                 client.runs.append(
                     dict(
@@ -434,13 +450,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
             fill = p.evaluate(b, rms, high_first, clock >= rms["exit_at"])
             if fill:
                 price, reason = fill
-                exit_price = round(
-                    max(
-                        p.tick,
-                        math.floor(price / p.tick + 1e-9) * p.tick - slip * p.tick,
-                    ),
-                    8,
-                )
+                exit_price = option_fill_price(price, p.tick, slip, buy=False)
                 fees = option_round_trip_cost_breakdown(
                     p.entry, exit_price, p.qty, trade_date=day, brokerage=brokerage
                 )
@@ -463,7 +473,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                         reason=reason,
                     )
                 )
-                client.cash += p.entry * p.qty + net
+                client.cash += p.entry * p.qty + p.entry_fee + net
                 loss += max(0, -gross) + reserve
                 client.runs[-1].update(
                     stopped_at=pd.Timestamp(ts + 60, unit="s", tz=IST).isoformat(),
@@ -486,14 +496,20 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                 and len(client.runs) < rms["max_trades_per_day"]
                 and loss + reserve + rms["overall_stop_loss"] <= rms["max_daily_loss"]
             ):
-                pending = resolve_option_strike(client.close, step, side, offset), side
+                if selector := prep.get("research_selector"):
+                    from prism.backtest.selection import research_strike
+
+                    pending = research_strike(selector, client.chain.get(ts, {}), ts,
+                                              client.close, client.atm, step, side, expiry)
+                else:
+                    pending = resolve_option_strike(client.close, step, side, offset), side
     if client.pos or pending:
         raise ValueError(f"Unresolved exposure {day}")
     tape = dict(bars=bars.to_dict("records"), steps=steps)
     return decisions, trades, tape, round(client.cash, 2)
 
 
-def replay(source: str, prepared: Path, rms: dict, *, approximation=False):
+def replay(source: str, prepared: Path, rms: dict, *, approximation=False, tape_sink=None):
     decisions, trades, tape, other = [], [], [], []
     changed_signals = []
     cash = alt_cash = None
@@ -515,7 +531,10 @@ def replay(source: str, prepared: Path, rms: dict, *, approximation=False):
         )
         decisions.extend(signals)
         trades.extend(fills)
-        tape.append(session)
+        if tape_sink is None:
+            tape.append(session)
+        else:
+            tape_sink(session)
         other.extend(alt)
     net = round(sum(t["net_pnl"] for t in trades), 2)
     entries = {t["entry_ts"]: t for t in trades}

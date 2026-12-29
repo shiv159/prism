@@ -107,6 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--start", required=True, help="Inclusive IST start date (YYYY-MM-DD).")
     p_prep.add_argument("--end", required=True, help="Inclusive IST end date (YYYY-MM-DD).")
     p_prep.add_argument("--config", default="config/strategies.yaml")
+    p_prep.add_argument("--plugin-evidence", action="store_true",
+                        help="Prepare session and contract evidence for a Python plugin")
     p_prep.add_argument("--expiry-registry", default=None)
     p_prep.add_argument("--contract-terms", default=None)
     p_prep.add_argument("--out", required=True, help="Fresh output directory (must not exist).")
@@ -194,6 +196,9 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         print(f"Prepared manifest not found: {manifest_path}", file=sys.stderr)
         return 2
     prep = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if prep.get("plugin_evidence"):
+        print("Use --strategy with a Python plugin evidence manifest.", file=sys.stderr)
+        return 2
 
     # Verify input integrity before running.
     cfg_path = Path(prep["config_path"]) if prep.get("config_path") else Path(args.config)
@@ -251,6 +256,10 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         return 2
     start_dt = date.fromisoformat(prep["start_date"])
     end_dt = date.fromisoformat(prep["end_date"])
+    from prism.core.research_calendar import special_policy
+
+    if prep.get("special_sessions", {}) != special_policy():
+        raise ValueError("Prepared research session policy changed")
     grids = expected_sessions(start_dt, end_dt)
     if (not grids or list(grids) != prep.get("expected_sessions")
             or args.expected_sessions not in (None, len(grids))):
@@ -350,6 +359,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     initial_peak=running_peak[d.id],
                     prior_spot_history=prior_spot_tail[d.id],
                     session_terms=dated if evidence_ok else None,
+                    session_grids=grids,
                     exit_mode=args.exit_mode,
                 )
                 parts_by_id[d.id].append(part)
@@ -402,6 +412,8 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
         "run_id": out_dir.name,
         "prepared_manifest_path": str(manifest_path),
         "prepared_status": prep.get("status"),
+        **({"special_sessions": prep["special_sessions"]} if prep.get("special_sessions") else {}),
+        **({"excluded_sessions": prep["excluded_sessions"]} if prep.get("excluded_sessions") else {}),
         "evidence_complete": complete,
         "offline_only": True,
         "execution": effective_execution,
@@ -775,6 +787,7 @@ def _cmd_data_prepare(args: argparse.Namespace) -> int:
             out_dir=args.out,
             expiry_registry_path=args.expiry_registry,
             contract_terms_path=args.contract_terms,
+            plugin_evidence=args.plugin_evidence,
         )
     except (FileExistsError, FileNotFoundError, ValueError) as exc:
         print(f"data prepare failed: {exc}", file=sys.stderr)

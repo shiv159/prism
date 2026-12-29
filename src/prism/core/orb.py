@@ -29,10 +29,11 @@ def evaluate_orb(
     latch: str | None = None,
     step: int = 50,
     strike_offset: int = 0,
+    session_grid: range | None = None,
     side_filter: Literal["BOTH", "CE", "PE"] = "BOTH",
 ) -> list[SpotSignal]:
     """Evaluate causal Spot Opening Range Breakout signals on UTC-epoch 1m bars."""
-    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff)
+    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff, session_grid=session_grid)
     if range_minutes < 1 or rr <= 0:
         raise ValueError("range_minutes must be >= 1 and rr must be > 0")
     if bars_1m.empty or len(bars_1m) <= range_minutes:

@@ -1,0 +1,30 @@
+# Prism Research dashboard
+
+The research launcher serves the Vite dashboard and local API on [127.0.0.1:18765](http://127.0.0.1:18765). From the research worktree, run:
+
+```powershell
+./scripts/start-research.ps1
+```
+
+Set `PRISM_RESEARCH_DIR` before launch to use a different new data folder. The default is `C:\trading\prism-research`. The launcher keeps its Python environment, downloads, snapshots, job records, backtests and releases there. The existing cache is opened read-only when you select **Import existing local cache**. To import another local source, set `PRISM_IMPORT_DB`, `PRISM_RESEARCH_EXPIRY_CSV` and `PRISM_RESEARCH_TERMS_CSV` before launching.
+
+## Try the March pilot
+
+1. Open **Data Manager** and import the cache. Wait for the snapshot job to complete.
+2. In **Backtest Studio**, choose the snapshot and select March 2, 2026 for both dates. Run `ema_nifty_1m` or `ema_cross`.
+3. Open **Results & Export** to inspect the run evidence and click a trade to see the spot and option candles.
+4. For an eligible run, select **Prepare Analyzer export**. Download the Python file and upload it manually in OpenAlgo. The dashboard uses Prism's existing Analyzer defaults and validates the script checksum. Existing terminal export options remain available.
+
+The original March snapshot lacks two dated contract terms. A separate snapshot contains them and is labeled **Repaired snapshot** in Data Manager when its repair receipt is present. March 27 still has four missing opening minutes in 13 saved rolling option series. The verified March YAML candidate windows begin later where those series are used. Keep the raw gaps visible even when candidate windows and replay pass.
+
+## Research settings
+
+- A snapshot records checksummed monthly Parquet files and dated evidence. Import again after updating a source to create a new version. Runs retain their input snapshot ID and exact strategy settings. Imported months and row counts describe what was copied. Candidate coverage reports the required YAML strategy windows, while Python checks its required option candles during replay. The replay status records whether it ran to completion.
+- For Python strategies, declare tunable values in a literal `PARAMS` dictionary. The experiment stores a separate strategy copy for each setting. Try `ema_tunable` by entering `5,9` in **Fast values** and `15,21` in **Slow values** in the parameter grid.
+- Open **Experiments** to set the metric weights and minimum requirements. Walk-forward uses 60 full months. It tests eight consecutive quarters after the initial two-year training window. The final year stays sealed unless selected explicitly and every forward fold completes with an eligible training variant. Experiment drawdown uses closed-trade equity for both engines. Monthly consistency includes expected trading months with no closed trades. The YAML run report still provides its separate mark-to-market risk metrics.
+- Python research can select a strike by target premium, calculated delta or recorded delta. The recorded source requires `delta` and `delta_ts` columns in the imported option table. Use signed spot delta and UTC observation epoch seconds. Calculated delta uses Black–Scholes with zero yield, a configurable annual rate and IV in percentage points. Invalid inputs fail the run. Selection requires all observed, verified strikes in the chosen band. Dynamic selectors have no Analyzer export.
+- The research calendar lists excluded sessions. To opt in, open Special sessions and enter each date with entry, exit and square-off cutoffs. Prism checks each date against the exchange calendar. Missing regular sessions remain data gaps.
+
+Download preview counts calendar-eligible requests and consults available request checkpoints. Download coverage reports sparse series separately from successful requests. Restarting a job resumes missing requests at batch checkpoints. A cached response with gaps remains in the coverage report until independent minute-level evidence supports a repair.
+
+The five-year pipeline requires licensed matching market history and independent dated evidence. Real five-year scale measurements and external-provider verification are still pending.

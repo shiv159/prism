@@ -114,6 +114,10 @@ def build_single_file(
     if out.exists():
         raise FileExistsError(out)
     run = json.loads((run_dir / "manifest.json").read_bytes())
+    if run.get("special_sessions"):
+        raise ValueError("Custom historical session cutoffs are research only")
+    if run.get("evidence_complete") is False or run.get("evidence_verified") is False:
+        raise ValueError("Cannot export run with incomplete evidence")
     if (
         run.get("schema_version") != 3
         or run.get("live_enabled") is not False

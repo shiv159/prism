@@ -22,6 +22,7 @@ from typing import Literal, Protocol
 import pandas as pd
 
 from prism.core.context import build_session_context, compute_decision_id
+from prism.backtest.fills import option_fill_price
 from prism.core.reference import (
     compare_contract_note_grouping,
     option_entry_cost,
@@ -296,6 +297,7 @@ def run_portfolio_backtest(
     initial_peak: float | None = None,
     prior_spot_history: pd.DataFrame | None = None,
     session_terms: dict[str, tuple[str, int]] | None = None,
+    session_grids: dict[str, range] | None = None,
     exit_mode: Literal["premium", "spot", "dual"] = "premium",
     fill_priority: Literal["stop_first", "target_first"] = "stop_first",
 ) -> PortfolioSummary:
@@ -382,15 +384,21 @@ def run_portfolio_backtest(
     gaps = 0
     base_strategies = strategies
     for day_iso, day_df in sessions:
+        session_grid = None
         if session_terms is not None:
             from dataclasses import replace
             from prism.core.registry import build_strategy_instance
 
+            from prism.core.research_calendar import session_overrides
+
             expiry, step = session_terms[day_iso]
+            overrides = session_overrides(day_iso) if session_grids is not None else {}
+            if overrides:
+                session_grid = session_grids[day_iso]
             strategies = [
-                build_strategy_instance(replace(s.resolved.definition, strike_step=step),
+                build_strategy_instance(replace(s.resolved.definition, strike_step=step, **overrides),
                                         expiry, s.brokerage_per_order,
-                                        config_fingerprint=s.config_fingerprint)
+                                        config_fingerprint=s.config_fingerprint, session_grid=session_grid)
                 for s in base_strategies
             ]
         gaps_before, misses_before = gaps, missed_entries
@@ -441,15 +449,25 @@ def run_portfolio_backtest(
             candidates_count += len(sigs)
             sig_maps[s.name] = {sig.ts: sig for sig in sigs}
 
-        exit_times = {s.name: validate_cutoffs(s.exit_at, s.square_off_cutoff)[0] for s in strategies}
-        entry_untils = {s.name: _strategy_entry_until(s) for s in strategies}
+        cutoffs = {
+            s.name: validate_cutoffs(s.exit_at, s.square_off_cutoff, session_grid=session_grid)
+            for s in strategies
+        }
+        exit_times = {name: times[0] for name, times in cutoffs.items()}
+        entry_untils = {
+            s.name: (parse_hhmm(s.entry_until, "entry_until") if session_grid is not None
+                     else _strategy_entry_until(s))
+            for s in strategies
+        }
         pending_entry: dict[str, dict | None] = {s.name: None for s in strategies}
 
         for _, srow in session_spot.iterrows():
             ts = int(srow["ts"])
 
             # Cash available BEFORE bar `ts` executes; bar `ts` exits cannot fund bar `ts` entries.
-            opening_cash_for_entries = free_cash
+            opening_cash_for_entries = free_cash - sum(
+                pos["accrued_entry_fee"] for pos in open_pos.values() if pos is not None
+            )
 
             # 1. Fill queued entries (decision_ts < ts) at bar `ts` OPEN against pre-bar-`t` cash.
             for s in strategies:
@@ -561,14 +579,14 @@ def run_portfolio_backtest(
                     locked = None
                 qty = int(s.lots) * (locked.lot_size if locked is not None else dated_lot)
                 raw_open = float(obar["open"])
-                fill_open = raw_open + float(slippage_ticks) * dated_tick
+                fill_open = option_fill_price(raw_open, dated_tick, slippage_ticks, buy=True)
                 req_premium = fill_open * qty
                 est_entry_fee = option_entry_cost(
                     fill_open, qty, trade_date=day_iso, brokerage=strategy_brokerage(s)
                 )
-                req_total = req_premium + est_entry_fee
+                req_total = round(req_premium + est_entry_fee, 2)
                 dec_id = _strategy_decision_id(s, day_iso, sig.ts, sig.direction)
-                if req_total > opening_cash_for_entries:
+                if req_total > round(opening_cash_for_entries, 2):
                     rej = {
                         "strategy": s.name,
                         "decision_id": dec_id,
@@ -654,7 +672,7 @@ def run_portfolio_backtest(
                 if pos["pending_exit"] is None and ts > int(pos["entry_ts"]) and ts_to_ist_time(ts) >= exit_times[s.name]:
                     pos["pending_exit"] = ExitTrigger(reason="scheduled", signal_bar_ts=ts - MINUTE_SECONDS, earliest_fill_ts=ts)
                 trig: ExitTrigger | None = pos["pending_exit"]
-                if ts_to_ist_time(ts) > validate_cutoffs(s.exit_at, s.square_off_cutoff)[1]:
+                if ts_to_ist_time(ts) > cutoffs[s.name][1]:
                     continue
                 if trig is None or ts < trig.earliest_fill_ts:
                     continue
@@ -674,7 +692,7 @@ def run_portfolio_backtest(
                 assert obar is not None
                 pos_tick = float(pos.get("tick_size", _TICK_SIZE))
                 raw_exit_open = float(obar["open"])
-                exit_price = max(pos_tick, raw_exit_open - float(slippage_ticks) * pos_tick)
+                exit_price = option_fill_price(raw_exit_open, pos_tick, slippage_ticks, buy=False)
                 qty = pos["qty"]
                 cost_info = option_round_trip_cost_breakdown(
                     pos["entry_price"], exit_price, qty, trade_date=day_iso, brokerage=strategy_brokerage(s)
@@ -761,7 +779,7 @@ def run_portfolio_backtest(
                     pos["mark_missing"] = False
                     if (
                         exit_mode in ("premium", "dual")
-                        and ts_to_ist_time(ts) <= validate_cutoffs(s.exit_at, s.square_off_cutoff)[1]
+                        and ts_to_ist_time(ts) <= cutoffs[s.name][1]
                     ):
                         prem_hit = _eval_premium_exit(
                             pos,
@@ -776,7 +794,7 @@ def run_portfolio_backtest(
                                 ambiguity_count += 1
                             pos_tick = float(pos.get("tick_size", _TICK_SIZE))
                             raw_exit = float(raw_fill_dec)
-                            exit_price = max(pos_tick, raw_exit - float(slippage_ticks) * pos_tick)
+                            exit_price = option_fill_price(raw_exit, pos_tick, slippage_ticks, buy=False)
                             qty = pos["qty"]
                             cost_info = option_round_trip_cost_breakdown(
                                 pos["entry_price"],

@@ -446,3 +446,17 @@ def test_multiple_skipped_boundaries_prior_peak_and_target_ordering():
         True,
         False,
     ) == (115.0, "trailing_stop")
+
+
+def test_entry_affordability_includes_estimated_fees(monkeypatch):
+    data = sample()
+    premium = 100.1 * 65
+    monkeypatch.setattr(sim, "_sessions", lambda path: [data])
+    data[0]["capital"] = round(premium + 1, 2)
+    with pytest.raises(ValueError, match="Insufficient capital"):
+        sim.replay(SOURCE, "manifest.json", DEFAULTS)
+
+    fee = sim.option_entry_cost(100.1, 65, trade_date="2026-03-02")
+    data[0]["capital"] = round(premium + fee, 2)
+    result = sim.replay(SOURCE, "manifest.json", DEFAULTS)
+    assert result["trades"][0]["entry_price"] == 100.10

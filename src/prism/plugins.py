@@ -47,6 +47,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def artifact_digest(value):
+    if isinstance(value, Path):
+        with value.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    return digest(value)
+
+
 def encode(value):
     return json.dumps(value, allow_nan=False, sort_keys=True, indent=2).encode()
 
@@ -78,7 +85,10 @@ def publish(folder, files):
         stage = Path(temp) / "result"
         stage.mkdir()
         for name, data in files.items():
-            (stage / name).write_bytes(data)
+            if isinstance(data, Path):
+                data.replace(stage / name)
+            else:
+                (stage / name).write_bytes(data)
         stage.rename(folder)
 
 
@@ -119,13 +129,31 @@ def backtest(args, source, meta):
     if plan.get("status") != "VERIFIED_READY" or not plan.get("evidence_complete"):
         raise ValueError("Use a verified prepared dataset")
     record = fingerprint(source, meta)
-    try:
-        result = replay(
-            source, prepared, meta["rms"], approximation=args.approximate_quotes
-        )
-    except Exception as exc:
-        raise ValueError(f"Could not replay {args.strategy}: {exc}") from exc
-    tape = result.pop("tape")
+    target = Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        tape = Path(temp) / "tape.json"
+        with tape.open("wb") as stream:
+            stream.write(b"[")
+            first = True
+
+            def write_session(session):
+                nonlocal first
+                stream.write(b"\n" if first else b",\n")
+                stream.write(b"\n".join(b"  " + line for line in encode(session).split(b"\n")))
+                first = False
+
+            try:
+                result = replay(source, prepared, meta["rms"], approximation=args.approximate_quotes,
+                                tape_sink=write_session)
+            except Exception as exc:
+                raise ValueError(f"Could not replay {args.strategy}: {exc}") from exc
+            stream.write(b"]" if first else b"\n]")
+        result.pop("tape")
+        return publish_plugin_result(args, result, tape, data, record)
+
+
+def publish_plugin_result(args, result, tape, data, record):
     summary = dict(
         strategy=args.strategy,
         net_pnl=result["net_pnl"],
@@ -137,11 +165,11 @@ def backtest(args, source, meta):
     files = {
         "comparison.json": encode(summary),
         "result.json": encode(result),
-        "tape.json": encode(tape),
+        "tape.json": tape,
         "prepared.json": data,
     }
     record.update(
-        live_enabled=False, artifacts={n: digest(b) for n, b in files.items()}
+        live_enabled=False, artifacts={n: artifact_digest(b) for n, b in files.items()}
     )
     publish(Path(args.out), files | {"plugin.json": encode(record)})
     return summary
@@ -159,8 +187,11 @@ def export(args, source, meta):
     ):
         raise ValueError("Plugin, settings or runtime changed. Repeat the backtest.")
     for name in ("comparison.json", "result.json", "prepared.json", "tape.json"):
-        if digest((run / name).read_bytes()) != record["artifacts"][name]:
+        if artifact_digest(run / name) != record["artifacts"][name]:
             raise ValueError(f"Changed evidence: {name}")
+    prepared = json.loads((run / "prepared.json").read_bytes())
+    if prepared.get("research_selector") or prepared.get("special_sessions"):
+        raise ValueError("Custom selectors and session cutoffs are research only")
     from prism.release_permissions import HOST_VERSIONS, make_permissions
 
     purpose = args.purpose
@@ -187,7 +218,9 @@ def export(args, source, meta):
     )
     from prism.single_file import verify_single_file
 
-    with tempfile.TemporaryDirectory() as tmp:
+    target = Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         staged = Path(tmp) / name
         staged.write_bytes(script)
         _verify_release(sys.executable, staged, run)

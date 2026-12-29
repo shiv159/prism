@@ -371,9 +371,10 @@ def generate_candidate_signals(
     expiry_code: int = 1,
     expiry_registry: Mapping[RegistryKey, ExpiryVerification] | None = None,
     evaluated_signals: list | None = None,
+    session_grid: range | None = None,
 ) -> pd.DataFrame:
     """Evaluate Spot strategies causally and record fixed-strike holding offset ranges."""
-    t_exit, t_cutoff = validate_cutoffs(exit_at, square_off_cutoff)
+    t_exit, t_cutoff = validate_cutoffs(exit_at, square_off_cutoff, session_grid=session_grid)
     t_entry_until = (
         datetime.strptime(entry_until, "%H:%M").time() if entry_until is not None else None
     )
@@ -1570,21 +1571,39 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def expected_sessions(start: date, end: date) -> dict[str, range]:
+def expected_sessions(
+    start: date, end: date, *, excluded: list | None = None, research: bool | None = None,
+) -> dict[str, range]:
     from prism.core.reference import calendar
 
+    import os
+    from prism.core.research_calendar import regular_grid, special_grid, special_policy
+
+    policy = special_policy()
+    skip_special = research if research is not None else os.getenv("PRISM_RESEARCH_EXCLUDE_SPECIAL") == "1"
     cal = calendar.default_calendar()
     result = {}
     day = start
     while day <= end:
-        hours = cal.session("NFO", day)
-        if hours != cal.session("NSE", day):
-            raise ValueError(f"Different NSE/NFO schedules on {day}")
-        if hours:
-            grid = range(hours[0] // 10**9, hours[1] // 10**9, 60)
-            if len(grid) != 375 or _ist_hhmm(grid.start) != "09:15":
-                raise ValueError(f"Unsupported session on {day}")
+        nse = cal.session("NSE", day)
+        nfo = cal.session("NFO", day)
+        grid = regular_grid(day, nse, nfo)
+        problem = None
+        if grid is not None:
             result[day.isoformat()] = grid
+        elif nse != nfo:
+            problem = "Different NSE/NFO schedules"
+        elif nfo:
+            problem = "Nonstandard session hours"
+        if day.isoformat() in policy:
+            if not problem:
+                raise ValueError(f"Special session override requires nonstandard hours on {day}")
+            result[day.isoformat()] = special_grid(cal, day, policy[day.isoformat()])
+        elif problem:
+            if not skip_special:
+                raise ValueError(f"{problem} on {day}")
+            if excluded is not None:
+                excluded.append({"session": day.isoformat(), "reason": problem})
         day += timedelta(days=1)
     return result
 
@@ -1617,6 +1636,7 @@ def prepare_dataset(
     out_dir: Path | str,
     expiry_registry_path: Path | str | None = None,
     contract_terms_path: Path | str | None = None,
+    plugin_evidence: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Read-only `data prepare`: emit manifest, coverage, and missing-window diagnostics.
 
@@ -1648,19 +1668,24 @@ def prepare_dataset(
     from dataclasses import replace
     from prism.core.context import build_session_context
     from prism.core.registry import resolve_rule
+    from prism.core.research_calendar import session_overrides, special_policy
 
-    sessions = expected_sessions(start_dt, end_dt)
+    excluded_sessions = []
+    sessions = expected_sessions(start_dt, end_dt, excluded=excluded_sessions)
     if not sessions:
         raise ValueError('No trading sessions in requested range')
     contracts = session_contracts(reg, terms, sessions)
     issues = {}
     spot_rows = raw_rows = terms_missing_rows = cached = missing = 0
+    raw_gap_series = raw_gap_checked = raw_gap_minutes = 0
+    raw_gap_examples: list[dict[str, Any]] = []
     seen = set()
     cov_summary = {"by_strategy": {}}
     bands = {}
     spot_frames = []
     out.mkdir(parents=True, exist_ok=False)
-    prior_count = max((resolve_rule(d).requirements.prior_trading_sessions for d in cfg.strategies), default=0)
+    definitions = () if plugin_evidence else cfg.strategies
+    prior_count = max((resolve_rule(d).requirements.prior_trading_sessions for d in definitions), default=0)
     warm_start = start_dt
     for _ in range(prior_count):
         before = expected_sessions(warm_start - timedelta(days=30), warm_start - timedelta(days=1))
@@ -1669,13 +1694,19 @@ def prepare_dataset(
         warm_start = date.fromisoformat(max(before))
     all_days = expected_sessions(warm_start, end_dt)
     with duckdb.connect(str(db_path), read_only=True) as con:
-        has_options = "opt_rolling_1m" in {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        has_spot = "index_1m" in tables
+        has_options = "opt_rolling_1m" in tables
         for day, grid in all_days.items():
-            spot = con.execute(
-                "SELECT ts, open, high, low, close, volume FROM index_1m "
-                "WHERE underlying='NIFTY' AND ts>=? AND ts<? ORDER BY ts",
-                [grid.start, grid.stop],
-            ).df()
+            spot = (
+                con.execute(
+                    "SELECT ts, open, high, low, close, volume FROM index_1m "
+                    "WHERE underlying='NIFTY' AND ts>=? AND ts<? ORDER BY ts",
+                    [grid.start, grid.stop],
+                ).df()
+                if has_spot
+                else pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
+            )
             if spot["ts"].tolist() != list(grid):
                 issues.setdefault(day, []).append("missing_or_invalid_spot_grid")
             else:
@@ -1702,12 +1733,17 @@ def prepare_dataset(
                     "AND expiry_flag=? AND expiry_code=1 ORDER BY ts",
                     [grid.start, grid.stop, flag],
                 ).df()
-                raw["opt_type"] = raw["opt_type"].str.upper().replace({"CALL": "CE", "PUT": "PE"})
+                if not raw.empty:
+                    raw["opt_type"] = raw["opt_type"].str.upper().replace({"CALL": "CE", "PUT": "PE"})
             raw_rows += len(raw)
+            if plugin_evidence and raw.empty:
+                issues.setdefault(day, []).append("missing_options")
             parts = []
-            for d in cfg.strategies:
-                effective = replace(d, strike_step=step or d.strike_step)
-                rule = resolve_rule(effective)
+            for d in definitions:
+                overrides = session_overrides(day)
+                session_grid = grid if overrides else None
+                effective = replace(d, strike_step=step or d.strike_step, **overrides)
+                rule = resolve_rule(effective, session_grid=session_grid)
                 signals = []
                 if not spot.empty:
                     ctx = build_session_context(
@@ -1721,16 +1757,33 @@ def prepare_dataset(
                     signals = result.signal_list
                 parts.append(generate_candidate_signals(
                     spot, strategies=[(d.id, d.kind)], step=effective.strike_step,
-                    exit_at=d.exit_at, square_off_cutoff=d.square_off_cutoff,
-                    entry_until=d.entry_until, expiry_registry=reg, expiry_flag=flag,
-                    evaluated_signals=signals,
+                    exit_at=effective.exit_at, square_off_cutoff=effective.square_off_cutoff,
+                    entry_until=effective.entry_until, expiry_registry=reg, expiry_flag=flag,
+                    evaluated_signals=signals, session_grid=session_grid,
                 ))
-            candidates = pd.concat(parts, ignore_index=True)
+            candidates = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
             cache = {}
             if not raw.empty:
-                for (rel, side), group in raw.groupby(["rel_strike", "opt_type"]):
-                    if group.ts.tolist() == list(grid) and _valid_raw_mask(group).all() and group.volume.gt(0).all():
+                for (rel, side), group in raw.groupby(["rel_strike", "opt_type"], sort=True):
+                    raw_gap_checked += 1
+                    valid_mask = _valid_raw_mask(group) & group["volume"].gt(0)
+                    valid_ts = set(group.loc[valid_mask, "ts"].astype(int).tolist())
+                    missing_ts = [t for t in grid if t not in valid_ts]
+                    if not missing_ts and group["ts"].tolist() == list(grid):
                         cache[(day, "NIFTY", flag, 1, int(rel), side)] = "cached"
+                    elif missing_ts:
+                        raw_gap_series += 1
+                        raw_gap_minutes += len(missing_ts)
+                        if len(raw_gap_examples) < 12:
+                            raw_gap_examples.append({
+                                "day": day,
+                                "expiry_flag": flag,
+                                "rel_strike": int(rel),
+                                "opt_type": side,
+                                "observed_minutes": len(grid) - len(missing_ts),
+                                "missing_minutes": len(missing_ts),
+                                "missing_sample": [_ist_hhmm(t) for t in missing_ts[:8]],
+                            })
                 if expiry:
                     view, _ = build_verified_option_view(raw, spot, expiry_registry=reg,
                                                          contract_terms=terms, strict=False)
@@ -1758,6 +1811,8 @@ def prepare_dataset(
     for item in bands.values():
         item["pct"] = round(100 * item["candidates_covered"] / max(1, cov_summary["total_candidates"]), 1)
     cov_summary["strike_band_coverage"] = list(bands.values())
+    if plugin_evidence and not raw_rows:
+        issues.setdefault("options", []).append("missing_options")
     terms_verified = bool(sessions and len(contracts) == len(sessions) and not terms_missing_rows)
     evidence_complete = bool(terms_verified and not issues and
                              cov_summary["ready_for_backtest"] == cov_summary["total_candidates"])
@@ -1777,7 +1832,14 @@ def prepare_dataset(
         "session_issues": issues,
         "expected_sessions": list(sessions),
         "spot_sessions": len(seen),
+        **({"excluded_sessions": excluded_sessions} if excluded_sessions else {}),
         "raw_option_rows": raw_rows,
+        "raw_option_gaps": {
+            "series_checked": raw_gap_checked,
+            "series_with_minute_gaps": raw_gap_series,
+            "total_missing_minutes": raw_gap_minutes,
+            "examples": raw_gap_examples,
+        },
         "missing_slots": missing,
         "cached_slots": cached,
         "estimated_1day_requests": missing,
@@ -1794,6 +1856,7 @@ def prepare_dataset(
     src_meta = source_revision_and_hashes()
     manifest = {
         "schema_version": 1,
+        **({"plugin_evidence": True} if plugin_evidence else {}),
         "status": status,
         "read_only": True,
         "network_calls": 0,
@@ -1801,6 +1864,8 @@ def prepare_dataset(
         "database_sha256": _sha256_file(db_path),
         "start_date": start_dt.isoformat(),
         "warm_start": warm_start.isoformat(),
+        **({"special_sessions": special_policy()} if special_policy() else {}),
+        **({"excluded_sessions": excluded_sessions} if excluded_sessions else {}),
         "expected_sessions": list(sessions),
         "end_date": end_dt.isoformat(),
         "config_path": str(Path(config_path)),

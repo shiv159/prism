@@ -11,3 +11,5 @@ private/
 openalgo.env
 /.vscode
 .worktrees/
+dashboard/node_modules/
+dashboard/dist/

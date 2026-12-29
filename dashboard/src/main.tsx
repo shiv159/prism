@@ -1,0 +1,842 @@
+import {useEffect, useRef, useState} from 'react'
+import type {FormEvent} from 'react'
+import {createRoot} from 'react-dom/client'
+import './style.css'
+
+type Dataset = {id:string,months:string[],terms_id?:string,repaired?:boolean,imported?:Record<string,{month:string,rows:number}[]>}
+type Preview = {planned_requests:number,pending_requests:number,windows:number,cache_checked:boolean}
+type Point = {ts:number,net_pnl:number}
+type RawGapExample = {day:string,expiry_flag?:string,rel_strike?:number,opt_type?:string,series?:(string|number)[],observed_minutes:number,missing_minutes:number,missing_sample?:string[]}
+type RawGaps = {series_checked:number,series_with_minute_gaps:number,total_missing_minutes?:number,examples?:RawGapExample[]}
+type Readiness = {
+  imported:{matching_months:string[]}
+  preparation:string
+  candidate_windows:{status:string,ready:number|null,total:number|null}
+  missing_slots?:number|null
+  raw_option_gaps?:RawGaps|null
+  replay:string
+}
+type RunSettings = {capital:number,slippage_ticks:number}
+type Strategy = {id:string,kind:string,parameters:Record<string,number>}
+type StrikeSelector = {kind:string,target:number,band:number,rate?:number}
+type Cutoffs = {entry_until:string,exit_at:string,square_off_cutoff:string}
+type SpecialSession = Cutoffs & {id:number,date:string}
+const cutoffFields = {entry_until:'Entry cutoff',exit_at:'Exit time',square_off_cutoff:'Square-off cutoff'} as const
+const parameterLabel = (key:string) => key==='rr'?'Risk–reward ratio':key.replaceAll('_',' ').replace(/^./,letter=>letter.toUpperCase())
+const selectorLabels:Record<string,string> = {premium:'Target premium',calculated_delta:'Calculated delta',recorded_delta:'Recorded delta'}
+type JobRequest = {strategy?:string,dataset?:string,start?:string,end?:string,parameters?:Record<string,number>,selector?:StrikeSelector|null,special_sessions?:object,run?:string|Record<string,unknown>}
+type Job = {id:string,operation:string,status:string,progress?:string,error?:string,request?:JobRequest,result?:Record<string,unknown>}
+type Trade = Record<string,string|number>
+type Bar = {ts:number,open:number,high:number,low:number,close:number}
+type Tape = {spot:Bar[],option:Bar[],entry_ts:number,exit_ts:number}
+type RankedRow = {id:string,parameters:Record<string,number>,net_pnl:number,drawdown:number,profit_factor:number|null,consistency:number,trades:number,stressed_pnl:number|null,verified?:boolean,score?:number,reasons?:string[]}
+type Selection = {ranked:RankedRow[],excluded:RankedRow[]}
+type Fold = {status:string,reason?:string,test_start:string,test_end:string,opening_cash:number,closing_cash?:number,test?:RankedRow,selection?:Selection}
+type ComparisonItem = {id:string,strategy:string,capital?:number,slippage_ticks?:number,comparison:Record<string,unknown>}
+type YamlStrategySummary = {
+  decision_status:string
+  decision_reasons:string[]
+  metadata?:{capital?:number,slippage_ticks?:number}
+  performance?:{net_pnl?:number,gross_pnl?:number,total_charges?:number,trade_count?:number,win_rate?:number|null,net_expectancy?:number|null,profit_factor?:number|null}
+  risk?:{max_drawdown_pct?:number,max_drawdown_rupees?:number}
+}
+
+const API = '/api/v1'
+const JOBS_PAGE_SIZE = 15
+const rupee = new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:2})
+const intFmt = new Intl.NumberFormat('en-IN')
+const priceFmt = new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})
+const istTime = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false})
+const istDate = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'2-digit'})
+
+const views = ['Backtest Studio','Data Manager','Experiments','Results & Export'] as const
+type View = typeof views[number]
+const viewSlugs: Record<View,string> = {'Backtest Studio':'studio','Data Manager':'data','Experiments':'experiments','Results & Export':'results'}
+const slugToView = (raw:string|null):View => {
+  const entry = (Object.entries(viewSlugs) as [View,string][]).find(([,slug])=>slug===raw)
+  return entry ? entry[0] : 'Backtest Studio'
+}
+
+const weightLabels: Record<string,string> = {
+  net_pnl:'Net profit after costs',
+  drawdown:'Closed-trade drawdown',
+  consistency:'Monthly consistency',
+  profit_factor:'Profit factor',
+  stressed_pnl:'Higher slippage',
+}
+
+const plural = (n:number, one:string, many:string) => `${intFmt.format(n)} ${n===1?one:many}`
+const formatTs = (value:unknown) => {
+  const n = Number(value)
+  return Number.isFinite(n)&&n>0 ? istTime.format(new Date(n*1000)) : ''
+}
+const formatDateShort = (value:unknown) => {
+  const n = Number(value)
+  return Number.isFinite(n)&&n>0 ? istDate.format(new Date(n*1000)) : ''
+}
+const formatPrice = (value:unknown) => {
+  const n = Number(value)
+  return Number.isFinite(n) ? priceFmt.format(n) : 'n/a'
+}
+const formatDrawdownPct = (value:number|undefined) => {
+  if (value===undefined || !Number.isFinite(value)) return 'n/a'
+  if (value>99.99 && value<100) return `${value.toFixed(4)}%`
+  return `${value.toFixed(2)}%`
+}
+const formatMonths = (months:string[]) => {
+  if (!months.length) return 'No matching months'
+  if (months.length<=3) return months.join(', ')
+  return `${months[0]} to ${months[months.length-1]} (${months.length} mo)`
+}
+const datasetLabel = (d:Dataset) =>
+  `${d.repaired?"Repaired · ":""}${formatMonths(d.months)} | ${d.id.slice(0,10)}${d.terms_id?' | terms '+d.terms_id:''}`
+
+const humanStatus = (raw:string):string => ({
+  VERIFIED_READY:'Verified ready',
+  INCOMPLETE_EVIDENCE:'Incomplete evidence',
+  DIAGNOSTIC_NO_EXPIRY_REGISTRY:'Missing expiry registry',
+  DIAGNOSTIC_NO_CONTRACT_TERMS:'Missing contract terms',
+  INCONCLUSIVE:'Inconclusive',
+  REJECT:'Rejected',
+  CANDIDATE:'Candidate',
+  INCOMPLETE:'Incomplete',
+  complete:'Complete',
+  incomplete:'Incomplete',
+  queued:'Queued',
+  running:'Running',
+  failed:'Failed',
+  cancelled:'Cancelled',
+  interrupted:'Interrupted',
+  skipped:'Skipped',
+}[raw] ?? raw)
+
+const statusTone = (raw:string):'ok'|'warn'|'bad'|'' => {
+  const s = raw.toLowerCase()
+  if (s==='complete'||s==='verified_ready'||s==='candidate') return 'ok'
+  if (s==='incomplete'||s==='incomplete_evidence'||s==='skipped'||s==='interrupted'||s==='inconclusive'||s.startsWith('diagnostic_')) return 'warn'
+  if (s==='failed'||s==='reject'||s==='rejected') return 'bad'
+  return ''
+}
+
+const humanReason = (raw:string):string => {
+  if (raw==='no_eligible_training_variant') return 'No training variant met thresholds'
+  if (raw==='non_positive_capital') return 'Capital depleted to zero or below'
+  if (raw==='holdout_and_stress_validation_required') return 'Needs holdout and stress validation'
+  if (raw==='closed_trade_equity') return 'Closed-trade equity'
+  if (raw.startsWith('insufficient_trades:')) {
+    const m = raw.match(/(\d+)<(\d+)/)
+    return m ? `Too few trades (${m[1]} of ${m[2]} required)` : 'Too few trades'
+  }
+  if (raw.startsWith('daily_loss_breached:')) return 'Daily loss limit breached'
+  if (raw.startsWith('max_drawdown_breached:')) return 'Drawdown limit breached'
+  if (raw.startsWith('non_positive_expectancy:')) return 'Non-positive expectancy'
+  return raw
+}
+
+const shortJobId = (jobId:string, allJobs:Job[]) => {
+  const prefix = jobId.slice(0,8)
+  const collides = allJobs.some(other=>other.id!==jobId && other.id.slice(0,8)===prefix)
+  return collides && jobId.length>8 ? `${jobId.slice(0,4)}…${jobId.slice(-4)}` : prefix
+}
+
+const jobSummary = (j:Job) => {
+  const req = j.request
+  const nested = req?.run && typeof req.run==='object'
+    ? (req.run as {strategy?:string,start?:string,end?:string,dataset?:string})
+    : undefined
+  const strat = req?.strategy ?? nested?.strategy ?? (j.result?.comparison as {strategy?:string}|undefined)?.strategy
+  const dates = req?.start
+    ? (req.start===req.end ? req.start : `${req.start} to ${req.end}`)
+    : nested?.start ? `${nested.start} to ${nested.end}` : ''
+  const snap = req?.dataset ? req.dataset.slice(0,8) : nested?.dataset ? nested.dataset.slice(0,8) : ''
+  return {action: strat || j.operation, dates: dates || '—', snap: snap || '—'}
+}
+
+const tradeSide = (t:Trade) => {
+  const s = String(t.opt_type || t.side || '').trim()
+  return s
+}
+
+const contractLabel = (t:Trade) => {
+  const side = tradeSide(t)
+  return `${t.strike}${side?' '+side:''} (${t.expiry})`
+}
+
+function workspaceUrl(view:View, job:string, offset=0){
+  const query = new URLSearchParams(window.location.search)
+  query.set('view',viewSlugs[view])
+  if(job) query.set('job',job)
+  else query.delete('job')
+  if(offset) query.set('page',String(offset/100))
+  else query.delete('page')
+  return `${window.location.pathname}?${query}${window.location.hash}`
+}
+
+function readOffset(query:URLSearchParams){
+  const page=Number(query.get('page')||0)
+  return Number.isSafeInteger(page) && page>0 && page<=Math.floor(Number.MAX_SAFE_INTEGER/100)?page*100:0
+}
+
+function runConfiguration(request?:JobRequest){
+  const parts = Object.entries(request?.parameters??{}).map(([key,value])=>`${parameterLabel(key)} ${value}`)
+  const selector=request?.selector
+  if(selector) {
+    parts.push(`${selectorLabels[selector.kind]??selector.kind} ${selector.target}, band ±${selector.band}`)
+    if(selector.kind==='calculated_delta') parts.push(`Annual rate ${selector.rate}`)
+  }
+  return parts.join(' · ') || 'Strategy defaults'
+}
+
+function useChartWidth(){
+  const container=useRef<HTMLDivElement>(null)
+  const [width,setWidth]=useState(560)
+  useEffect(()=>{
+    const element=container.current
+    if(!element) return
+    const observer=new ResizeObserver(([entry])=>setWidth(Math.max(220,Math.floor(entry.contentRect.width))))
+    observer.observe(element)
+    return ()=>observer.disconnect()
+  },[])
+  return {container,width}
+}
+
+function Candles({bars,title,tape}:{bars:Bar[],title:string,tape:Tape}){
+  const {container,width}=useChartWidth()
+  const [index,setIndex]=useState(0)
+  const bar=bars[Math.min(index,bars.length-1)]
+  if (!bars.length) return <p className="muted">No verified {title.toLowerCase()} candles for this trade.</p>
+  const times=[...tape.spot,...tape.option].map(b=>b.ts)
+  const left=Math.min(...times), right=Math.max(...times), range=Math.max(60,right-left)
+  const lo=Math.min(...bars.map(b=>b.low)), hi=Math.max(...bars.map(b=>b.high))
+  const padL=64, padR=14, plotW=width-padL-padR
+  const x=(t:number)=>padL+(t-left)*plotW/range
+  const y=(v:number)=>128-(v-lo)*98/Math.max(.01,hi-lo)
+  const bodyWidth=Math.max(1.2,Math.min(5,plotW/Math.max(bars.length*1.8,1)))
+  const ex=x(tape.entry_ts), ox=x(tape.exit_ts)
+  const exitOnSecondLine=Math.abs(ox-ex)<85 || Math.max(ox,ex)>width-100
+  return <div className="chart" ref={container}>
+    <div className="chart-head">
+      <span>{title}</span>
+      <span className="mono">{formatTs(left)}–{formatTs(right)} IST, {plural(bars.length,'bar','bars')}</span>
+    </div>
+    <svg viewBox={`0 0 ${width} 156`} role="img" aria-label={`${title} candlestick chart with entry and exit markers`}>
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={32}>{hi.toFixed(2)}</text>
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={130}>{lo.toFixed(2)}</text>
+      <line className="zero" x1={padL} x2={width-padR} y1={30} y2={30}/>
+      <line className="zero" x1={padL} x2={width-padR} y1={128} y2={128}/>
+      {bars.map(b=><g key={b.ts} stroke={b.close>=b.open?'#58bfa3':'#e07a74'}>
+        <line x1={x(b.ts)} x2={x(b.ts)} y1={y(b.low)} y2={y(b.high)} strokeWidth={1}/>
+        <line strokeWidth={bodyWidth} x1={x(b.ts)} x2={x(b.ts)} y1={y(b.open)} y2={y(b.close)}/>
+      </g>)}
+      <line className="zero" x1={ex} x2={ex} y1={18} y2={132}/>
+      <text fill="#58bfa3" fontSize={12} x={Math.min(ex+3,width-69)} y={14}>Entry {formatTs(tape.entry_ts)}</text>
+      <line className="zero" x1={ox} x2={ox} y1={exitOnSecondLine?26:18} y2={132}/>
+      <text fill="#e07a74" fontSize={12} x={Math.min(ox+3,width-69)} y={exitOnSecondLine?26:14}>Exit {formatTs(tape.exit_ts)}</text>
+      <text fill="currentColor" fontSize={12} x={padL} y={149}>{formatTs(left)}</text>
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={width-padR} y={149}>{formatTs(right)}</text>
+      <line className="candle-cursor" x1={x(bar.ts)} x2={x(bar.ts)} y1={30} y2={128}/>
+      {bars.map((item,i)=>{
+        const from=i===0?padL:(x(bars[i-1].ts)+x(item.ts))/2
+        const to=i===bars.length-1?width-padR:(x(item.ts)+x(bars[i+1].ts))/2
+        return <rect key={item.ts} x={from} y={28} width={to-from} height={104} fill="transparent"
+          onPointerEnter={()=>setIndex(i)} onClick={()=>setIndex(i)}>
+          <title>{formatTs(item.ts)} IST · Open {formatPrice(item.open)} · High {formatPrice(item.high)} · Low {formatPrice(item.low)} · Close {formatPrice(item.close)}</title>
+        </rect>
+      })}
+    </svg>
+    <label className="candle-controls">
+      Inspect {title.toLowerCase()} candles
+      <input type="range" min={0} max={bars.length-1} value={Math.min(index,bars.length-1)}
+        aria-valuetext={`${formatTs(bar.ts)} IST. Open ${formatPrice(bar.open)}, high ${formatPrice(bar.high)}, low ${formatPrice(bar.low)}, close ${formatPrice(bar.close)}`}
+        onChange={e=>setIndex(Number(e.target.value))}/>
+    </label>
+    <div className="candle-values mono">
+      <span>{formatTs(bar.ts)} IST</span><span>Open {formatPrice(bar.open)}</span>
+      <span>High {formatPrice(bar.high)}</span><span>Low {formatPrice(bar.low)}</span>
+      <span>Close {formatPrice(bar.close)}</span>
+    </div>
+  </div>
+}
+
+function Equity({points}:{points:Point[]}){
+  const {container,width}=useChartWidth()
+  if (!points.length) return <div ref={container} hidden/>
+  const values=[0,...points.map(point=>point.net_pnl)]
+  const low=Math.min(...values), high=Math.max(...values)
+  const start=points[0].ts-60, end=points[points.length-1].ts, span=Math.max(60,end-start)
+  const padL=96, padR=14, plotW=width-padL-padR
+  const x=(ts:number)=>padL+(ts-start)*plotW/span
+  const y=(value:number)=>124-96*(value-low)/Math.max(1,high-low)
+  const line=[`${padL},${y(0)}`,...points.map(point=>`${x(point.ts)},${y(point.net_pnl)}`)]
+  const final=values[values.length-1]
+  return <div className="chart" ref={container}>
+    <div className="chart-head">
+      <span>Run-wide closed-trade P&amp;L ({plural(points.length,'trade','trades')})</span>
+      <strong className={final>=0?'pos':'neg'}>{rupee.format(final)}</strong>
+    </div>
+    <svg viewBox={`0 0 ${width} 154`} role="img" aria-label="Cumulative net profit on all closed trades">
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={32}>{rupee.format(high)}</text>
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={128}>{rupee.format(low)}</text>
+      <path className="zero" d={`M${padL} ${y(0)} H${width-padR}`}/>
+      <polyline points={line.join(' ')}/>
+      <text fill="currentColor" fontSize={12} x={padL} y={147}>{width>=410 && formatDateShort(start)} {formatTs(start)}</text>
+      <text fill="currentColor" fontSize={12} textAnchor="end" x={width-padR} y={147}>{width>=410 && formatDateShort(end)} {formatTs(end)}</text>
+    </svg>
+  </div>
+}
+
+function GapTable({gaps}:{gaps:RawGaps}){
+  const rows=gaps.examples??[]
+  if (!rows.length) return null
+  return <details>
+    <summary>Raw minute gaps ({intFmt.format(gaps.series_with_minute_gaps)} of {intFmt.format(gaps.series_checked)} series{gaps.total_missing_minutes!==undefined?`, ${plural(gaps.total_missing_minutes,'missing bar','missing bars')}`:''})</summary>
+    <div className="scroll"><table><thead><tr><th>Day</th><th>Series</th><th className="num">Observed</th><th className="num">Missing</th><th>Sample IST</th></tr></thead><tbody>
+      {rows.map((r,i)=><tr key={i}><td className="mono">{r.day}</td><td>{r.series?r.series.join(' '):`${r.expiry_flag??''} ATM${r.rel_strike===0?'':(r.rel_strike??0)>0?'+'+r.rel_strike:r.rel_strike} ${r.opt_type??''}`}</td><td className="num">{intFmt.format(r.observed_minutes)}</td><td className="num">{intFmt.format(r.missing_minutes)}</td><td className="mono">{r.missing_sample?.join(', ')||'—'}</td></tr>)}
+    </tbody></table></div>
+  </details>
+}
+
+function VariantTable({title,rows}:{title:string,rows:RankedRow[]}){
+  if (!rows.length) return null
+  return <>
+    <h4>{title} ({intFmt.format(rows.length)})</h4>
+    <div className="scroll"><table><thead><tr><th>Variant</th><th>Parameters</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">DD</th><th className="num">PF</th><th className="num">Consistency</th><th>Score or reason</th></tr></thead><tbody>
+      {rows.map(r=><tr key={r.id}><td className="mono">{r.id}</td><td className="wrap">{Object.entries(r.parameters).map(([k,v])=>`${k}=${v}`).join(', ')||'default'}</td><td className="num">{intFmt.format(r.trades)}</td><td className={`num ${r.net_pnl>=0?'pos':'neg'}`}>{rupee.format(r.net_pnl)}</td><td className="num">{formatDrawdownPct(r.drawdown)}</td><td className="num">{r.profit_factor===null?'n/a':r.profit_factor.toFixed(2)}</td><td className="num">{(r.consistency*100).toFixed(0)}%</td><td className="wrap">{r.score!==undefined?r.score.toFixed(3):r.reasons?.map(humanReason).join('; ')||'—'}</td></tr>)}
+    </tbody></table></div>
+  </>
+}
+
+async function request<T>(route:string, body?:unknown, signal?:AbortSignal):Promise<T>{
+  const response = await fetch(API+route, body===undefined?{signal}:{signal,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  const data = await response.json()
+  if (!response.ok) {
+    const detail = data.detail
+    const errors = Array.isArray(detail)
+      ? detail.map(issue=>issue.msg).filter(Boolean).join(' · ')
+      : detail
+    throw Error(typeof errors==='string' && errors?errors:'The request failed. Try again.')
+  }
+  return data
+}
+
+function App(){
+  const initialQuery = new URLSearchParams(window.location.search)
+  const initialOffset = readOffset(initialQuery)
+  const [view,select]=useState<View>(slugToView(initialQuery.get('view')))
+  const [datasets,saveData]=useState<Dataset[]>([])
+  const [strategies,saveStrategies]=useState<Strategy[]>([])
+  const [jobs,saveJobs]=useState<Job[]>([])
+  const [loaded,setLoaded]=useState(false)
+  const [dataset,setDataset]=useState('')
+  const [id,setId]=useState('')
+  const [start,setStart]=useState('2026-03-02')
+  const [end,setEnd]=useState('2026-03-02')
+  const [band,setBand]=useState(2)
+  const [error,setError]=useState('')
+  const [specialError,setSpecialError]=useState('')
+  const [gridError,setGridError]=useState('')
+  const [ready,setReady]=useState(false)
+  const [busyAction,setBusyAction]=useState<string>('')
+  const [preview,setPreview]=useState<{key:string,result:Preview}>()
+  const [params,setParams]=useState<Record<string,number>>({})
+  const [grid,setGrid]=useState<Record<string,string>>({})
+  const [weights,setWeights]=useState<Record<string,number>>({net_pnl:25,drawdown:25,consistency:20,profit_factor:15,stressed_pnl:15})
+  const [minimum,setMinimum]=useState(30)
+  const [maximum,setMaximum]=useState(25)
+  const [forward,setForward]=useState(false)
+  const [holdout,setHoldout]=useState(false)
+  const [active,setActive]=useState(initialQuery.get('job')||'')
+  const [jobsPage,setJobsPage]=useState(0)
+  const [trades,setTrades]=useState<Trade[]>([])
+  const [total,setTotal]=useState(0)
+  const [offset,setOffset]=useState(initialOffset)
+  const [trade,setTrade]=useState<Trade|null>(null)
+  const [tape,setTape]=useState<Tape|null>(null)
+  const [tradeIndex,setTradeIndex]=useState<number|null>(null)
+  const [equity,setEquity]=useState<Point[]>([])
+  const [runSettings,setRunSettings]=useState<RunSettings|null>(null)
+  const [selector,setSelector]=useState('')
+  const [target,setTarget]=useState(100)
+  const [strikeBand,setStrikeBand]=useState(1)
+  const [rate,setRate]=useState(0.06)
+  const [compareIds,setCompareIds]=useState<string[]>([])
+  const [comparison,setComparison]=useState<ComparisonItem[]|null>(null)
+  const [special,setSpecial]=useState<SpecialSession[]>([])
+  const nextSessionId=useRef(0)
+  const destination=useRef<HTMLElement>(null)
+
+  const busy = busyAction !== ''
+
+  async function refresh(){
+    const [d,s,j] = await Promise.all([request<Dataset[]>('/datasets'),request<Strategy[]>('/strategies'),request<Job[]>('/jobs')])
+    saveData(d);saveStrategies(s);saveJobs(j)
+    setDataset(old=>old||d[0]?.id||'')
+    setId(old=>old||s[0]?.id||'')
+    setReady(true)
+    setLoaded(true)
+  }
+
+  useEffect(()=>{
+    const tick = () => refresh().catch(e=>{setReady(false);setLoaded(true);setError(e.message)})
+    tick()
+    const timer = setInterval(tick,2500)
+    return ()=>clearInterval(timer)
+  },[])
+
+  useEffect(()=>{
+    window.history.replaceState(null,'',workspaceUrl(view,active,offset))
+  },[view,active,offset])
+
+  useEffect(()=>{
+    const restore=()=>{
+      const query=new URLSearchParams(window.location.search)
+      select(slugToView(query.get('view')))
+      setActive(query.get('job')||'')
+      setOffset(readOffset(query))
+      setTrade(null);setTradeIndex(null);setTape(null);setError('')
+    }
+    window.addEventListener('popstate',restore)
+    return ()=>window.removeEventListener('popstate',restore)
+  },[])
+
+  function navigate(next:View, jobId=active){
+    if(next===view && jobId===active) return
+    window.history.pushState(null,'',workspaceUrl(next,jobId,jobId===active?offset:0))
+    select(next)
+    destination.current?.focus()
+    window.scrollTo(0,0)
+  }
+
+  const spec={strategy:id,dataset,start,end,parameters:params,selector:selector?{kind:selector,target,band:strikeBand,rate}:null}
+  const selected=strategies.find(s=>s.id===id)
+  const job=jobs.find(j=>j.id===active)
+  const run=job?.result?.run as string|undefined
+  const submitted=job?.request
+  const researchOnly=!!submitted?.selector||!!Object.keys(submitted?.special_sessions??{}).length
+  const downloadSpec={start,end,band}
+  const previewKey=JSON.stringify(downloadSpec)
+  const estimate=preview?.key===previewKey?preview.result:null
+  const readiness=job?.result?.readiness as Readiness|undefined
+  const yamlComparison=job?.result?.comparison as {strategies?:Record<string,YamlStrategySummary>,net_pnl?:number,trades?:number,warnings?:string[]}|undefined
+  const firstYamlMeta=Object.values(yamlComparison?.strategies??{})[0]?.metadata
+  const effectiveCapital=runSettings?.capital??firstYamlMeta?.capital
+  const effectiveSlippage=runSettings?.slippage_ticks??firstYamlMeta?.slippage_ticks
+  const downloadCoverage=job?.result?.download_coverage as RawGaps|undefined
+  const expRanked=job?.result?.ranked as RankedRow[]|undefined
+  const expExcluded=job?.result?.excluded as RankedRow[]|undefined
+  const expFolds=job?.result?.folds as Fold[]|undefined
+  const expFinal=job?.result?.final_selection as Selection|undefined
+  const expHoldout=job?.result?.holdout as string|RankedRow|undefined
+  const visibleJobs=jobs.slice(jobsPage*JOBS_PAGE_SIZE,(jobsPage+1)*JOBS_PAGE_SIZE)
+
+  useEffect(()=>{
+    const controller=new AbortController()
+    setTrades([]);setTotal(0)
+    if (run) request<{rows:Trade[],total:number}>(`/runs/${run}/trades?offset=${offset}`,undefined,controller.signal)
+      .then(r=>{if(!controller.signal.aborted){setTrades(r.rows);setTotal(r.total)}})
+      .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
+    return ()=>controller.abort()
+  },[run,offset])
+
+  useEffect(()=>{
+    const controller=new AbortController()
+    setEquity([]);setRunSettings(null)
+    if (run) {
+      request<Point[]>(`/runs/${run}/closed-equity`,undefined,controller.signal)
+        .then(points=>{if(!controller.signal.aborted)setEquity(points)})
+        .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
+      request<{settings?:RunSettings}>(`/runs/${run}`,undefined,controller.signal)
+        .then(r=>{if(!controller.signal.aborted && r.settings)setRunSettings(r.settings)})
+        .catch(()=>{})
+    }
+    return ()=>controller.abort()
+  },[run])
+
+  useEffect(()=>{
+    const controller=new AbortController()
+    setTape(null)
+    if (run && tradeIndex!==null) request<Tape>(`/runs/${run}/bars?trade=${tradeIndex}`,undefined,controller.signal)
+      .then(data=>{if(!controller.signal.aborted)setTape(data)})
+      .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
+    return ()=>controller.abort()
+  },[run,tradeIndex])
+
+  function clearTrade(){setTrade(null);setTradeIndex(null);setTape(null)}
+  function selectJob(jobId:string){
+    setError('')
+    if (jobId===active){if(offset)page(0);else clearTrade();return}
+    setActive(jobId);setOffset(0);setTrades([]);setTotal(0);setEquity([]);setRunSettings(null);clearTrade()
+  }
+  function page(next:number){setOffset(next);setTrades([]);clearTrade()}
+  async function submit(label:string,route:string,body:unknown,showResults=true){
+    setError('');setBusyAction(label)
+    try{
+      const j = await request<Job>(route,body)
+      selectJob(j.id)
+      if (showResults) navigate('Results & Export',j.id)
+      await refresh()
+    }catch(e){setError((e as Error).message)}
+    finally{setBusyAction('')}
+  }
+  function runPreview(){
+    setError('');setBusyAction('preview')
+    request<Preview>('/downloads/preview',downloadSpec)
+      .then(result=>setPreview({key:previewKey,result}))
+      .catch(e=>setError(e.message))
+      .finally(()=>setBusyAction(''))
+  }
+  function launch(e:FormEvent){
+    e.preventDefault()
+    setSpecialError('');setGridError('');setError('')
+    if (new Set(special.map(session=>session.date)).size!==special.length){
+      setSpecialError('Enter each special session date only once.')
+      return
+    }
+    const special_sessions = Object.fromEntries(special.map(({date,entry_until,exit_at,square_off_cutoff})=>
+      [date,{entry_until,exit_at,square_off_cutoff}]))
+    const payload = {...spec,special_sessions}
+    if (view==='Experiments'){
+      const parsedGrid:Record<string,number[]> = {}
+      for(const [key,input] of Object.entries(grid)){
+        if(!input.trim()) continue
+        const values=input.split(',').map(value=>value.trim())
+        if(values.some(value=>!value || !Number.isFinite(Number(value)))){
+          setGridError(`Enter comma-separated numbers for ${parameterLabel(key)}.`)
+          document.getElementById(`grid-${key}`)?.focus()
+          return
+        }
+        parsedGrid[key]=values.map(Number)
+      }
+      void submit('experiment','/experiments',{run:payload,grid:parsedGrid,weights,minimum_trades:minimum,maximum_drawdown:maximum,walk_forward:forward,open_holdout:forward&&holdout})
+    } else {
+      void submit('backtest','/backtests',payload)
+    }
+  }
+
+  const dates = <div className="fields">
+    <label htmlFor="start-date">Start date<input id="start-date" name="start" type="date" autoComplete="off" value={start} onChange={e=>{setStart(e.target.value);setPreview(undefined)}} required/></label>
+    <label htmlFor="end-date">End date<input id="end-date" name="end" type="date" autoComplete="off" value={end} min={start} onChange={e=>{setEnd(e.target.value);setPreview(undefined)}} required/></label>
+  </div>
+
+  const jobStatus = job ? (job.result?.status==='incomplete'?'incomplete':job.status) : ''
+  const hasGaps = !!(readiness && ((typeof readiness.missing_slots==='number' && readiness.missing_slots>0) || (readiness.raw_option_gaps?.series_with_minute_gaps??0)>0))
+
+  return <div className="frame">
+    <a className="skip-link" href="#main-content">Skip to main content</a>
+    <aside>
+      <div className="brand" translate="no">Prism Research</div>
+      <nav aria-label="Workspace">
+        {views.map(v=><button key={v} type="button" aria-current={v===view?'page':undefined} onClick={()=>navigate(v)}>{v}</button>)}
+      </nav>
+      <div className="engine" aria-live="polite"><i className={ready?'online':''} aria-hidden="true"/>{ready?'Engine connected':loaded?'Engine offline':'Connecting…'}</div>
+    </aside>
+    <main ref={destination} id="main-content" tabIndex={-1}>
+      <header>
+        <h1>{view}</h1>
+        <span className="badge warn">Intraday research only</span>
+      </header>
+      {error && <p className="callout error" role="alert">{error}</p>}
+
+      {(view==='Backtest Studio'||view==='Experiments') && <form className="panel studio-form" onSubmit={launch}>
+        <h2>{view==='Experiments'?'Configure experiment':'Configure run'}</h2>
+        <div className="fields">
+          <label htmlFor="strategy-select">Strategy
+            <select id="strategy-select" name="strategy" autoComplete="off" value={id} onChange={e=>{setId(e.target.value);setParams({});setGrid({});setGridError('');setSelector('')}} required>
+              {!strategies.length && <option value="">Loading strategies…</option>}
+              {strategies.map(s=><option key={s.id} value={s.id}>{s.id} ({s.kind})</option>)}
+            </select>
+          </label>
+          <label htmlFor="dataset-select">Dataset snapshot
+            <select id="dataset-select" name="dataset" autoComplete="off" value={dataset} onChange={e=>setDataset(e.target.value)} required>
+              <option value="">{loaded?'Select a snapshot':'Loading snapshots…'}</option>
+              {datasets.map(d=><option key={d.id} value={d.id}>{datasetLabel(d)}</option>)}
+            </select>
+          </label>
+        </div>
+        {loaded && !datasets.length && <p className="muted">No snapshots found yet. Import the local cache in Data Manager to start.</p>}
+        {dates}
+        <details>
+          <summary>Special sessions (excluded by default)</summary>
+          <p className="muted">Add an exchange-verified special session and enter its cutoffs in IST.</p>
+          {special.map((session,i)=><fieldset className="session-fields" key={session.id}>
+            <legend>Special session {i+1}</legend>
+            <div className="fields">
+              <label>Date<input type="date" value={session.date} required onChange={e=>{
+                setSpecial(special.map(row=>row.id===session.id?{...row,date:e.target.value}:row))
+                setSpecialError('')
+              }}/></label>
+              {Object.entries(cutoffFields).map(([field,label])=>{
+                const key=field as keyof Cutoffs
+                return <label key={key}>{label}<input type="time" value={session[key]} required
+                  onChange={e=>setSpecial(special.map(row=>row.id===session.id?{...row,[key]:e.target.value}:row))}/></label>
+              })}
+            </div>
+            <button type="button" onClick={()=>{setSpecial(special.filter(row=>row.id!==session.id));setSpecialError('')}}>Remove session {i+1}</button>
+          </fieldset>)}
+          {specialError && <p className="field-error" role="alert">{specialError}</p>}
+          <button type="button" disabled={special.length>=64} onClick={()=>setSpecial([
+            ...special,{id:nextSessionId.current++,date:'',entry_until:'',exit_at:'',square_off_cutoff:''},
+          ])}>Add special session</button>
+        </details>
+        <div className="param-slot">
+          {selected ? <div className="fields">
+            {Object.entries(selected.parameters).map(([k,v])=><label key={k} htmlFor={`param-${k}`}>{parameterLabel(k)}
+              <input id={`param-${k}`} name={`param_${k}`} type="number" step="any" autoComplete="off" value={params[k]??v} onChange={e=>setParams({...params,[k]:Number(e.target.value)})}/>
+            </label>)}
+          </div> : !loaded ? <p className="muted" aria-live="polite">Loading strategy parameters…</p> : null}
+        </div>
+        {selected?.kind==='python' && <>
+          <label htmlFor="strike-selector">Strike selection
+            <select id="strike-selector" name="selector" autoComplete="off" value={selector} onChange={e=>{setSelector(e.target.value);setTarget(e.target.value.includes('delta')?.5:100)}}>
+              <option value="">Strategy RMS offset</option>
+              <option value="premium">Target premium (research only)</option>
+              <option value="calculated_delta">Calculated delta (research only)</option>
+              <option value="recorded_delta">Recorded delta (research only)</option>
+            </select>
+          </label>
+          {selector && <div className="fields">
+            <label htmlFor="selector-target">{selector==='premium'?'Target premium (₹)':'Delta magnitude (0–1)'}<input id="selector-target" name="selector_target" type="number" step="any" min={0} max={selector==='premium'?undefined:1} required autoComplete="off" value={target} onChange={e=>setTarget(Number(e.target.value))}/></label>
+            <label htmlFor="selector-band">Strike band ±<input id="selector-band" name="selector_band" type="number" min="0" max="10" autoComplete="off" value={strikeBand} onChange={e=>setStrikeBand(Number(e.target.value))}/></label>
+            {selector==='calculated_delta' && <label htmlFor="selector-rate">Annual rate (decimal)<input id="selector-rate" name="selector_rate" type="number" step=".001" autoComplete="off" value={rate} onChange={e=>setRate(Number(e.target.value))}/></label>}
+          </div>}
+        </>}
+        {view==='Experiments' && <>
+          {selected && Object.keys(selected.parameters).length>0 && <fieldset className="session-fields">
+            <legend>Parameter grid</legend>
+            <p className="muted" id="grid-help">Enter comma-separated values to test, or leave a field blank to use the value above.</p>
+            <div className="fields">
+              {Object.keys(selected.parameters).map(key=><label key={key} htmlFor={`grid-${key}`}>
+                {parameterLabel(key)} values
+                <input id={`grid-${key}`} aria-describedby="grid-help" value={grid[key]??''} onChange={e=>{
+                  setGrid({...grid,[key]:e.target.value});setGridError('')
+                }}/>
+              </label>)}
+            </div>
+          </fieldset>}
+          {gridError && <p className="field-error" role="alert">{gridError}</p>}
+          <div className="fields">
+            {Object.entries(weights).map(([k,v])=><label key={k} htmlFor={`weight-${k}`}>{weightLabels[k]} weight
+              <input id={`weight-${k}`} name={`weight_${k}`} type="number" min={0} autoComplete="off" value={v} onChange={e=>setWeights({...weights,[k]:Number(e.target.value)})}/>
+            </label>)}
+          </div>
+          <div className="fields">
+            <label htmlFor="min-trades">Minimum trades<input id="min-trades" name="minimum_trades" type="number" min={1} autoComplete="off" value={minimum} onChange={e=>setMinimum(Number(e.target.value))}/></label>
+            <label htmlFor="max-drawdown">Maximum drawdown (%)<input id="max-drawdown" name="maximum_drawdown" type="number" min={1} max={100} autoComplete="off" value={maximum} onChange={e=>setMaximum(Number(e.target.value))}/></label>
+          </div>
+          <label className="check" htmlFor="walk-forward"><input id="walk-forward" name="walk_forward" type="checkbox" checked={forward} onChange={e=>setForward(e.target.checked)}/><span>Walk-forward over 60 full calendar months</span></label>
+          {forward && <label className="check" htmlFor="open-holdout"><input id="open-holdout" name="open_holdout" type="checkbox" checked={holdout} onChange={e=>setHoldout(e.target.checked)}/><span>Open the final holdout year</span></label>}
+        </>}
+        <button className="primary" type="submit" disabled={!ready||busy||!dataset||!id}>
+          {busyAction==='backtest'||busyAction==='experiment'?'Starting…':view==='Experiments'?'Run experiment':'Run backtest'}
+        </button>
+      </form>}
+
+      {view==='Data Manager' && <div className="grid">
+        <section className="panel">
+          <h2>Dataset snapshots</h2>
+          <p className="muted">Matching months reflect imported spot and options. Check candidate windows, raw minute gaps, and replay status in Results &amp; Export.</p>
+          <button type="button" disabled={busy||!ready} onClick={()=>void submit('import','/datasets/import',{},false)}>
+            {busyAction==='import'?'Importing…':'Import local cache'}
+          </button>
+          <ul className="dataset-list">
+            {loaded && !datasets.length && <li className="muted">No snapshots imported yet.</li>}
+            {datasets.map(d=><li key={d.id}>
+              <div><code title={d.id}>{d.id.slice(0,12)}</code> {d.repaired && <span className="badge ok">Repaired snapshot</span>} {d.terms_id && <span className="muted">terms <code translate="no">{d.terms_id}</code></span>}</div>
+              <div>{formatMonths(d.months)}</div>
+              {d.months.length>3 && <details><summary>Show all {d.months.length} months</summary><p className="muted mono">{d.months.join(', ')}</p></details>}
+              {d.imported && <details><summary>Imported rows by month</summary><ul>
+                {Object.entries(d.imported).map(([table,months])=><li key={table}>{table==='index_1m'?'Spot':'Options'}: {months.map(m=>`${m.month} (${intFmt.format(m.rows)})`).join(', ')}</li>)}
+              </ul></details>}
+            </li>)}
+          </ul>
+        </section>
+        <section className="panel">
+          <h2>Historical downloads</h2>
+          {dates}
+          <label htmlFor="dl-band">Strike band ±<input id="dl-band" name="band" type="number" min="0" max="10" autoComplete="off" value={band} onChange={e=>{setBand(Number(e.target.value));setPreview(undefined)}}/></label>
+          <div className="actions">
+            <button type="button" disabled={!ready||busy} onClick={runPreview}>{busyAction==='preview'?'Estimating…':'Estimate requests'}</button>
+            {estimate && <button type="button" className="primary" disabled={busy} onClick={()=>void submit('download','/downloads',downloadSpec)}>
+              {busyAction==='download'?'Starting…':(estimate.pending_requests<estimate.planned_requests?'Resume download':'Start download')}
+            </button>}
+          </div>
+          <p className="muted">Run vendor downloads outside NSE market hours (08:55–16:00 IST Mon–Fri). Daily Dhan Data API limit is 100,000 requests.</p>
+          {estimate && <p aria-live="polite">{intFmt.format(estimate.pending_requests)} of {intFmt.format(estimate.planned_requests)} requests pending across {plural(estimate.windows,'batch','batches')} before retries.{!estimate.cache_checked && ' Cache unavailable during estimate.'}</p>}
+        </section>
+      </div>}
+
+      {view==='Results & Export' && <section className="panel">
+        <h2>Run details</h2>
+        {!job ? <p className="muted">Select a job below to inspect coverage, metrics, trades, and exports.</p> : <>
+          <div className="actions">
+            <span className={`badge ${statusTone(jobStatus)}`}>{job.operation}: {humanStatus(jobStatus)}</span>
+            <span className="run-title">{jobSummary(job).action}{jobSummary(job).dates!=='—' && ` (${jobSummary(job).dates})`}</span>
+            <code className="muted" title={job.id}>{job.id.slice(0,8)}</code>
+          </div>
+          {['queued','running'].includes(job.status) && job.progress && <p className="muted" aria-live="polite">{job.progress}</p>}
+          {hasGaps && readiness && <p className="callout warn" role="note">
+            {readiness.candidate_windows.status==='ready'
+              ? `Candidate windows passed (${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)}), `
+              : ''}
+            {typeof readiness.missing_slots==='number' && readiness.missing_slots>0
+              ? `${plural(readiness.missing_slots,'full-day option slot','full-day option slots')} remain incomplete`
+              : ''}
+            {readiness.raw_option_gaps && readiness.raw_option_gaps.series_with_minute_gaps>0
+              ? ` (${plural(readiness.raw_option_gaps.total_missing_minutes??0,'missing minute bar','missing minute bars')} across ${intFmt.format(readiness.raw_option_gaps.series_with_minute_gaps)} series)`
+              : ''}. Earlier-entry or option-warmup strategies are not covered on those sessions.
+          </p>}
+          {readiness && <>
+            <dl className="summary-grid">
+              <div><dt>Imported months</dt><dd>{formatMonths(readiness.imported.matching_months)}</dd></div>
+              <div><dt>Candidate windows</dt><dd>{readiness.candidate_windows.status==='not_evaluated'?'Checked during Python replay':readiness.candidate_windows.status==='no_candidates'?'0 candidates':`${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)} ready`}</dd></div>
+              <div><dt>Preparation</dt><dd>{humanStatus(readiness.preparation)}</dd></div>
+              <div><dt>Replay</dt><dd>{humanStatus(readiness.replay)}</dd></div>
+              {typeof readiness.missing_slots==='number' && <div><dt>Incomplete full-day slots</dt><dd>{intFmt.format(readiness.missing_slots)}</dd></div>}
+              {readiness.raw_option_gaps && <div><dt>Raw series with gaps</dt><dd>{intFmt.format(readiness.raw_option_gaps.series_with_minute_gaps)} of {intFmt.format(readiness.raw_option_gaps.series_checked)}{readiness.raw_option_gaps.total_missing_minutes!==undefined?` (${plural(readiness.raw_option_gaps.total_missing_minutes,'bar','bars')})`:''}</dd></div>}
+              {effectiveCapital!==undefined && <div><dt>Starting capital</dt><dd>{rupee.format(effectiveCapital)}</dd></div>}
+              {effectiveSlippage!==undefined && <div><dt>Slippage</dt><dd>{plural(effectiveSlippage,'tick','ticks')}</dd></div>}
+            </dl>
+            {readiness.imported.matching_months.length>3 && <details><summary>Show all {readiness.imported.matching_months.length} imported months</summary><p className="muted mono">{readiness.imported.matching_months.join(', ')}</p></details>}
+            {readiness.raw_option_gaps && readiness.raw_option_gaps.series_with_minute_gaps>0 && <GapTable gaps={readiness.raw_option_gaps}/>}
+          </>}
+          {Object.entries(yamlComparison?.strategies??{}).map(([name,value])=><div key={name} className="metric-block">
+            <div className="actions">
+              <strong>{name}</strong>
+              <span className={`badge ${statusTone(value.decision_status)}`}>{humanStatus(value.decision_status)}</span>
+              {value.decision_reasons.length>0 && <span className="muted">{value.decision_reasons.map(humanReason).join('; ')}</span>}
+            </div>
+            {value.performance && <dl className="summary-grid">
+              <div><dt>Net P&amp;L (after costs)</dt><dd className={(value.performance.net_pnl??0)>=0?'pos':'neg'}>{rupee.format(value.performance.net_pnl??0)}</dd></div>
+              <div><dt>Gross P&amp;L</dt><dd>{rupee.format(value.performance.gross_pnl??0)}</dd></div>
+              <div><dt>Charges</dt><dd>{rupee.format(value.performance.total_charges??0)}</dd></div>
+              <div><dt>Trades</dt><dd>{intFmt.format(value.performance.trade_count??0)}</dd></div>
+              <div><dt>Win rate</dt><dd>{value.performance.win_rate===null||value.performance.win_rate===undefined?'n/a':`${value.performance.win_rate.toFixed(1)}%`}</dd></div>
+              <div><dt>Mark-to-market drawdown</dt><dd>{value.risk?.max_drawdown_pct!==undefined?`${formatDrawdownPct(value.risk.max_drawdown_pct)} (${rupee.format(value.risk.max_drawdown_rupees??0)})`:'n/a'}</dd></div>
+            </dl>}
+          </div>)}
+          {yamlComparison && !yamlComparison.strategies && typeof yamlComparison.net_pnl==='number' && <dl className="summary-grid">
+            <div><dt>Net P&amp;L (after costs)</dt><dd className={yamlComparison.net_pnl>=0?'pos':'neg'}>{rupee.format(yamlComparison.net_pnl)}</dd></div>
+            <div><dt>Trades</dt><dd>{intFmt.format(yamlComparison.trades??0)}</dd></div>
+            {effectiveCapital!==undefined && <div><dt>Starting capital</dt><dd>{rupee.format(effectiveCapital)}</dd></div>}
+            {effectiveSlippage!==undefined && <div><dt>Slippage</dt><dd>{plural(effectiveSlippage,'tick','ticks')}</dd></div>}
+            {yamlComparison.warnings && yamlComparison.warnings.length>0 && <div><dt>Warnings</dt><dd>{yamlComparison.warnings.join('; ')}</dd></div>}
+          </dl>}
+          {expRanked && <><p className="muted">Drawdown basis: {humanReason(String(job.result?.drawdown_basis??'closed_trade_equity'))}. YAML run cards report separate mark-to-market drawdown.</p><VariantTable title="Ranked variants" rows={expRanked}/></>}
+          {expExcluded && <VariantTable title="Excluded variants" rows={expExcluded}/>}
+          {expFolds && <>
+            <h3>Walk-forward folds</h3>
+            <div className="scroll"><table><thead><tr><th>Fold</th><th>Test window</th><th>Status</th><th className="num">Opening cash</th><th className="num">Closing cash</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th>Note</th></tr></thead><tbody>
+              {expFolds.map((f,i)=><tr key={i}><td className="num">{i+1}</td><td className="mono">{f.test_start} to {f.test_end}</td><td><span className={`badge ${statusTone(f.status)}`}>{humanStatus(f.status)}</span></td><td className="num">{rupee.format(f.opening_cash)}</td><td className="num">{f.closing_cash!==undefined?rupee.format(f.closing_cash):'—'}</td><td className="num">{f.test?intFmt.format(f.test.trades):'—'}</td><td className={`num ${f.test?(f.test.net_pnl>=0?'pos':'neg'):''}`}>{f.test?rupee.format(f.test.net_pnl):'—'}</td><td className="wrap">{f.reason?humanReason(f.reason):'—'}</td></tr>)}
+            </tbody></table></div>
+            <p className="muted">Final holdout: {typeof expHoldout==='string'?expHoldout:expHoldout?`${rupee.format(expHoldout.net_pnl)} across ${plural(expHoldout.trades,'trade','trades')} (${expHoldout.verified?'verified':'incomplete'})`:'—'}</p>
+            {expFinal && <><VariantTable title="Final training ranked" rows={expFinal.ranked}/><VariantTable title="Final training excluded" rows={expFinal.excluded}/></>}
+          </>}
+          {downloadCoverage && <><p>{intFmt.format(downloadCoverage.series_with_minute_gaps)} of {intFmt.format(downloadCoverage.series_checked)} downloaded series windows have minute gaps.</p><GapTable gaps={downloadCoverage}/></>}
+          {typeof job.result?.error==='string' && <pre className="callout error">{job.result.error}</pre>}
+          {job.error && <p className="callout error">{job.error}</p>}
+          <div className="actions">
+            {job.operation==='download' && ['interrupted','cancelled','failed'].includes(job.status) && <button type="button" onClick={()=>void submit('resume',`/jobs/${job.id}/resume`,{})}>Resume download</button>}
+            {['queued','running'].includes(job.status) && <button type="button" onClick={()=>request(`/jobs/${job.id}/cancel`,{}).catch(e=>setError(e.message))}>Stop after batch</button>}
+            {run && !researchOnly && job.result?.status==='complete' && <button type="button" className="primary" disabled={busy} onClick={()=>void submit('export','/exports',{run})}>{busyAction==='export'?'Exporting…':'Export Analyzer script'}</button>}
+          </div>
+          {run && researchOnly && <p className="muted">Research only: the selected strike or session rules cannot be exported to OpenAlgo.</p>}
+          {typeof job.result?.export==='string' && <p><a href={`${API}/exports/${job.result.export}/script`}>Download Python strategy</a> for manual upload in OpenAlgo (orders disabled, live disabled).</p>}
+          <Equity points={equity}/>
+          {trades.length>0 && <>
+            <h3>Trades</h3>
+            <div className="scroll"><table><thead><tr><th>Contract</th><th className="num">Time (IST)</th><th className="num">Entry</th><th className="num">Exit</th><th>Reason</th><th className="num">Net P&amp;L</th></tr></thead><tbody>
+              {trades.map((t,i)=><tr key={i}><td><button type="button" className="contract-btn" onClick={()=>{setTrade(t);setTradeIndex(offset+i)}}>{contractLabel(t)}</button></td><td className="num">{formatTs(t.entry_ts)}–{formatTs(t.exit_ts)}</td><td className="num">{formatPrice(t.entry_price)}</td><td className="num">{formatPrice(t.exit_price)}</td><td className="wrap">{String(t.exit_reason??t.reason??'—')}</td><td className={`num ${Number(t.net_pnl)>=0?'pos':'neg'}`}>{rupee.format(Number(t.net_pnl))}</td></tr>)}
+            </tbody></table></div>
+            <div className="actions">
+              <button type="button" disabled={!offset} onClick={()=>page(offset-100)}>Previous page</button>
+              <span className="muted mono">{intFmt.format(offset+1)}–{intFmt.format(offset+trades.length)} of {intFmt.format(total)}</span>
+              <button type="button" disabled={offset+trades.length>=total} onClick={()=>page(offset+100)}>Next page</button>
+            </div>
+            {trade && <div className="metric-block">
+              <h3>Selected trade: {contractLabel(trade)}</h3>
+              <dl className="summary-grid">
+                <div><dt>Entry time / price</dt><dd>{formatTs(trade.entry_ts)} IST, {formatPrice(trade.entry_price)}</dd></div>
+                <div><dt>Exit time / price</dt><dd>{formatTs(trade.exit_ts)} IST, {formatPrice(trade.exit_price)}</dd></div>
+                <div><dt>Quantity</dt><dd>{intFmt.format(Number(trade.qty))}</dd></div>
+                <div><dt>Gross / Costs / Net</dt><dd>{rupee.format(Number(trade.gross_pnl))} / {rupee.format(Number(trade.cost??trade.costs??0))} / {rupee.format(Number(trade.net_pnl))}</dd></div>
+                <div><dt>Exit reason</dt><dd>{String(trade.exit_reason??trade.reason??'—')}</dd></div>
+              </dl>
+            </div>}
+            {trade && tape && <><Candles bars={tape.spot} title="NIFTY spot" tape={tape}/><Candles bars={tape.option} title="Fixed option contract" tape={tape}/></>}
+            {trade && <details><summary>Raw trade record (JSON)</summary><pre aria-label="Selected trade">{JSON.stringify(trade,null,2)}</pre></details>}
+          </>}
+          {job.result && <details><summary>Raw run evidence and metrics (JSON)</summary><pre>{JSON.stringify(job.result,null,2)}</pre></details>}
+        </>}
+      </section>}
+
+      {view==='Results & Export' && <section className="panel">
+        <h2>Compare completed runs</h2>
+        <p className="muted">Select 2 to 10 complete runs using the same dataset, date range, session cutoffs, capital, and slippage.</p>
+        {jobs.filter(j=>j.result?.run && j.result?.status==='complete').map(j=>{
+          const rid = String(j.result?.run)
+          const checked=compareIds.includes(rid)
+          const sum = jobSummary(j)
+          return <label key={j.id} className="check" htmlFor={`cmp-${rid}`}>
+            <input id={`cmp-${rid}`} name={`compare_${rid}`} type="checkbox" checked={checked} disabled={busy||(!checked&&compareIds.length>=10)} onChange={e=>{
+              setComparison(null);setError('')
+              setCompareIds(e.target.checked?[...compareIds,rid]:compareIds.filter(x=>x!==rid))
+            }}/>
+            <span>{sum.action} ({sum.dates}, snapshot {sum.snap}) · <code title={rid}>{shortJobId(rid,jobs)}</code>
+              <small className="comparison-config">{runConfiguration(j.request)}</small>
+            </span>
+          </label>
+        })}
+        <button type="button" disabled={compareIds.length<2 || busy} onClick={()=>{
+          setComparison(null);setError('');setBusyAction('compare')
+          request<ComparisonItem[]>('/comparisons',compareIds).then(setComparison).catch(e=>setError(e.message)).finally(()=>setBusyAction(''))
+        }}>{busyAction==='compare'?'Comparing…':'Compare selected runs'}</button>
+        {comparison!==null && <>
+          {comparison[0]?.capital!==undefined && comparison[0]?.slippage_ticks!==undefined &&
+            <p className="muted">Shared basis: starting capital {rupee.format(comparison[0].capital)}, slippage {plural(comparison[0].slippage_ticks,'tick','ticks')}</p>}
+          <div className="scroll"><table><thead><tr><th>Run ID</th><th>Strategy</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th>Status and notes</th></tr></thead><tbody>
+            {comparison.map(item=>{
+              const yamlMap = item.comparison.strategies as Record<string,YamlStrategySummary>|undefined
+              const yamlRep = yamlMap ? yamlMap[item.strategy] ?? Object.values(yamlMap)[0] : undefined
+              const net = yamlRep ? yamlRep.performance?.net_pnl : item.comparison.net_pnl as number|undefined
+              const count = yamlRep ? yamlRep.performance?.trade_count : item.comparison.trades as number|undefined
+              const note = yamlRep
+                ? `${humanStatus(yamlRep.decision_status)}${yamlRep.decision_reasons.length?': '+yamlRep.decision_reasons.map(humanReason).join('; '):''}`
+                : (item.comparison.warnings as string[]|undefined)?.join('; ') || 'Python replay complete'
+              return <tr key={item.id}><td className="mono">{item.id.slice(0,8)}</td><td className="wrap">{item.strategy}</td><td className="num">{count!==undefined?intFmt.format(count):'—'}</td><td className={`num ${net!==undefined?(net>=0?'pos':'neg'):''}`}>{net!==undefined?rupee.format(net):'—'}</td><td className="wrap">{note}</td></tr>
+            })}
+          </tbody></table></div>
+          <details><summary>Raw comparison (JSON)</summary><pre>{JSON.stringify(comparison,null,2)}</pre></details>
+        </>}
+      </section>}
+
+      <section className="panel jobs-panel">
+        <h2>Recent jobs</h2>
+        {!loaded ? <p className="muted" aria-live="polite">Loading jobs…</p> : jobs.length===0 ? <div className="actions">
+          <p className="muted" style={{margin:0}}>No jobs yet. Import a snapshot or run a March pilot backtest.</p>
+          <button type="button" onClick={()=>navigate('Data Manager')}>Open Data Manager</button>
+        </div> : <>
+          <div className="scroll"><table><thead><tr><th>Action or strategy</th><th>Dates</th><th>Snapshot</th><th>ID</th><th>Status</th></tr></thead><tbody>
+            {visibleJobs.map(j=>{
+              const s = jobSummary(j)
+              const st = j.result?.status==='incomplete'?'incomplete':j.status
+              return <tr key={j.id}>
+                <td><button type="button" onClick={()=>{navigate('Results & Export',j.id);selectJob(j.id)}}>{s.action}</button></td>
+                <td className="mono nowrap">{s.dates}</td>
+                <td className="mono nowrap">{s.snap}</td>
+                <td className="mono nowrap" title={j.id}>{shortJobId(j.id, jobs)}</td>
+                <td><span className={`badge ${statusTone(st)}`}>{humanStatus(st)}</span></td>
+              </tr>
+            })}
+          </tbody></table></div>
+          {jobs.length>JOBS_PAGE_SIZE && <div className="actions">
+            <button type="button" disabled={!jobsPage} onClick={()=>setJobsPage(p=>p-1)}>Previous jobs</button>
+            <span className="muted mono">{intFmt.format(jobsPage*JOBS_PAGE_SIZE+1)}–{intFmt.format(Math.min((jobsPage+1)*JOBS_PAGE_SIZE,jobs.length))} of {intFmt.format(jobs.length)}</span>
+            <button type="button" disabled={(jobsPage+1)*JOBS_PAGE_SIZE>=jobs.length} onClick={()=>setJobsPage(p=>p+1)}>Next jobs</button>
+          </div>}
+        </>}
+      </section>
+    </main>
+  </div>
+}
+
+createRoot(document.getElementById('root')!).render(<App/>)

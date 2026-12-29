@@ -231,9 +231,10 @@ def evaluate_previous_day_breakout(
     square_off_cutoff: str = "15:10",
     side_filter: Literal["BOTH", "CE", "PE"] = "BOTH",
     strike_offset: int = 0,
+    session_grid: range | None = None,
 ) -> EvaluationResult:
     """Third opt-in fixture rule: break of prior full trading session high/low."""
-    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff)
+    t_exit, _ = validate_cutoffs(exit_at, square_off_cutoff, session_grid=session_grid)
     if rr <= 0:
         raise ValueError("rr must be > 0")
     if not context.prior_sessions:

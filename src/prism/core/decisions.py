@@ -139,9 +139,16 @@ def validate_cutoffs(
     square_off_cutoff: str,
     *,
     entry_until: str | None = None,
+    session_grid: range | None = None,
 ) -> tuple[time, time]:
     t_exit = parse_hhmm(exit_at, "exit_at")
     t_cutoff = parse_hhmm(square_off_cutoff, "square_off_cutoff")
+    if session_grid is not None:
+        first, end = map(ts_to_ist_time, (session_grid.start, session_grid.stop))
+        entry = parse_hhmm(entry_until, "entry_until") if entry_until is not None else None
+        if not (first < t_exit < t_cutoff < end and (entry is None or first < entry < t_exit)):
+            raise ValueError("Trading cutoffs must fit inside verified session hours")
+        return t_exit, t_cutoff
     if t_exit > MAX_EXIT_AT:
         raise ValueError(f"exit_at must be <= 15:05 IST (got {exit_at})")
     if t_cutoff > MAX_SQUARE_OFF_CUTOFF:
