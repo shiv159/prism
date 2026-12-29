@@ -401,6 +401,25 @@ def _check_ohlc_conflicts(
             )
 
 
+def _bulk_insert_ignore(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    columns: tuple[str, ...],
+    records: list[tuple],
+    *,
+    chunk_size: int = 500,
+) -> None:
+    if not records:
+        return
+    col_sql = ", ".join(columns)
+    row_ph = "(" + ", ".join("?" for _ in columns) + ")"
+    for start in range(0, len(records), chunk_size):
+        chunk = records[start : start + chunk_size]
+        values_sql = ", ".join(row_ph for _ in chunk)
+        flat = [value for row in chunk for value in row]
+        con.execute(f"INSERT OR IGNORE INTO {table} ({col_sql}) VALUES {values_sql}", flat)
+
+
 def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None:
     now_epoch = int(datetime.now(timezone.utc).timestamp())
     for item in results:
@@ -444,12 +463,10 @@ def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None
                     [(r[1], (r[2], r[3], r[4], r[5])) for r in records],
                     existing,
                 )
-                con.executemany(
-                    """
-                    INSERT OR IGNORE INTO index_1m
-                    (underlying, ts, open, high, low, close, volume, open_interest)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                _bulk_insert_ignore(
+                    con,
+                    "index_1m",
+                    ("underlying", "ts", "open", "high", "low", "close", "volume", "open_interest"),
                     records,
                 )
         elif case["route"] == "rollingoption":
@@ -528,13 +545,13 @@ def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None
                             f"{case['underlying']} {case['expiry']}#{case['code']} strike={r[11]} "
                             f"{case['side']} ts={r[5]}: existing={dated_existing[key]}, incoming={ohlc}"
                         )
-                con.executemany(
-                    """
-                    INSERT OR IGNORE INTO opt_rolling_1m
-                    (underlying, expiry_flag, expiry_code, rel_strike, opt_type, ts,
-                     open, high, low, close, volume, strike, spot, iv, oi)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                _bulk_insert_ignore(
+                    con,
+                    "opt_rolling_1m",
+                    (
+                        "underlying", "expiry_flag", "expiry_code", "rel_strike", "opt_type", "ts",
+                        "open", "high", "low", "close", "volume", "strike", "spot", "iv", "oi",
+                    ),
                     records,
                 )
         else:
