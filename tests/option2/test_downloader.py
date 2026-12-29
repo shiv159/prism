@@ -532,7 +532,7 @@ def test_download_history_fails_closed_on_conflicting_ohlc_overlap_without_retry
     def conflicting_handler(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
         payload = _intraday_payload([ts0, ts1])
-        payload["open"] = [24111.0, 24000.0]
+        payload["open"] = [24008.0, 24000.0]
         return httpx.Response(200, json=payload)
 
     res = download_history(
@@ -618,3 +618,118 @@ def test_downloaded_coverage_normalizes_opt_type_dedupes_and_validates_band(tmp_
             preview_history(db_path, "2026-03-02", "2026-03-02", bad_band)
         with pytest.raises(ValueError, match="strike_band"):
             downloaded_coverage(db_path, "2026-03-02", "2026-03-02", bad_band)
+
+
+def test_dhan_manifest_validate_rejects_corrupted_bars():
+    from prism.data import dhan_manifest
+
+    ts0 = 1774410300  # 2026-03-25 09:15 IST
+    valid_spot = {
+        "timestamp": [ts0], "open": [24000.0], "high": [24010.0],
+        "low": [23990.0], "close": [24005.0], "volume": [100], "open_interest": [0],
+    }
+    dhan_manifest.validate(valid_spot, False, expected_start="2026-03-25", expected_end="2026-03-26")
+
+    # Exact integral float timestamps match Dhan v2 intraday responses.
+    dhan_manifest.validate(valid_spot | {"timestamp": [float(ts0)]}, False, expected_start="2026-03-25", expected_end="2026-03-26")
+
+    bad_cases = [
+        valid_spot | {"low": [0.0]},
+        valid_spot | {"high": [23995.0]},
+        valid_spot | {"low": [24002.0]},
+        valid_spot | {"volume": [-1]},
+        valid_spot | {"open": [True]},
+        valid_spot | {"timestamp": [ts0 + 1]},
+        valid_spot | {"timestamp": [float(ts0) + 0.5]},
+        valid_spot | {"timestamp": [True]},
+        valid_spot | {"open_interest": [-5]},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            dhan_manifest.validate(bad, False, expected_start="2026-03-25", expected_end="2026-03-26")
+
+    with pytest.raises(ValueError, match="out-of-window"):
+        dhan_manifest.validate(valid_spot, False, expected_start="2026-03-26", expected_end="2026-03-27")
+
+    bad_opt = {
+        "timestamp": [ts0], "open": [100.0], "high": [105.0], "low": [95.0], "close": [102.0],
+        "volume": [10], "strike": [24000.0], "spot": [24000.0], "iv": [14.0], "oi": [500],
+    }
+    for key, val in [("strike", [0.0]), ("spot", [-1.0]), ("iv", [-0.1]), ("oi", [-1])]:
+        with pytest.raises(ValueError):
+            dhan_manifest.validate(bad_opt | {key: val}, True)
+
+
+def test_download_history_handles_http200_error_and_out_of_window(tmp_path: Path) -> None:
+    from prism.data.downloader import download_history
+
+    # HTTP 200 embedded 805 throttle retries cleanly and succeeds when next attempt returns valid bars.
+    db_path = tmp_path / "http200.duckdb"
+    attempts = {"n": 0}
+
+    def throttle_once(req: httpx.Request) -> httpx.Response:
+        if "intraday" in str(req.url):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return httpx.Response(200, json={"status": "failure", "errorCode": "805", "errorMessage": "rate limit"})
+            return httpx.Response(200, json=_intraday_payload([1774410300]))
+        body = json.loads(req.content)
+        side = "CE" if body["drvOptionType"] == "CALL" else "PE"
+        return httpx.Response(200, json=_rolling_payload(side, [1774410300]))
+
+    res = download_history(
+        _creds(), db_path, "2026-03-25", "2026-03-25", strike_band=0,
+        transport=_mock_transport(throttle_once), check_market_hours=False,
+        max_retries=1, min_spacing_s=0.0, pause_fn=lambda _: None,
+    )
+    assert res["status"] == "COMPLETE"
+    assert res["retries_used"] == 1
+
+    # Out-of-window bar fails closed without writing to index_1m or download_log.
+    db_bad = tmp_path / "oow.duckdb"
+
+    def wrong_day(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_intraday_payload([1773028500]))  # 2026-03-09, not 2026-03-25
+
+    res_bad = download_history(
+        _creds(), db_bad, "2026-03-25", "2026-03-25", strike_band=0,
+        transport=_mock_transport(wrong_day), check_market_hours=False,
+        max_retries=0, min_spacing_s=0.0, pause_fn=lambda _: None,
+    )
+    assert res_bad["status"] == "INCOMPLETE"
+    assert "out-of-window" in (res_bad["stopped_reason"] or "")
+    with duckdb.connect(str(db_bad), read_only=True) as con:
+        assert con.execute("SELECT COUNT(*) FROM index_1m").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM download_log").fetchone()[0] == 0
+
+
+def test_store_raw_duckdb_rejects_strike_and_cross_offset_conflicts(tmp_path: Path) -> None:
+    from prism.data.downloader import OHLCConflictError
+
+    db_path = tmp_path / "cross.duckdb"
+    ts0 = 1774410300
+    base = {
+        "case": {
+            "route": "rollingoption", "day": "2026-03-25", "end": "2026-03-26",
+            "underlying": "NIFTY", "expiry": "WEEK", "code": 1, "offset": 0, "side": "CE",
+        },
+        "endpoint": "https://api.dhan.co/v2/charts/rollingoption",
+        "params": {"req": 1},
+        "row": _rolling_payload("CE", [ts0])["data"]["ce"],
+    }
+    store_raw_duckdb(db_path, [base])
+
+    bad_strike_row = _rolling_payload("CE", [ts0])["data"]["ce"]
+    bad_strike_row["strike"] = [24050.0]
+    with pytest.raises(OHLCConflictError, match="Conflicting strike duplicate"):
+        store_raw_duckdb(db_path, [base | {"params": {"req": 2}, "row": bad_strike_row}])
+
+    bad_cross_row = _rolling_payload("CE", [ts0])["data"]["ce"]
+    bad_cross_row["close"] = [199.0]
+    cross_item = base | {
+        "case": base["case"] | {"offset": 1},
+        "params": {"req": 3},
+        "row": bad_cross_row,
+    }
+    with pytest.raises(OHLCConflictError, match="cross-offset OHLC duplicate"):
+        store_raw_duckdb(db_path, [cross_item])

@@ -476,22 +476,58 @@ def _insert_results(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None
             if records:
                 min_ts = min(r[5] for r in records)
                 max_ts = max(r[5] for r in records)
+                existing_rows = con.execute(
+                    """
+                    SELECT ts, open, high, low, close, strike FROM opt_rolling_1m
+                    WHERE underlying = ? AND expiry_flag = ? AND expiry_code = ?
+                      AND rel_strike = ? AND opt_type = ? AND ts BETWEEN ? AND ?
+                    """,
+                    [case["underlying"], case["expiry"], int(case["code"]), int(case["offset"]), case["side"], min_ts, max_ts],
+                ).fetchall()
                 existing = {
                     int(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
-                    for r in con.execute(
-                        """
-                        SELECT ts, open, high, low, close FROM opt_rolling_1m
-                        WHERE underlying = ? AND expiry_flag = ? AND expiry_code = ?
-                          AND rel_strike = ? AND opt_type = ? AND ts BETWEEN ? AND ?
-                        """,
-                        [case["underlying"], case["expiry"], int(case["code"]), int(case["offset"]), case["side"], min_ts, max_ts],
-                    ).fetchall()
+                    for r in existing_rows
                 }
+                existing_strikes = {int(r[0]): float(r[5]) for r in existing_rows}
+                for r in records:
+                    ts_val, strike_val = r[5], r[11]
+                    if ts_val in existing_strikes and not math.isclose(existing_strikes[ts_val], strike_val, rel_tol=0.0, abs_tol=1e-9):
+                        raise OHLCConflictError(
+                            f"Conflicting strike duplicate for opt_rolling_1m {case['underlying']} "
+                            f"{case['expiry']}#{case['code']} {case['offset']} {case['side']} ts={ts_val}: "
+                            f"existing={existing_strikes[ts_val]}, incoming={strike_val}"
+                        )
                 _check_ohlc_conflicts(
                     f"opt_rolling_1m {case['underlying']} {case['expiry']}#{case['code']} {case['offset']} {case['side']}",
                     [(r[5], (r[6], r[7], r[8], r[9])) for r in records],
                     existing,
                 )
+                # Also reject cross-rel_strike OHLC conflicts for the same dated contract/timestamp.
+                unique_strikes = sorted({r[11] for r in records})
+                placeholders = ", ".join("?" for _ in unique_strikes)
+                dated_existing = {
+                    (float(r[0]), int(r[1])): (float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+                    for r in con.execute(
+                        f"""
+                        SELECT strike, ts, open, high, low, close FROM opt_rolling_1m
+                        WHERE underlying = ? AND expiry_flag = ? AND expiry_code = ?
+                          AND opt_type = ? AND ts BETWEEN ? AND ? AND strike IN ({placeholders})
+                        """,
+                        [
+                            case["underlying"], case["expiry"], int(case["code"]),
+                            case["side"], min_ts, max_ts, *unique_strikes,
+                        ],
+                    ).fetchall()
+                }
+                for r in records:
+                    key = (r[11], r[5])
+                    ohlc = (r[6], r[7], r[8], r[9])
+                    if key in dated_existing and not _ohlc_equal(dated_existing[key], ohlc):
+                        raise OHLCConflictError(
+                            f"Conflicting cross-offset OHLC duplicate for opt_rolling_1m "
+                            f"{case['underlying']} {case['expiry']}#{case['code']} strike={r[11]} "
+                            f"{case['side']} ts={r[5]}: existing={dated_existing[key]}, incoming={ohlc}"
+                        )
                 con.executemany(
                     """
                     INSERT OR IGNORE INTO opt_rolling_1m
@@ -805,9 +841,12 @@ def download_history(
                     continue
 
                 succeeded = False
+                retry_delay_override: float | None = None
                 for attempt in range(max_retries + 1):
                     if (requests_sent > 0 or attempt > 0) and min_spacing_s > 0:
-                        pause_fn(min_spacing_s * (attempt + 1))
+                        wait_s = retry_delay_override if retry_delay_override is not None else min_spacing_s * (attempt + 1)
+                        pause_fn(wait_s)
+                    retry_delay_override = None
                     if attempt > 0:
                         retries_used += 1
                     requests_sent += 1
@@ -824,14 +863,34 @@ def download_history(
                     if response.status_code == 200:
                         try:
                             payload = response.json()
+                        except ValueError as exc:
+                            stopped_reason = f"schema mismatch: {type(exc).__name__}"
+                            break
+                        if isinstance(payload, dict) and (
+                            str(payload.get("status", "")).lower() == "failure"
+                            or payload.get("errorCode") is not None
+                            or payload.get("code") is not None
+                        ):
+                            err_code, err_msg = _extract_error_info(response, creds)
+                            mapped = map_dhan_error(err_code, fallback="HTTP 200 error payload")
+                            stopped_reason = f"HTTP 200: {mapped}" + (f" [{err_msg}]" if err_msg else "")
+                            if str(err_code or "").strip() in ("805", "RL001", "DH-904"):
+                                continue
+                            break
+                        try:
                             is_rolling = case["route"] == "rollingoption"
                             row = payload["data"][case["side"].lower()] if is_rolling else payload
                             if row is None:
                                 raise ValueError("rollingoption side payload is null")
-                            dhan_manifest.validate(row, is_rolling)
+                            dhan_manifest.validate(
+                                row,
+                                is_rolling,
+                                expected_start=case["day"],
+                                expected_end=case["end"],
+                            )
                             _normalize_ts_list(row["timestamp"])
                         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                            stopped_reason = f"schema mismatch: {type(exc).__name__}"
+                            stopped_reason = f"schema mismatch: {type(exc).__name__} ({exc})"
                             break
                         con.begin()
                         try:
@@ -857,6 +916,14 @@ def download_history(
                     stopped_reason = f"HTTP {response.status_code}: {mapped}" + (f" [{err_msg}]" if err_msg else "")
                     if response.status_code not in (429, 500, 502, 503, 504):
                         break
+                    raw_retry = response.headers.get("Retry-After")
+                    if raw_retry:
+                        try:
+                            parsed_retry = float(raw_retry)
+                            if math.isfinite(parsed_retry) and parsed_retry > 0:
+                                retry_delay_override = min(parsed_retry, 60.0)
+                        except ValueError:
+                            pass
 
                 if not succeeded:
                     window_failed = True
