@@ -1,0 +1,251 @@
+"""Build compact validation reports from saved run evidence."""
+from datetime import date
+from pathlib import Path
+
+import duckdb
+import yaml
+from research.data import key
+
+from research.experiments import end_month, shift
+from research.optimize import DEFAULT_WEIGHTS, rank
+from research.parameters import declaration
+from research.service import metrics, read, run_backtest
+from research.validation import analyze, capture, trade_metrics
+
+
+def trial(folder):
+    record = read(folder / "trial.json")
+    record["id"] = folder.name
+    record["path"] = str(folder)
+    config = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+    record["execution"] = config["execution"]
+    definition = next((item for item in config.get("strategies", [])
+                       if item["id"] == record["request"]["strategy"]), None)
+    record["engine"] = "yaml" if definition else "python"
+    scripts = list((folder / "plugins").glob("*.py"))
+    record["parameters"] = (definition.get("parameters", {}) if definition else
+                            declaration(scripts[0].read_text(encoding="utf-8"))[1] if len(scripts) == 1
+                            else record["request"].get("parameters", {}))
+    stress = folder.with_name(folder.name + "-stress") / "trial.json"
+    if stress.exists():
+        candidate = read(stress)
+        if candidate["status"] == "complete" and candidate["sessions"] == record["sessions"]:
+            record["stress"] = candidate["trades"]
+    return record
+
+
+def benchmark_history(root, folder):
+    history = {}
+    if (folder / "market.duckdb").exists():
+        with duckdb.connect(str(folder / "market.duckdb"), read_only=True) as db:
+            closes = db.execute("""
+                SELECT CAST(timezone('Asia/Kolkata', to_timestamp(ts)) AS DATE) AS day,
+                       arg_max(close, ts)
+                FROM index_1m WHERE underlying = 'NIFTY' GROUP BY day ORDER BY day
+            """).fetchall()
+        history["nifty"] = {day.isoformat(): close / previous - 1
+                            for (_, previous), (day, close) in zip(closes, closes[1:])
+                            if previous and close}
+    path = root / "evidence" / "risk-free-daily.json"
+    if path.exists():
+        rates = read(path)
+        history["risk_free"] = {day: value for day, value in rates.items()
+                                if isinstance(value, (int, float)) and -1 < value < 1}
+    return history
+
+
+def saved_trial(folder, result, spec):
+    path = folder / "trial.json"
+    if not path.exists():
+        config = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+        capital = config["account"]["capital"]
+        capture(folder, result, spec, capital)
+    return trial(folder)
+
+
+def archived_trials(root, anchor):
+    """Find prior baseline trials in the same family and evidence window."""
+    fields = ("strategy", "dataset", "start", "end", "selector", "special_sessions")
+    expected = tuple(anchor["request"].get(field) or None for field in fields)
+    counts = {}
+    candidates = []
+    for receipt in sorted((root / "trial-registry").glob("*.json")):
+        record = read(receipt)
+        path = Path(record["path"])
+        if (path == Path(anchor["path"]) or path.name.endswith("-stress")
+                or path.name.startswith("scenario-") or record["slippage"] is not None
+                or record["entry_delay"] or record["brokerage_factor"] != 1
+                or not path.is_relative_to(root / "runs")):
+            continue
+        spec = record["request"]
+        if tuple(spec.get(field) or None for field in fields) != expected:
+            continue
+        status = record["status"]
+        counts[status] = counts.get(status, 0) + 1
+        if status == "complete" and (path / "trial.json").exists():
+            previous = trial(path)
+            if previous["capital"] == anchor["capital"] and previous["execution"] == anchor["execution"]:
+                candidates.append(previous)
+    return candidates, counts
+
+
+def build_report(root, target, source_job, profile, progress):
+    spec = source_job["request"]
+    saved = source_job["result"]
+    source = root / "runs" / source_job["id"]
+    experiment = source_job["operation"] == "experiment"
+    run = spec["run"] if experiment else spec
+    ranking_settings = spec if experiment else {
+        "weights": DEFAULT_WEIGHTS, "minimum_trades": 30, "maximum_drawdown": 25,
+    }
+    windows = []
+    rows = []
+    if not experiment:
+        rows = [saved_trial(source, saved, run)]
+        windows.append(("Backtest", rows, source.name, source))
+    else:
+        for folder in sorted(source.iterdir()):
+            if not folder.is_dir() or not (folder.name == "training" or
+                                           folder.name == "final-training" or
+                                           folder.name.startswith("fold-")):
+                continue
+            if folder.name == "training":
+                selection = saved
+            elif folder.name == "final-training":
+                selection = saved.get("final_selection", {})
+            else:
+                n = int(folder.name.rsplit("-", 1)[1])
+                folds = saved.get("folds", [])
+                selection = folds[n].get("selection", {}) if n < len(folds) else {}
+            candidates = [path for path in sorted(folder.glob("variant-*"))
+                          if not path.name.endswith("-stress") and (path / "finished.json").exists()]
+            if not candidates:
+                continue
+            rows = [saved_trial(path, read(path / "finished.json"), read(path / "request.json"))
+                    for path in candidates]
+            winner = next(iter(selection.get("ranked", [])), {})
+            windows.append((folder.name, rows, winner.get("id"), candidates[0]))
+        if spec["walk_forward"] and rows:
+            development_end = str(end_month(shift(date.fromisoformat(run["start"]), 47)))
+            scores, development_rows = [], []
+            for i, row in enumerate(rows):
+                progress(f"Four-year replay {i + 1}/{len(rows)}")
+                request = run | {"end": development_end,
+                                 "parameters": row["request"].get("parameters", {})}
+                path = target / "development" / f"variant-{i:03}"
+                frozen = Path(row["path"])
+                result = run_backtest(root, path, request, capital=row["capital"], frozen=frozen)
+                stress = None
+                if result["status"] == "complete" and spec["weights"].get("stressed_pnl"):
+                    adverse = path.with_name(path.name + "-stress")
+                    stressed = run_backtest(root, adverse, request, capital=row["capital"],
+                                            slippage=4, frozen=frozen)
+                    if stressed["status"] == "complete":
+                        stress = metrics(adverse, stressed, None, request, row["capital"])["net_pnl"]
+                development_rows.append(saved_trial(path, result, request))
+                scores.append(metrics(path, result, stress, request, row["capital"]))
+            ranking = rank(scores, spec["weights"], spec["minimum_trades"], spec["maximum_drawdown"])
+            winner = next(iter(ranking["ranked"]), {}).get("id")
+            windows.insert(0, ("Four-year development", development_rows, winner,
+                               target / "development" / "variant-000"))
+    reports = []
+    for label, candidates, chosen, folder in windows:
+        progress(f"Analyzing {label}")
+        prior, attempts = archived_trials(root, candidates[0])
+        winner = next((row for row in candidates if row["id"] == chosen
+                       and row["daily_returns"] is not None), None)
+        distinct = {}
+        for row in ([winner] if winner else []) + candidates + prior:
+            parameters = tuple(sorted(row["parameters"].items()))
+            distinct.setdefault(parameters, row | {"id": row["path"]})
+        records = list(distinct.values())
+        benchmark = benchmark_history(root, folder)
+        details = analyze(records, ranking_settings, winner["path"] if winner else None,
+                          benchmark, progress, profile.get("simulation"))
+        details["archived_attempts"] = attempts
+        if winner:
+            details["basis"] = key({
+                "capital": winner["capital"], "execution": winner["execution"], "engine": winner["engine"],
+                "special_sessions": winner["request"].get("special_sessions") or {},
+            })
+            details["monthly_returns"] = monthly_returns(winner)
+            details["regimes"] = regimes(winner, benchmark.get("nifty", {}))
+            days = set(winner["sessions"])
+            details["performance"] = trade_metrics(winner, days)
+            details["parameters"] = winner["parameters"]
+            details["parameter_grid"] = [
+                {"parameters": row["parameters"],
+                 "pnl": sum(pnl for _, pnl in row["trades"])}
+                for row in records if row["daily_returns"] is not None
+            ]
+            neighbors = adjacent_variants(details["parameters"], details["parameter_grid"])
+            details["stability"] = (sum(row["pnl"] > 0 for row in neighbors) / len(neighbors)
+                                    if neighbors else None)
+            details["concentration"] = sum(sorted(winner["daily_returns"], reverse=True)[:5])
+            if label in ("Backtest", "training", "Four-year development"):
+                details["stress"] = stress_tests(root, target / "stress", winner, progress)
+                details["stress_baseline_delta"] = (
+                    round(details["stress"][0]["pnl"] - details["performance"]["net_pnl"], 2)
+                    if details["stress"][0]["pnl"] is not None else None
+                )
+        reports.append({"label": label, **details})
+    return {"strategy": run["strategy"], "dataset": run["dataset"], "source": source_job["id"],
+            "profile": profile, "windows": reports, "holdout": saved.get("holdout"),
+            "folds": [{k: v for k, v in fold.items() if k != "selection"}
+                      for fold in saved.get("folds", [])]}
+
+
+def adjacent_variants(selected, rows):
+    neighbors = []
+    for key, value in selected.items():
+        same_axis = [row for row in rows if row["parameters"].keys() == selected.keys()
+                     and all(v == row["parameters"][k] for k, v in selected.items() if k != key)]
+        below = [row for row in same_axis if row["parameters"][key] < value]
+        above = [row for row in same_axis if row["parameters"][key] > value]
+        if below:
+            neighbors.append(max(below, key=lambda row: row["parameters"][key]))
+        if above:
+            neighbors.append(min(above, key=lambda row: row["parameters"][key]))
+    return neighbors
+
+
+def monthly_returns(trial_record):
+    totals = {}
+    for day, value in zip(trial_record["sessions"], trial_record["daily_returns"], strict=True):
+        totals[day[:7]] = totals.get(day[:7], 0.0) + value
+    return list(totals.items())
+
+
+def regimes(trial_record, index_returns):
+    totals = {}
+    for day, pnl in zip(trial_record["sessions"], trial_record["daily_returns"], strict=True):
+        if day not in index_returns:
+            continue
+        change = index_returns[day]
+        label = "NIFTY up ≥1%" if change >= .01 else "NIFTY down ≥1%" if change <= -.01 else "NIFTY within ±1%"
+        row = totals.setdefault(label, {"sessions": 0, "return": 0.0})
+        row["sessions"] += 1
+        row["return"] += pnl
+    return totals
+
+
+def stress_tests(root, target, winner, progress):
+    request, capital = winner["request"], winner["capital"]
+    results = []
+    scenarios = [(f"{ticks} ticks slippage", {"slippage": ticks}) for ticks in (2, 4, 6, 10)]
+    scenarios += [(f"{delay}-candle additional delay", {"entry_delay": delay}) for delay in (1, 2)]
+    scenarios += [(f"{factor:g}× brokerage", {"brokerage_factor": factor}) for factor in (1.5, 2)]
+    for index, (label, overrides) in enumerate(scenarios):
+        progress(f"Execution stress · {label}")
+        path = target / f"scenario-{index}"
+        try:
+            outcome = run_backtest(root, path, request, capital=capital, frozen=Path(winner["path"]),
+                                   **overrides)
+        except (OSError, ValueError) as error:
+            results.append({"scenario": label, "pnl": None, "reason": str(error)})
+            continue
+        results.append({"scenario": label, "pnl":
+                        metrics(path, outcome, None, request, capital)["net_pnl"]
+                        if outcome["status"] == "complete" else None,
+                        "reason": None if outcome["status"] == "complete" else "Incomplete replay evidence"})
+    return results

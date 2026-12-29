@@ -28,3 +28,13 @@ The original March snapshot lacks two dated contract terms. A separate snapshot 
 Download preview counts calendar-eligible requests and consults available request checkpoints. Download coverage reports sparse series separately from successful requests. Restarting a job resumes missing requests at batch checkpoints. A cached response with gaps remains in the coverage report until independent minute-level evidence supports a repair.
 
 The five-year pipeline requires licensed matching market history and independent dated evidence. Real five-year scale measurements and external-provider verification are still pending.
+
+## Strategy validation
+
+Open a completed backtest or experiment in Validation Lab and select **Run validation**. A walk-forward report includes a common four-year replay across the strategy family and the saved rolling training windows. The final year remains sealed until you explicitly evaluate it. A short dataset can still produce execution stress and performance results. Each statistical check shows why it lacks evidence when it cannot produce an estimate.
+
+The research root stores trial receipts under `trial-registry`, daily return evidence beside completed runs and the global thresholds and simulation settings in `validation-profile.json`. A report preserves the profile version it used. Daily strategy returns use net profit on the date a trade closes, divided by starting capital. A verified session without a close has a zero return.
+
+White's Reality Check uses zero as its primary benchmark and shows NIFTY and risk-free comparisons when the full window is covered. The NIFTY comparison uses daily spot closes from the same snapshot and includes overnight exposure. To supply a risk-free series, place `risk-free-daily.json` in the research root's `evidence` directory. Provide a JSON object keyed by ISO trading date with historical daily return fractions. A yield quoted on an annual basis needs to be converted before use.
+
+The **Statistical Evidence** tab shows within-family results. Weighted and Sharpe PBO use the same block splits and report how many splits each can rank. A conditional result from partial evidence carries a warning. Validation thresholds are advisory. Download a JSON report from Validation Lab for the exact figures, evidence counts and profile settings.

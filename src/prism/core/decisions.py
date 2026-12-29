@@ -228,9 +228,9 @@ def evaluate_exit_trigger(
     )
 
 
-def entry_block(strategy, signal_ts, fill_ts, trades, pnl):
-    """Use the next minute only, with limits scoped to the current session."""
-    if fill_ts != signal_ts + MINUTE_SECONDS or ts_to_ist_date(
+def entry_block(strategy, signal_ts, fill_ts, trades, pnl, *, entry_delay=0):
+    """Require the scheduled fill minute within the current session."""
+    if fill_ts != signal_ts + (1 + entry_delay) * MINUTE_SECONDS or ts_to_ist_date(
         signal_ts
     ) != ts_to_ist_date(fill_ts):
         return "missing_entry_minute"

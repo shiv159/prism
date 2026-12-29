@@ -32,6 +32,43 @@ def saved_run(tmp_path, *, status="complete", **spec):
     return identity, folder
 
 
+def test_validation_profile_versions_and_bounds(api):
+    profile = api.get("/api/v1/validation/profile").json()
+    assert profile["version"] == 1
+    assert profile["simulation"]["bootstrap"] == 5000
+    profile["thresholds"]["pbo"] = [.05, .1]
+    profile["simulation"]["seed"] = 51
+    saved = api.post("/api/v1/validation/profile", json=profile)
+    assert saved.status_code == 200
+    assert saved.json()["version"] == 2
+    assert api.get("/api/v1/validation/profile").json() == saved.json()
+    profile["thresholds"]["pbo"] = [.3, .1]
+    assert api.post("/api/v1/validation/profile", json=profile).status_code == 422
+    assert api.get("/api/v1/validation/profile").json()["version"] == 2
+
+
+def test_validation_report_preserves_profile_and_partial_evidence(api, tmp_path, monkeypatch):
+    from research import validation_report
+
+    identity, folder = saved_run(tmp_path)
+    spec = {"strategy": "ema", "dataset": "test", "start": "2026-03-02", "end": "2026-03-02"}
+    result = {"status": "complete", "coverage": {"expected_sessions": ["2026-03-02"]}}
+    (folder / "strategy.yaml").write_text("account: {capital: 50000}\nexecution: {slippage_ticks: 2}", encoding="utf-8")
+    directory = tmp_path / "jobs" / identity
+    directory.mkdir(parents=True, exist_ok=True)
+    publish(directory / "job.json", {"id": identity, "operation": "backtest", "status": "complete",
+                                     "request": spec, "result": result})
+    monkeypatch.setattr(validation_report, "stress_tests", lambda *args: [{"scenario": "test", "pnl": 0}])
+    queued = api.post(f"/api/v1/validation/{identity}/report", json={})
+    assert queued.status_code == 202
+    report_id = queued.json()["id"]
+    report = api.get(f"/api/v1/validation/{report_id}/report").json()
+    assert report["profile"]["version"] == 1
+    assert report["windows"][0]["sessions"] == 1
+    assert report["windows"][0]["preliminary"]
+    assert report["windows"][0]["stress"][0]["pnl"] == 0
+
+
 @pytest.mark.parametrize("plugin", [False, True])
 def test_export_receipts_and_checksum(api, tmp_path, monkeypatch, plugin):
     identity, folder = saved_run(tmp_path)

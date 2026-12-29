@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from research.data import database, publish, snapshot
+from research.data import database, key, publish, snapshot
 from research.parameters import declaration, freeze
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -42,14 +42,37 @@ def cli(directory, args, log, timeout=7200, *, special=None):
     return process.returncode
 
 
-def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=None):
+def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=None,
+                 entry_delay=0, brokerage_factor=1, frozen=None):
+    registry = root / "trial-registry"
+    registry.mkdir(exist_ok=True)
+    receipt = registry / (key(str(folder.resolve())) + ".json")
+    record = {"path": str(folder.resolve()), "request": spec, "capital": capital,
+              "slippage": slippage, "entry_delay": entry_delay,
+              "brokerage_factor": brokerage_factor, "status": "running"}
+    publish(receipt, record)
+    try:
+        result = _run_backtest(root, folder, spec, slippage, capital, checkpoint,
+                               entry_delay, brokerage_factor, frozen)
+    except Exception as error:
+        publish(receipt, record | {"status": "failed", "error": str(error)})
+        raise
+    publish(receipt, record | {"status": result["status"]})
+    return result
+
+
+def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay,
+                  brokerage_factor, frozen):
+    from research.validation import capture
+
     folder.mkdir(parents=True, exist_ok=True)
     output = folder / "output"
     if (folder / "finished.json").is_file():
         return read(folder / "finished.json")
     db = folder / "market.duckdb"
     expiry, terms = database(root, spec["dataset"], spec["start"], spec["end"], db)
-    config = yaml.safe_load((PROJECT / "config/strategies.yaml").read_text(encoding="utf-8"))
+    config_path = frozen / "strategy.yaml" if frozen else PROJECT / "config/strategies.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     identifier = spec["strategy"]
     selected = next((item for item in config["strategies"] if item["id"] == identifier), None)
     plugin_dir = folder / "plugins"
@@ -63,17 +86,29 @@ def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=
         selected["parameters"].update(values)
         config["strategies"] = [selected]
     else:
-        from prism.plugins import discover
-
-        plugins, _ = discover(PROJECT / "strategies")
-        if identifier not in plugins:
-            raise ValueError("Unknown strategy")
-        original, source, _ = plugins[identifier]
         plugin_dir.mkdir(exist_ok=True)
-        (plugin_dir / original.name).write_text(freeze(source, spec.get("parameters", {})),
-                                               encoding="utf-8")
+        if frozen:
+            from shutil import copyfile
+
+            scripts = list((frozen / "plugins").glob("*.py"))
+            if len(scripts) != 1:
+                raise ValueError("Frozen plugin source is unavailable")
+            copyfile(scripts[0], plugin_dir / scripts[0].name)
+        else:
+            from prism.plugins import discover
+
+            plugins, _ = discover(PROJECT / "strategies")
+            if identifier not in plugins:
+                raise ValueError("Unknown strategy")
+            original, source, _ = plugins[identifier]
+            (plugin_dir / original.name).write_text(freeze(source, spec.get("parameters", {})),
+                                                   encoding="utf-8")
     if slippage is not None:
         config["execution"]["slippage_ticks"] = slippage
+    if entry_delay:
+        config["execution"]["research_entry_delay"] = entry_delay
+    if brokerage_factor != 1:
+        config["execution"]["brokerage_per_order"] *= brokerage_factor
     if capital is not None:
         config["account"]["capital"] = capital
     cfg = folder / "strategy.yaml"
@@ -106,6 +141,7 @@ def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=
     }
     result = {"status": "incomplete", "coverage": coverage, "readiness": readiness}
     if rc:
+        capture(folder, result, spec, config["account"]["capital"])
         publish(folder / "finished.json", result)
         return result
     if spec.get("selector"):
@@ -124,6 +160,7 @@ def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=
         result["error"] = log.read_text(encoding="utf-8", errors="replace")[-2500:]
     if comparison.is_file():
         result["comparison"] = read(comparison)
+    capture(folder, result, spec, config["account"]["capital"])
     publish(folder / "finished.json", result)
     return result
 
@@ -179,8 +216,12 @@ def export_run(root, folder, target):
     if (folder / "plugins").is_dir():
         args.extend(["--plugins", folder / "plugins"])
     log = folder / "export.log"
+    offset = log.stat().st_size if log.exists() else 0
     if cli(root, args, log):
-        raise ValueError(log.read_text(encoding="utf-8", errors="replace")[-2500:])
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            output = stream.read().decode("utf-8", errors="replace")
+        raise ValueError(output[-2500:])
     receipt = read(target / "release.json")
     if receipt.get("orders_enabled") is not False or receipt.get("live_enabled") is not False:
         raise ValueError("Research export requires an order-disabled Analyzer release")
@@ -188,3 +229,27 @@ def export_run(root, folder, target):
     if len(scripts) != 1:
         raise ValueError("Expected exactly one exported strategy")
     return receipt | {"script": scripts[0].name}
+
+
+def comparable_trades(folder):
+    """Preserve trade economics and timing when refreshing older release evidence."""
+    numbers = ("entry_ts", "exit_ts", "strike", "qty", "entry_price", "exit_price", "net_pnl")
+    return sorted(
+        (str(row.get("opt_type") or row.get("side")).upper(), str(row.get("expiry") or ""),
+         *(Decimal(str(row[key])) for key in numbers))
+        for row in trade_rows(folder)
+    )
+
+
+def export_with_replay(root, folder, target, replay_folder, progress):
+    try:
+        return export_run(root, folder, target)
+    except ValueError as error:
+        if "Source drift detected" not in str(error):
+            raise
+    progress("Replaying the saved snapshot and frozen strategy for current export evidence")
+    spec = read(folder / "request.json")
+    result = run_backtest(root, replay_folder, spec, frozen=folder)
+    if result["status"] != "complete" or comparable_trades(folder) != comparable_trades(replay_folder):
+        raise ValueError("The refreshed replay differs from the saved trades. Review a new backtest before exporting.")
+    return export_run(root, replay_folder, target)

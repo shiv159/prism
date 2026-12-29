@@ -412,6 +412,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
     )
     pending = None
     decision_ts = None
+    entry_delay = int(execution.get("research_entry_delay", 0))
     reserve = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
     loss = 0
     decisions, trades, steps = [], [], []
@@ -419,7 +420,9 @@ def _simulate(source, rms, data, high_first, approximation, cash):
         ts = int(bars.ts.iat[i])
         clock = ts_to_ist_time(ts).strftime("%H:%M")
         p = client.pos
-        if p or pending:
+        if pending and entry_delay and clock >= rms["exit_at"]:
+            pending = None
+        if p or (pending and ts >= decision_ts + (1 + entry_delay) * 60):
             key = p.key if p else pending
             b = client.chain.get(ts, {}).get(key)
             if b is None:
@@ -494,7 +497,8 @@ def _simulate(source, rms, data, high_first, approximation, cash):
             decisions.append(dict(ts=ts, side=side))
             if (
                 not client.pos
-                and ts_to_ist_time(ts + 60).strftime("%H:%M") < rms["entry_until"]
+                and not pending
+                and ts_to_ist_time(ts + (1 + entry_delay) * 60).strftime("%H:%M") < rms["entry_until"]
                 and len(client.runs) < rms["max_trades_per_day"]
                 and loss + reserve + rms["overall_stop_loss"] <= rms["max_daily_loss"]
             ):

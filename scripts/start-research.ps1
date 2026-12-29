@@ -25,7 +25,9 @@ try {
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     Push-Location dashboard
     try {
-        if (!(Test-Path -LiteralPath node_modules)) {
+        if (!(Test-Path -LiteralPath node_modules/echarts/package.json) -or
+            !(Test-Path -LiteralPath node_modules/.package-lock.json) -or
+            (Get-Item package-lock.json).LastWriteTimeUtc -gt (Get-Item node_modules/.package-lock.json).LastWriteTimeUtc) {
             npm.cmd ci
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }

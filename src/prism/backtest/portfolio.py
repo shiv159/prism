@@ -300,6 +300,7 @@ def run_portfolio_backtest(
     session_grids: dict[str, range] | None = None,
     exit_mode: Literal["premium", "spot", "dual"] = "premium",
     fill_priority: Literal["stop_first", "target_first"] = "stop_first",
+    entry_delay: int = 0,
 ) -> PortfolioSummary:
     """Replay one or more strategies across IST sessions with causal next-open fills."""
     from prism.backtest.runner import _trades_to_metrics_frame, metrics
@@ -472,11 +473,12 @@ def run_portfolio_backtest(
             # 1. Fill queued entries (decision_ts < ts) at bar `ts` OPEN against pre-bar-`t` cash.
             for s in strategies:
                 pe = pending_entry[s.name]
-                if pe is None or open_pos[s.name] is not None or carried_unresolved[s.name] or ts <= pe["decision_ts"]:
+                if (pe is None or open_pos[s.name] is not None or carried_unresolved[s.name]
+                        or ts < pe["decision_ts"] + (1 + entry_delay) * 60):
                     continue
                 pending_entry[s.name] = None
                 sig = pe["signal"]
-                reason = entry_block(s, sig.ts, ts, counts[s.name], realized[s.name])
+                reason = entry_block(s, sig.ts, ts, counts[s.name], realized[s.name], entry_delay=entry_delay)
                 if reason or s.name in halted:
                     rejected_signals.append(dict(strategy=s.name, reason=reason or "loss_limit", decision_ts=sig.ts))
                     if reason in ("missing_entry_minute", "expired_contract"):

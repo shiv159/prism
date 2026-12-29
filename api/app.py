@@ -4,8 +4,10 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal
 import json
+from math import isfinite
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from uuid import uuid4, UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -17,7 +19,8 @@ from prism.backtest.selection import validate_selector_target
 from research.data import bounds, create_snapshot, publish, snapshot
 from research.experiments import experiment
 from research.optimize import DEFAULT_WEIGHTS, validate_weights
-from research.service import catalog, cli, export_run, read, run_backtest, trade_rows
+from research.service import catalog, cli, export_with_replay, read, run_backtest, trade_rows
+from research.validation import DEFAULT_PROFILE, DEFAULT_SIMULATION
 
 
 ROOT = Path(os.getenv("PRISM_RESEARCH_DIR", "C:/trading/prism-research")).resolve()
@@ -38,6 +41,8 @@ async def lifespan(app):
 app = FastAPI(title="Prism Research", lifespan=lifespan)
 pool = ThreadPoolExecutor(max_workers=1)
 job_lock = Lock()
+holdout_lock = Lock()
+validation_lock = Lock()
 LOCAL_ORIGINS = {"http://localhost:5173", "http://127.0.0.1:5173",
                  "http://localhost:18765", "http://127.0.0.1:18765"}
 SOURCE = Path(os.getenv("PRISM_IMPORT_DB", "C:/trading/prism-data/market.duckdb"))
@@ -118,6 +123,18 @@ class Experiment(BaseModel):
 
 class Export(BaseModel):
     run: UUID
+
+
+class ValidationSimulation(BaseModel):
+    blocks: int = Field(default=16, ge=4, le=16, multiple_of=2)
+    bootstrap: int = Field(default=5000, ge=100, le=20000)
+    monte_carlo: int = Field(default=10000, ge=100, le=20000)
+    seed: int = Field(default=42, ge=0, le=2**32-1)
+
+
+class ValidationProfile(BaseModel):
+    thresholds: dict[str, tuple[float, float]]
+    simulation: ValidationSimulation = Field(default_factory=ValidationSimulation)
 
 
 def enqueue(operation, payload, work):
@@ -260,6 +277,93 @@ def jobs():
              key=lambda f: f.stat().st_mtime, reverse=True)[:100]]
 
 
+@app.get(PREFIX + "/validation/profile")
+def validation_profile():
+    source = ROOT / "validation-profile.json"
+    defaults = {"version": 1, "thresholds": DEFAULT_PROFILE, "simulation": DEFAULT_SIMULATION}
+    return defaults | read(source) if source.exists() else defaults
+
+
+@app.post(PREFIX + "/validation/profile")
+def save_validation_profile(profile: ValidationProfile):
+    thresholds = profile.thresholds
+    if thresholds.keys() != DEFAULT_PROFILE.keys():
+        raise ValueError("Provide every validation threshold")
+    for key, (passed, review) in thresholds.items():
+        limit = 100 if key == "drawdown" else 1
+        increasing = key in ("pbo", "reality_check", "drawdown")
+        if (not all(isfinite(n) and 0 <= n <= limit for n in (passed, review))
+                or (passed > review if increasing else passed < review)):
+            raise ValueError(f"Invalid threshold range for {key}")
+    with job_lock:
+        settings = profile.model_dump() | {"version": validation_profile()["version"] + 1}
+        publish(ROOT / "validation-profile.json", settings)
+    return settings
+
+
+@app.post(PREFIX + "/validation/{identity}/report", status_code=202)
+def validate_research(identity: UUID, _: dict):
+    from research.validation_report import build_report
+
+    source = job(identity)
+    if source["status"] != "complete" or source["operation"] not in ("experiment", "backtest"):
+        raise ValueError("Choose a completed backtest or experiment")
+    profile = validation_profile()
+    def work(report_id, progress):
+        folder = ROOT / "runs" / report_id
+        folder.mkdir(parents=True, exist_ok=True)
+        report = build_report(ROOT, folder, source, profile, progress)
+        publish(folder / "validation.json", report)
+        return {"report": report_id, "strategy": report["strategy"], "source": identity.hex}
+    with validation_lock:
+        for existing in jobs():
+            if (existing["operation"] == "validation"
+                    and existing["request"].get("run") == identity.hex
+                    and existing["status"] in ("queued", "running")):
+                return existing
+        return enqueue("validation", {"run": identity.hex}, work)
+
+
+@app.get(PREFIX + "/validation/{identity}/report")
+def validation_report(identity: UUID):
+    return read(ROOT / "runs" / identity.hex / "validation.json")
+
+
+@app.post(PREFIX + "/validation/{identity}/holdout", status_code=202)
+def open_holdout(identity: UUID, _: dict):
+    from datetime import date
+    from research.experiments import shift
+    from research.service import metrics
+
+    source = job(identity)
+    if source["operation"] != "experiment" or source["status"] != "complete":
+        raise ValueError("Choose a completed walk-forward experiment")
+    experiment_result = source["result"]
+    ranked = experiment_result.get("final_selection", {}).get("ranked", [])
+    if experiment_result.get("holdout") != "sealed" or not ranked:
+        raise ValueError("The experiment must have a sealed holdout and a frozen selection")
+    spec = source["request"]["run"]
+    frozen = spec | {"start": str(shift(date.fromisoformat(spec["start"]), 48)),
+                     "parameters": ranked[0]["parameters"]}
+    def work(holdout_id, progress):
+        progress("Evaluating the sealed final year")
+        folder = ROOT / "runs" / holdout_id
+        result = run_backtest(ROOT, folder, frozen, capital=50000,
+                              frozen=ROOT / "runs" / identity.hex / "final-training" / ranked[0]["id"])
+        return {"run": holdout_id, "source": identity.hex, "strategy": spec["strategy"],
+                "evaluated_at": datetime.now(timezone.utc).isoformat(),
+                "holdout": metrics(folder, result, None, frozen, 50000)}
+    receipt_path = ROOT / "runs" / identity.hex / "holdout-job.json"
+    with holdout_lock:
+        if receipt_path.exists():
+            previous = job(UUID(read(receipt_path)["id"]))
+            if previous["status"] in ("complete", "queued", "running"):
+                return previous
+        queued = enqueue("holdout", frozen | {"source": identity.hex}, work)
+        publish(receipt_path, {"id": queued["id"]})
+        return queued
+
+
 @app.get(PREFIX + "/jobs/{identity}")
 def job(identity: UUID):
     with job_lock:
@@ -296,8 +400,15 @@ def result(identity: UUID):
 
 
 @app.get(PREFIX + "/runs/{identity}/trades")
-def trades(identity: UUID, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+def trades(identity: UUID, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500),
+           sort: Literal["entry_ts", "entry_price", "exit_price", "net_pnl"] | None = None,
+           descending: bool = False):
     rows = trade_rows(ROOT / "runs" / identity.hex)
+    if sort:
+        ordered = sorted(enumerate(rows), key=lambda pair: float(pair[1][sort]), reverse=descending)
+        return {"total": len(rows), "rows": [
+            row | {"source_index": index} for index, row in ordered[offset:offset + limit]
+        ]}
     return {"total": len(rows), "rows": rows[offset:offset + limit]}
 
 
@@ -400,7 +511,8 @@ def export(body: Export):
         raise HTTPException(422, "Run has incomplete evidence")
     def work(identity, progress):
         progress("Verifying the tested strategy")
-        receipt = export_run(ROOT, source, ROOT / "releases" / identity)
+        receipt = export_with_replay(ROOT, source, ROOT / "releases" / identity,
+                                     ROOT / "runs" / identity / "verified-replay", progress)
         return {"export": identity, "script": receipt["script"], "permissions": {
             "orders_enabled": receipt.get("orders_enabled"), "live_enabled": receipt.get("live_enabled")}}
     return enqueue("export", {"run": body.run.hex}, work)

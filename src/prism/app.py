@@ -355,6 +355,7 @@ def _cmd_backtest_prepared(args: argparse.Namespace) -> int:
                     [bound],
                     capital=running_cash[d.id],
                     slippage_ticks=slippage_ticks,
+                    entry_delay=int(effective_execution.get("research_entry_delay", 0)),
                     run_id=f"{out_dir.name}:{d.id}:{month_key}",
                     initial_peak=running_peak[d.id],
                     prior_spot_history=prior_spot_tail[d.id],

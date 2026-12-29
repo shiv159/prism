@@ -1,4 +1,5 @@
 """Deterministic scores for comparable training runs."""
+from bisect import bisect_left, bisect_right
 from math import isfinite
 
 DEFAULT_WEIGHTS = {"net_pnl": 25, "drawdown": 25, "consistency": 20,
@@ -33,13 +34,16 @@ def rank(rows, weights, minimum_trades, maximum_drawdown):
         else:
             eligible.append(row)
     scored = []
+    distributions = {metric: sorted(row[metric] for row in eligible) for metric in active}
     for row in eligible:
         contributions = {}
         for metric, weight in active.items():
             value = row[metric]
-            values = [r[metric] for r in eligible]
-            worse = sum((other > value if metric == "drawdown" else other < value) for other in values)
-            tied = values.count(value)
+            values = distributions[metric]
+            lower = bisect_left(values, value)
+            upper = bisect_right(values, value)
+            worse = len(values) - upper if metric == "drawdown" else lower
+            tied = upper - lower
             contributions[metric] = weight * (worse + tied / 2) / len(values)
         scored.append(row | {"contributions": contributions, "score": sum(contributions.values())})
     scored.sort(key=lambda r: (-r["score"], r["drawdown"], r["id"]))

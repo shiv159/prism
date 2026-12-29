@@ -1,3 +1,5 @@
+import {Chart, chartBase, chartText} from './chart'
+import {ParameterGrid, ValidationLab, ValidationSettings} from './validation'
 import {useEffect, useRef, useState} from 'react'
 import type {FormEvent} from 'react'
 import {createRoot} from 'react-dom/client'
@@ -50,9 +52,9 @@ const priceFmt = new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumF
 const istTime = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hour12:false})
 const istDate = new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'2-digit'})
 
-const views = ['Backtest Studio','Data Manager','Experiments','Results & Export'] as const
+const views = ['Backtest Studio','Data Manager','Experiments','Results & Export','Strategy Comparison','Validation Lab','Settings'] as const
 type View = typeof views[number]
-const viewSlugs: Record<View,string> = {'Backtest Studio':'studio','Data Manager':'data','Experiments':'experiments','Results & Export':'results'}
+const viewSlugs: Record<View,string> = {'Backtest Studio':'studio','Data Manager':'data','Experiments':'experiments','Results & Export':'results','Strategy Comparison':'compare','Validation Lab':'validation','Settings':'settings'}
 const slugToView = (raw:string|null):View => {
   const entry = (Object.entries(viewSlugs) as [View,string][]).find(([,slug])=>slug===raw)
   return entry ? entry[0] : 'Backtest Studio'
@@ -232,102 +234,60 @@ function runConfiguration(request?:JobRequest){
   return parts.join(' · ') || 'Strategy defaults'
 }
 
-function useChartWidth(){
-  const container=useRef<HTMLDivElement>(null)
-  const [width,setWidth]=useState(560)
-  useEffect(()=>{
-    const element=container.current
-    if(!element) return
-    const observer=new ResizeObserver(([entry])=>setWidth(Math.max(220,Math.floor(entry.contentRect.width))))
-    observer.observe(element)
-    return ()=>observer.disconnect()
-  },[])
-  return {container,width}
-}
-
-function Candles({bars,title,tape}:{bars:Bar[],title:string,tape:Tape}){
-  const {container,width}=useChartWidth()
+function Candles({bars,title,tape,signal}:{bars:Bar[],title:string,tape:Tape,signal?:number}){
   const [index,setIndex]=useState(0)
-  const bar=bars[Math.min(index,bars.length-1)]
   if (!bars.length) return <p className="muted">No verified {title.toLowerCase()} candles for this trade.</p>
   const times=[...tape.spot,...tape.option].map(b=>b.ts)
-  const left=Math.min(...times), right=Math.max(...times), range=Math.max(60,right-left)
-  const lo=Math.min(...bars.map(b=>b.low)), hi=Math.max(...bars.map(b=>b.high))
-  const padL=64, padR=14, plotW=width-padL-padR
-  const x=(t:number)=>padL+(t-left)*plotW/range
-  const y=(v:number)=>128-(v-lo)*98/Math.max(.01,hi-lo)
-  const bodyWidth=Math.max(1.2,Math.min(5,plotW/Math.max(bars.length*1.8,1)))
-  const ex=x(tape.entry_ts), ox=x(tape.exit_ts)
-  const exitOnSecondLine=Math.abs(ox-ex)<85 || Math.max(ox,ex)>width-100
-  return <div className="chart" ref={container}>
-    <div className="chart-head">
-      <span>{title}</span>
-      <span className="mono">{formatTs(left)}–{formatTs(right)} IST, {plural(bars.length,'bar','bars')}</span>
-    </div>
-    <svg viewBox={`0 0 ${width} 156`} role="img" aria-label={`${title} candlestick chart with entry and exit markers`}>
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={32}>{hi.toFixed(2)}</text>
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={130}>{lo.toFixed(2)}</text>
-      <line className="zero" x1={padL} x2={width-padR} y1={30} y2={30}/>
-      <line className="zero" x1={padL} x2={width-padR} y1={128} y2={128}/>
-      {bars.map(b=><g key={b.ts} stroke={b.close>=b.open?'#58bfa3':'#e07a74'}>
-        <line x1={x(b.ts)} x2={x(b.ts)} y1={y(b.low)} y2={y(b.high)} strokeWidth={1}/>
-        <line strokeWidth={bodyWidth} x1={x(b.ts)} x2={x(b.ts)} y1={y(b.open)} y2={y(b.close)}/>
-      </g>)}
-      <line className="zero" x1={ex} x2={ex} y1={18} y2={132}/>
-      <text fill="#58bfa3" fontSize={12} x={Math.min(ex+3,width-69)} y={14}>Entry {formatTs(tape.entry_ts)}</text>
-      <line className="zero" x1={ox} x2={ox} y1={exitOnSecondLine?26:18} y2={132}/>
-      <text fill="#e07a74" fontSize={12} x={Math.min(ox+3,width-69)} y={exitOnSecondLine?26:14}>Exit {formatTs(tape.exit_ts)}</text>
-      <text fill="currentColor" fontSize={12} x={padL} y={149}>{formatTs(left)}</text>
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={width-padR} y={149}>{formatTs(right)}</text>
-      <line className="candle-cursor" x1={x(bar.ts)} x2={x(bar.ts)} y1={30} y2={128}/>
-      {bars.map((item,i)=>{
-        const from=i===0?padL:(x(bars[i-1].ts)+x(item.ts))/2
-        const to=i===bars.length-1?width-padR:(x(item.ts)+x(bars[i+1].ts))/2
-        return <rect key={item.ts} x={from} y={28} width={to-from} height={104} fill="transparent"
-          onPointerEnter={()=>setIndex(i)} onClick={()=>setIndex(i)}>
-          <title>{formatTs(item.ts)} IST · Open {formatPrice(item.open)} · High {formatPrice(item.high)} · Low {formatPrice(item.low)} · Close {formatPrice(item.close)}</title>
-        </rect>
-      })}
-    </svg>
-    <label className="candle-controls">
-      Inspect {title.toLowerCase()} candles
-      <input type="range" min={0} max={bars.length-1} value={Math.min(index,bars.length-1)}
-        aria-valuetext={`${formatTs(bar.ts)} IST. Open ${formatPrice(bar.open)}, high ${formatPrice(bar.high)}, low ${formatPrice(bar.low)}, close ${formatPrice(bar.close)}`}
+  const left=Math.min(...times), right=Math.max(...times)
+  const categories=Array.from({length:Math.floor((right-left)/60)+1},(_,i)=>String(left+i*60))
+  const byTime=new Map(bars.map(b=>[String(b.ts),b]))
+  const selected=Math.min(index,bars.length-1)
+  const bar=bars[selected]
+  const marks=[{name:'Entry',xAxis:String(tape.entry_ts)},{name:'Exit',xAxis:String(tape.exit_ts)}]
+  if (signal && signal>=left && signal<=right) marks.unshift({name:'Signal',xAxis:String(signal)})
+  return <section className="chart">
+    <div className="chart-head"><span>{title}</span><span className="mono">{formatTs(left)}–{formatTs(right)} IST</span></div>
+    <Chart title={title+' candlestick chart with entry and exit markers'} group={'trade-'+tape.entry_ts+'-'+tape.exit_ts} option={{
+      ...chartBase,
+      xAxis:{type:'category',data:categories,axisLabel:{...chartText,formatter:v=>formatTs(Number(v))}},
+      yAxis:{type:'value',scale:true,axisLabel:chartText},
+      dataZoom:[{type:'inside',zoomOnMouseWheel:'ctrl'},{type:'slider',height:16,bottom:8}],
+      series:[{type:'candlestick',data:categories.map(key=>{
+        const value=byTime.get(key)
+        return value?[value.open,value.close,value.low,value.high]:['-','-','-','-']
+      }),itemStyle:{color:'#171e26',color0:'#a3afbc',borderColor:'#76b9bd',borderColor0:'#a3afbc'},
+      markLine:{symbol:'none',label:{formatter:'{b}',color:'#e5ebf1'},data:marks}}],
+    }}/>
+    <label className="candle-controls">Inspect {title.toLowerCase()} candles
+      <input type="range" min={0} max={bars.length-1} value={selected}
+        aria-valuetext={formatTs(bar.ts)+' IST. Open '+formatPrice(bar.open)+', high '+formatPrice(bar.high)+', low '+formatPrice(bar.low)+', close '+formatPrice(bar.close)}
         onChange={e=>setIndex(Number(e.target.value))}/>
     </label>
-    <div className="candle-values mono">
-      <span>{formatTs(bar.ts)} IST</span><span>Open {formatPrice(bar.open)}</span>
-      <span>High {formatPrice(bar.high)}</span><span>Low {formatPrice(bar.low)}</span>
-      <span>Close {formatPrice(bar.close)}</span>
-    </div>
-  </div>
+    <div className="candle-values mono"><span>{formatTs(bar.ts)} IST</span><span>Open {formatPrice(bar.open)}</span>
+      <span>High {formatPrice(bar.high)}</span><span>Low {formatPrice(bar.low)}</span><span>Close {formatPrice(bar.close)}</span></div>
+  </section>
 }
 
 function Equity({points}:{points:Point[]}){
-  const {container,width}=useChartWidth()
-  if (!points.length) return <div ref={container} hidden/>
-  const values=[0,...points.map(point=>point.net_pnl)]
-  const low=Math.min(...values), high=Math.max(...values)
-  const start=points[0].ts-60, end=points[points.length-1].ts, span=Math.max(60,end-start)
-  const padL=96, padR=14, plotW=width-padL-padR
-  const x=(ts:number)=>padL+(ts-start)*plotW/span
-  const y=(value:number)=>124-96*(value-low)/Math.max(1,high-low)
-  const line=[`${padL},${y(0)}`,...points.map(point=>`${x(point.ts)},${y(point.net_pnl)}`)]
-  const final=values[values.length-1]
-  return <div className="chart" ref={container}>
-    <div className="chart-head">
-      <span>Run-wide closed-trade P&amp;L ({plural(points.length,'trade','trades')})</span>
-      <strong className={final>=0?'pos':'neg'}>{rupee.format(final)}</strong>
-    </div>
-    <svg viewBox={`0 0 ${width} 154`} role="img" aria-label="Cumulative net profit on all closed trades">
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={32}>{rupee.format(high)}</text>
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={padL-6} y={128}>{rupee.format(low)}</text>
-      <path className="zero" d={`M${padL} ${y(0)} H${width-padR}`}/>
-      <polyline points={line.join(' ')}/>
-      <text fill="currentColor" fontSize={12} x={padL} y={147}>{width>=410 && formatDateShort(start)} {formatTs(start)}</text>
-      <text fill="currentColor" fontSize={12} textAnchor="end" x={width-padR} y={147}>{width>=410 && formatDateShort(end)} {formatTs(end)}</text>
-    </svg>
-  </div>
+  if (!points.length) return null
+  const final=points[points.length-1].net_pnl
+  const data=[[1000*(points[0].ts-60),0],...points.map(point=>[point.ts*1000,point.net_pnl])]
+  let peak=0
+  const drawdown=data.map(([ts,pnl])=>{peak=Math.max(peak,pnl);return [ts,pnl-peak]})
+  return <section className="chart">
+    <div className="chart-head"><span>Cumulative closed-trade P&amp;L</span><strong className={final>=0?'pos':'neg'}>{rupee.format(final)}</strong></div>
+    <Chart title="Cumulative net profit on all closed trades" group="run-equity" option={{...chartBase,
+      xAxis:{type:'time',axisLabel:chartText},yAxis:{type:'value',name:'₹',axisLabel:chartText},
+      dataZoom:[{type:'inside',zoomOnMouseWheel:'ctrl'},{type:'slider',height:16,bottom:8}],
+      series:[{name:'Net P&L',type:'line',showSymbol:false,data,lineStyle:{color:'#58bfa3'}}]}}/>
+    <Chart title="Closed-trade drawdown in rupees" group="run-equity" height={175} option={{...chartBase,
+      xAxis:{type:'time',axisLabel:chartText},yAxis:{type:'value',name:'Drawdown ₹',axisLabel:chartText},
+      dataZoom:[{type:'inside',zoomOnMouseWheel:'ctrl'}],
+      series:[{name:'Closed-trade drawdown',type:'line',showSymbol:false,data:drawdown,areaStyle:{color:'#882a2e55'},lineStyle:{color:'#e07a74'}}]}}/>
+    <details><summary>Closed-trade values</summary><div className="scroll"><table><thead><tr><th>Exit (IST)</th><th>Net P&amp;L</th><th>Drawdown</th></tr></thead><tbody>
+      {points.map((p,i)=><tr key={i}><td>{formatDateShort(p.ts)} {formatTs(p.ts)}</td><td className="num">{rupee.format(p.net_pnl)}</td><td className="num">{rupee.format(drawdown[i+1][1])}</td></tr>)}
+    </tbody></table></div></details>
+  </section>
 }
 
 function GapTable({gaps}:{gaps:RawGaps}){
@@ -364,6 +324,32 @@ async function request<T>(route:string, body?:unknown, signal?:AbortSignal):Prom
   return data
 }
 
+function ComparisonChart({items}:{items:ComparisonItem[]}){
+  const [series,setSeries]=useState<{name:string,points:Point[]}[]>([])
+  const [failed,setFailed]=useState(false)
+  useEffect(()=>{
+    const controller=new AbortController()
+    Promise.all(items.map(async item=>({
+      name:strategyName(item.strategy)+' · '+item.id.slice(0,8),
+      points:await request<Point[]>('/runs/'+item.id+'/closed-equity',undefined,controller.signal),
+    }))).then(setSeries).catch(()=>{if(!controller.signal.aborted)setFailed(true)})
+    return ()=>controller.abort()
+  },[items])
+  if (failed) return <p role="status">The equity curves are unavailable. Compare the saved results below.</p>
+  if (!series.length) return <p role="status">Loading equity curves…</p>
+  const allPoints=series.flatMap(item=>item.points)
+  if (!allPoints.length) return <p className="muted">No closed trades to chart.</p>
+  const first=Math.min(...allPoints.map(point=>point.ts))-60
+  return <Chart title="Cumulative closed-trade P&L by strategy" height={340} option={{...chartBase,
+    color:['#75a9e1','#b5a1e7','#69b3b9','#e3af72','#98a6b5'],
+    legend:{textStyle:chartText,type:'scroll'},xAxis:{type:'time',axisLabel:chartText},
+    yAxis:{type:'value',name:'Net P&L ₹',axisLabel:chartText},
+    dataZoom:[{type:'inside',zoomOnMouseWheel:'ctrl'},{type:'slider',height:16,bottom:8}],
+    series:series.map(({name,points})=>({type:'line',name,showSymbol:false,step:'end',
+      data:[[first*1000,0],...points.map(point=>[point.ts*1000,point.net_pnl])]})),
+  }}/>
+}
+
 function App(){
   const initialQuery = new URLSearchParams(window.location.search)
   const initialOffset = readOffset(initialQuery)
@@ -391,14 +377,15 @@ function App(){
   const [minimum,setMinimum]=useState(30)
   const [maximum,setMaximum]=useState(25)
   const [forward,setForward]=useState(false)
-  const [holdout,setHoldout]=useState(false)
   const [active,setActive]=useState(initialQuery.get('job')||'')
   const [linkedJob,setLinkedJob]=useState<Job|null>(null)
   const [linkedJobError,setLinkedJobError]=useState('')
   const [jobsPage,setJobsPage]=useState(0)
+  const [jobSort,setJobSort]=useState<'recent'|'strategy'|'status'>('recent')
   const [trades,setTrades]=useState<Trade[]>([])
   const [total,setTotal]=useState(0)
   const [offset,setOffset]=useState(initialOffset)
+  const [tradeSort,setTradeSort]=useState<{key:'entry_ts'|'entry_price'|'exit_price'|'net_pnl',descending:boolean}>()
   const [trade,setTrade]=useState<Trade|null>(null)
   const [tape,setTape]=useState<Tape|null>(null)
   const [tradeIndex,setTradeIndex]=useState<number|null>(null)
@@ -410,6 +397,7 @@ function App(){
   const [rate,setRate]=useState(0.06)
   const [compareIds,setCompareIds]=useState<string[]>([])
   const [comparison,setComparison]=useState<ComparisonItem[]|null>(null)
+  const [comparisonSort,setComparisonSort]=useState<'chosen'|'net'>('chosen')
   const [special,setSpecial]=useState<SpecialSession[]>([])
   const nextSessionId=useRef(0)
   const destination=useRef<HTMLElement>(null)
@@ -481,8 +469,6 @@ function App(){
   const listedJob=jobs.find(j=>j.id===active)
   const job=listedJob??(linkedJob?.id===active?linkedJob:null)
   const needsLinkedJob=view==='Results & Export' && !!active && loaded && !listedJob
-  const holdoutConfig=JSON.stringify({id,dataset,start,end,params,grid,weights,minimum,maximum,selector,target,strikeBand,rate,special,forward})
-  useEffect(()=>{setHoldout(false)},[holdoutConfig])
   useEffect(()=>{if(error) errorSummary.current?.focus()},[error])
   useEffect(()=>{
     setLinkedJobError('')
@@ -538,7 +524,7 @@ function App(){
   const expHoldout=job?.result?.holdout as string|RankedRow|undefined
   const eligibleJobs=jobs.filter(j=>typeof j.result?.run==='string' && j.result.status==='complete')
   const comparisonBase=eligibleJobs.find(j=>j.result?.run===compareIds[0])
-  const comparisonKey=view==='Results & Export' && comparisonBase
+  const comparisonKey=(view==='Strategy Comparison'||view==='Results & Export') && comparisonBase
     ? eligibleJobs.filter(j=>!comparisonMismatch(comparisonBase,j)).map(j=>String(j.result?.run)).sort().join(',')
     : ''
 
@@ -568,16 +554,18 @@ function App(){
     return ''
   }
 
-  const visibleJobs=jobs.slice(jobsPage*JOBS_PAGE_SIZE,(jobsPage+1)*JOBS_PAGE_SIZE)
+  const orderedJobs=jobSort==='recent'?jobs:[...jobs].sort((a,b)=>jobSort==='strategy'?
+    jobSummary(a).action.localeCompare(jobSummary(b).action):a.status.localeCompare(b.status))
+  const visibleJobs=orderedJobs.slice(jobsPage*JOBS_PAGE_SIZE,(jobsPage+1)*JOBS_PAGE_SIZE)
 
   useEffect(()=>{
     const controller=new AbortController()
     setTrades([]);setTotal(0)
-    if (run) request<{rows:Trade[],total:number}>(`/runs/${run}/trades?offset=${offset}`,undefined,controller.signal)
+    if (run) request<{rows:Trade[],total:number}>(`/runs/${run}/trades?offset=${offset}${tradeSort?'&sort='+tradeSort.key+'&descending='+tradeSort.descending:''}`,undefined,controller.signal)
       .then(r=>{if(!controller.signal.aborted){setTrades(r.rows);setTotal(r.total);if (offset>0 && offset>=r.total) setOffset(0)}})
       .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
     return ()=>controller.abort()
-  },[run,offset])
+  },[run,offset,tradeSort])
 
   useEffect(()=>{
     const controller=new AbortController()
@@ -658,7 +646,7 @@ function App(){
         }
         parsedGrid[key]=values.map(Number)
       }
-      void submit('experiment','/experiments',{run:payload,grid:parsedGrid,weights,minimum_trades:minimum,maximum_drawdown:maximum,walk_forward:forward,open_holdout:forward&&holdout})
+      void submit('experiment','/experiments',{run:payload,grid:parsedGrid,weights,minimum_trades:minimum,maximum_drawdown:maximum,walk_forward:forward,open_holdout:false})
     } else {
       void submit('backtest','/backtests',payload)
     }
@@ -674,6 +662,7 @@ function App(){
   const jobStatus = job ? (job.result?.status==='incomplete'?'incomplete':job.status) : ''
   const hasGaps = !!(readiness && ((typeof readiness.missing_slots==='number' && readiness.missing_slots>0) || (readiness.raw_option_gaps?.series_with_minute_gaps??0)>0))
 
+  const [railCollapsed,setRailCollapsed]=useState(false)
   const showJobPicker=view==='Results & Export' && !job
   const recentJobs=<section className="panel jobs-panel" aria-labelledby="recent-jobs">
         <h2 id="recent-jobs">{showJobPicker?'Choose a job':'Recent jobs'}</h2>
@@ -685,6 +674,9 @@ function App(){
           <p className="muted" style={{margin:0}}>No jobs yet. Import a snapshot or run a March pilot backtest.</p>
           <button type="button" onClick={()=>navigate('Data Manager')}>Open Data Manager</button>
         </div> : <>
+          <label>Sort jobs<select value={jobSort} onChange={e=>{setJobSort(e.target.value as typeof jobSort);setJobsPage(0)}}>
+            <option value="recent">Most recent</option><option value="strategy">Strategy or action</option><option value="status">Status</option>
+          </select></label>
           <div className="scroll outcome-scroll"><table className="outcome-table"><thead><tr><th>Action or strategy</th><th className="wide-column">Dates</th><th className="wide-column">Snapshot</th><th className="wide-column">ID</th><th>Status</th></tr></thead><tbody>
             {visibleJobs.map(j=>{
               const s = jobSummary(j)
@@ -713,12 +705,19 @@ function App(){
         </>}
       </section>
 
-  return <div className="frame">
+  return <div className={railCollapsed?'frame rail-collapsed':'frame'}>
     <a className="skip-link" href="#main-content">Skip to main content</a>
     <aside>
       <div className="brand" translate="no">Prism Research</div>
-      <nav aria-label="Workspace">
-        {views.map(v=><button key={v} type="button" aria-current={v===view?'page':undefined} onClick={()=>navigate(v)}>{v}</button>)}
+      <button className="rail-toggle" type="button" aria-expanded={!railCollapsed} aria-controls="workspace-navigation" onClick={()=>setRailCollapsed(!railCollapsed)}>{railCollapsed?"Show navigation":"Hide navigation"}</button>
+      <nav id="workspace-navigation" aria-label="Workspace" hidden={railCollapsed}>
+        {([['Research',['Backtest Studio','Experiments','Validation Lab']],
+          ['Analysis',['Results & Export','Strategy Comparison']],
+          ['Workspace',['Data Manager','Settings']]] as [string,View[]][]).map(([label,items])=>
+          <div className="navigation-group" key={label} role="group" aria-label={label}>
+            <span aria-hidden="true">{label}</span>
+            {items.map(v=><button key={v} type="button" aria-current={v===view?'page':undefined} onClick={()=>navigate(v)}>{v}</button>)}
+          </div>)}
       </nav>
       <div className="engine" aria-live="polite"><i className={ready?'online':''} aria-hidden="true"/>{ready?'Engine connected':loaded?'Engine offline':'Connecting…'}</div>
     </aside>
@@ -811,6 +810,8 @@ function App(){
           {selected && Object.keys(selected.parameters).length>0 && <fieldset className="session-fields">
             <legend>Test different settings</legend>
             <p className="muted" id="grid-help">Enter comma-separated values to test, or leave a field blank to use the value above.</p>
+            <p aria-live="polite">{plural(Object.keys(selected.parameters).reduce((count,key)=>
+              count*Math.max(1,(grid[key]??'').split(',').filter(item=>item.trim()).length),1),'configuration','configurations')}</p>
             <div className="fields">
               {Object.keys(selected.parameters).map(key=><label key={key} htmlFor={`grid-${key}`}>
                 {parameterLabel(key)} values
@@ -838,8 +839,7 @@ function App(){
               ? `Choose exactly 60 full calendar months, from the first day of a month to the last day of the final month. This snapshot has ${selectedDataset?.months.length??0} imported months.`
               : `This snapshot includes ${coveredMonths} of the 60 requested months. Imported months can still contain gaps.`}
           </p>}
-          {forward && <p className="muted" id="holdout-help">The final year stays sealed unless you opt in and every forward fold completes with an eligible training variant.</p>}
-          {forward && <label className="check" htmlFor="open-holdout"><input id="open-holdout" name="open_holdout" type="checkbox" checked={holdout} aria-describedby="holdout-help" onChange={e=>setHoldout(e.target.checked)}/><span>Use the final unseen year for validation</span></label>}
+          {forward && <p className="muted" id="holdout-help">The final year stays sealed. Review the experiment in Validation Lab before opening it.</p>}
           </details>
         </>}
         {notice}
@@ -885,6 +885,9 @@ function App(){
       {showJobPicker && recentJobs}
       {view==='Results & Export' && job && <section className="panel">
         <h2>{savedStrategy ? `${strategyName(savedStrategy)}${job.operation==='experiment'?' experiment':''}` : 'Run details'}</h2>
+        {job.status==='complete' && ['backtest','experiment'].includes(job.operation) &&
+          <div className="actions"><button type="button" onClick={()=>navigate('Validation Lab',job.id)}>Open Validation Lab</button>
+            {run&&<button type="button" onClick={()=>{setCompareIds([run]);setComparison(null);navigate('Strategy Comparison')}}>Compare this run</button>}</div>}
         {savedStrategy && <p className="muted">Base settings · {runConfiguration(runSpec)}</p>}
         {evidence.map(([name,value])=><div className="evidence-verdict" key={name}>
           <strong>Research verdict · {humanStatus(value.decision_status).toLowerCase()}{evidence.length>1?` · ${name}`:''}</strong>
@@ -942,7 +945,9 @@ function App(){
             </dl>)}
           </details>}
           {!!yamlComparison?.warnings?.length && <p className="callout warn">{yamlComparison.warnings.map(humanReason).join(' · ')}</p>}
-          {expRanked && <><p className="muted">Drawdown uses balances after trades close. Profit factor divides total gains by total losses, using trade outcomes after charges.</p>{expRanked.length===0 && <p className="callout warn">No tested settings met the scoring requirements. Review the excluded variants below.</p>}<VariantTable title="Ranked variants" rows={expRanked}/></>}
+          {expRanked && <><p className="muted">Drawdown uses balances after trades close. Profit factor divides total gains by total losses, using trade outcomes after charges.</p>{expRanked.length===0 && <p className="callout warn">No tested settings met the scoring requirements. Review the excluded variants below.</p>}
+            <ParameterGrid key={job.id} rows={expRanked.map(row=>({parameters:row.parameters,pnl:row.net_pnl}))}/>
+            <VariantTable title="Ranked variants" rows={expRanked}/></>}
           {expExcluded && <VariantTable title="Excluded variants" rows={expExcluded}/>}
           {expFolds && <>
             <h3>Walk-forward folds</h3>
@@ -976,11 +981,15 @@ function App(){
             <h3>Trade log</h3>
             <p className="muted">Select an option contract to see the entry signal, exit reason and price charts.</p>
             <div className="scroll outcome-scroll"><table className="outcome-table"><thead><tr>
-              <th>Contract</th><th className="num wide-column">Time (IST)</th><th className="num wide-column">Entry</th>
-              <th className="num wide-column">Exit</th><th className="wide-column">Reason</th><th className="num">Net P&amp;L</th>
+              <th>Contract</th>{([['entry_ts','Time (IST)'],['entry_price','Entry'],['exit_price','Exit']] as const).map(([key,label])=>
+                <th key={key} className="num wide-column" aria-sort={tradeSort?.key===key?(tradeSort.descending?'descending':'ascending'):'none'}>
+                  <button className="table-sort" type="button" onClick={()=>{setTradeSort({key,descending:tradeSort?.key===key&&!tradeSort.descending});setOffset(0)}}>{label}</button>
+                </th>)}<th className="wide-column">Reason</th><th className="num" aria-sort={tradeSort?.key==='net_pnl'?(tradeSort.descending?'descending':'ascending'):'none'}>
+                  <button type="button" className="table-sort" onClick={()=>{setTradeSort({key:'net_pnl',descending:tradeSort?.key!=='net_pnl'||!tradeSort.descending});setOffset(0)}}>Net P&amp;L</button>
+                </th>
             </tr></thead><tbody>
               {trades.map((t,i)=>{
-                const index=offset+i
+                const index=Number(t.source_index??offset+i)
                 const selected=index===tradeIndex
                 const time=`${formatTs(t.entry_ts)}–${formatTs(t.exit_ts)}`
                 return <tr key={index} className={selected?'selected-trade':undefined}>
@@ -1029,13 +1038,13 @@ function App(){
                 <div><dt>Gross / Costs / Net</dt><dd>{rupee.format(Number(trade.gross_pnl))} / {rupee.format(Number(trade.cost??trade.costs??0))} / {rupee.format(Number(trade.net_pnl))}</dd></div>
               </dl>
             </div>}
-            {trade && tape && <><Candles bars={tape.spot} title="NIFTY spot" tape={tape}/><Candles bars={tape.option} title="Fixed option contract" tape={tape}/></>}
+            {trade && tape && <><Candles signal={Number(trade.decision_ts)||undefined} bars={tape.spot} title="NIFTY spot" tape={tape}/><Candles signal={Number(trade.decision_ts)||undefined} bars={tape.option} title="Fixed option contract" tape={tape}/></>}
             {trade && <details><summary>Raw trade record (JSON)</summary><pre aria-label="Selected trade">{JSON.stringify(trade,null,2)}</pre></details>}
           </>}
           {job.result && <details><summary>Raw run evidence and metrics (JSON)</summary><pre>{JSON.stringify(job.result,null,2)}</pre></details>}
       </section>}
 
-      {view==='Results & Export' && <section className="panel">
+      {(view==='Results & Export'||view==='Strategy Comparison') && <section className="panel">
         <h2 id="compare-runs" tabIndex={-1}>Compare completed runs</h2>
         <p className="muted comparison-help">Select 2–10 runs. They must share the same snapshot, dates, session cutoffs, engine, capital and slippage.</p>
         {!eligibleJobs.length && <p className="muted">No completed runs are available for comparison.</p>}
@@ -1069,9 +1078,13 @@ function App(){
           }}>Clear comparison selection</button>}
         </div>
         {comparison!==null && <>
+          <ComparisonChart items={comparison}/>
           {comparison[0]?.capital!==undefined && comparison[0]?.slippage_ticks!==undefined &&
             <p className="muted">Shared basis: starting capital {rupee.format(comparison[0].capital)}, slippage {plural(comparison[0].slippage_ticks,'tick','ticks')}</p>}
-          <div className="scroll"><table><thead><tr><th>Run ID</th><th>Strategy</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th>Status and notes</th></tr></thead><tbody>
+          <label>Sort comparison<select value={comparisonSort} onChange={e=>setComparisonSort(e.target.value as typeof comparisonSort)}>
+            <option value="chosen">Selection order</option><option value="net">Highest net P&amp;L</option>
+          </select></label>
+          <div className="scroll"><table><thead><tr><th>Run ID</th><th>Strategy</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">Return</th><th className="num">Mark-to-market drawdown</th><th className="num">Profit factor</th><th>Status and notes</th></tr></thead><tbody>
             {comparison.map(item=>{
               const yamlMap = item.comparison.strategies as Record<string,YamlStrategySummary>|undefined
               const yamlRep = yamlMap ? yamlMap[item.strategy] ?? Object.values(yamlMap)[0] : undefined
@@ -1080,14 +1093,21 @@ function App(){
               const note = yamlRep
                 ? `${humanStatus(yamlRep.decision_status)}${yamlRep.decision_reasons.length?': '+yamlRep.decision_reasons.map(humanReason).join('; '):''}`
                 : (item.comparison.warnings as string[]|undefined)?.join('; ') || 'Python replay complete'
-              return <tr key={item.id}><td className="mono">{item.id.slice(0,8)}</td><td className="wrap">{strategyName(item.strategy)}</td><td className="num">{count!==undefined?intFmt.format(count):'—'}</td><td className={`num ${net!==undefined?(net>=0?'pos':'neg'):''}`}>{net!==undefined?rupee.format(net):'—'}</td><td className="wrap">{note}</td></tr>
-            })}
+              return {item,net,node:<tr key={item.id}><td className="mono">{item.id.slice(0,8)}</td>
+                <td className="wrap">{strategyName(item.strategy)}</td><td className="num">{count!==undefined?intFmt.format(count):'—'}</td>
+                <td className={`num ${net!==undefined?(net>=0?'pos':'neg'):''}`}>{net!==undefined?rupee.format(net):'—'}</td>
+                <td className="num">{net!==undefined&&item.capital?(100*net/item.capital).toFixed(2)+'%':'—'}</td>
+                <td className="num">{formatDrawdownPct(yamlRep?.risk?.max_drawdown_pct)}</td>
+                <td className="num">{yamlRep?.performance?.profit_factor?.toFixed(2)??'—'}</td><td className="wrap">{note}</td></tr>}
+            }).sort((a,b)=>comparisonSort==='net'?(b.net??-Infinity)-(a.net??-Infinity):0).map(row=>row.node)}
           </tbody></table></div>
           <details><summary>Raw comparison (JSON)</summary><pre>{JSON.stringify(comparison,null,2)}</pre></details>
         </>}
       </section>}
 
-      {!showJobPicker && recentJobs}
+      {view==='Validation Lab' && <ValidationLab jobs={jobs} initial={active} />}
+      {view==='Settings' && <ValidationSettings />}
+      {!showJobPicker && ['Backtest Studio','Data Manager','Experiments','Results & Export'].includes(view) && recentJobs}
     </main>
   </div>
 }
