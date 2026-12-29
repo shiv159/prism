@@ -7,12 +7,12 @@ type Rules = {
 }
 
 const rules: Record<string, Rules> = {
-  orb_nifty_1m: {name: 'Opening Range Breakout', signal: 'range', range: 15},
-  ema_nifty_1m: {name: 'EMA Crossover', signal: 'cross', fast: 5, slow: 15},
-  ema_cross: {name: 'EMA Crossover · Python', signal: 'cross', fast: 5, slow: 15},
-  ema_tunable: {name: 'EMA Crossover · Tunable', signal: 'cross', fast: 5, slow: 15},
-  momentum: {name: 'EMA Momentum · Example', signal: 'momentum', fast: 9, slow: 21},
-  momentum_tunable: {name: 'EMA Momentum · Tunable Example', signal: 'momentum', fast: 9, slow: 21},
+  orb_nifty_1m: { name: 'Opening Range Breakout', signal: 'range', range: 15 },
+  ema_nifty_1m: { name: 'EMA Crossover', signal: 'cross', fast: 5, slow: 15 },
+  ema_cross: { name: 'EMA Crossover · Python', signal: 'cross', fast: 5, slow: 15 },
+  ema_tunable: { name: 'EMA Crossover · Tunable', signal: 'cross', fast: 5, slow: 15 },
+  momentum: { name: 'EMA Momentum · Example', signal: 'momentum', fast: 9, slow: 21 },
+  momentum_tunable: { name: 'EMA Momentum · Tunable Example', signal: 'momentum', fast: 9, slow: 21 },
 }
 
 export function strategyName(id: string) {
