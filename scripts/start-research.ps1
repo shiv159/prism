@@ -10,7 +10,7 @@ try {
     if (!$env:PRISM_RESEARCH_DIR) { $env:PRISM_RESEARCH_DIR = 'C:/trading/prism-research' }
     $researchPython = uv python find --system --no-project 3.12
     if ($LASTEXITCODE) { throw 'Install Python 3.12 with uv before launching Prism Research.' }
-    $researchRoot = & $researchPython -c 'import os; from pathlib import Path; print(Path(os.environ["PRISM_RESEARCH_DIR"]).resolve())'
+    $researchRoot = & $researchPython -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' $env:PRISM_RESEARCH_DIR
     if ($LASTEXITCODE) { throw 'Could not resolve the research directory.' }
     $legacyRoot = 'C:\trading\prism-data'
     if ($researchRoot -eq $legacyRoot -or $researchRoot.StartsWith("$legacyRoot\", [StringComparison]::OrdinalIgnoreCase) -or $legacyRoot.StartsWith("$researchRoot\", [StringComparison]::OrdinalIgnoreCase)) {

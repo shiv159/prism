@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from 'react'
 import type {FormEvent} from 'react'
 import {createRoot} from 'react-dom/client'
+import {parameterHelp, strategyName, strategySignal} from './trader'
 import './style.css'
 
 type Dataset = {id:string,months:string[],terms_id?:string,repaired?:boolean,imported?:Record<string,{month:string,rows:number}[]>}
@@ -22,9 +23,9 @@ type StrikeSelector = {kind:string,target:number,band:number,rate?:number}
 type Cutoffs = {entry_until:string,exit_at:string,square_off_cutoff:string}
 type SpecialSession = Cutoffs & {id:number,date:string}
 const cutoffFields = {entry_until:'Entry cutoff',exit_at:'Exit time',square_off_cutoff:'Square-off cutoff'} as const
-const parameterLabel = (key:string) => key==='rr'?'Risk–reward ratio':key.replaceAll('_',' ').replace(/^./,letter=>letter.toUpperCase())
+const parameterLabel = (key:string) => ({rr:'Risk–reward ratio',fast:'Fast EMA period',slow:'Slow EMA period',stop_pct:'Spot stop fraction'} as Record<string,string>)[key]??key.replaceAll('_',' ').replace(/^./,letter=>letter.toUpperCase())
 const selectorLabels:Record<string,string> = {premium:'Target premium',calculated_delta:'Calculated delta',recorded_delta:'Recorded delta'}
-type JobRequest = {strategy?:string,dataset?:string,start?:string,end?:string,parameters?:Record<string,number>,selector?:StrikeSelector|null,special_sessions?:object,run?:string|Record<string,unknown>}
+type JobRequest = {strategy?:string,dataset?:string,start?:string,end?:string,parameters?:Record<string,number>,selector?:StrikeSelector|null,special_sessions?:Record<string,Cutoffs>,run?:string|JobRequest}
 type Job = {id:string,operation:string,status:string,progress?:string,error?:string,request?:JobRequest,result?:Record<string,unknown>}
 type Trade = Record<string,string|number>
 type Bar = {ts:number,open:number,high:number,low:number,close:number}
@@ -89,7 +90,7 @@ const formatMonths = (months:string[]) => {
   return `${months[0]} to ${months[months.length-1]} (${months.length} mo)`
 }
 const datasetLabel = (d:Dataset) =>
-  `${d.repaired?"Repaired · ":""}${formatMonths(d.months)} | ${d.id.slice(0,10)}${d.terms_id?' | terms '+d.terms_id:''}`
+  `${d.repaired?"Repaired · ":""}${formatMonths(d.months)} | ${d.id.slice(0,10)}`
 
 const humanStatus = (raw:string):string => ({
   VERIFIED_READY:'Verified ready',
@@ -142,15 +143,59 @@ const shortJobId = (jobId:string, allJobs:Job[]) => {
 const jobSummary = (j:Job) => {
   const req = j.request
   const nested = req?.run && typeof req.run==='object'
-    ? (req.run as {strategy?:string,start?:string,end?:string,dataset?:string})
+    ? req.run
     : undefined
   const strat = req?.strategy ?? nested?.strategy ?? (j.result?.comparison as {strategy?:string}|undefined)?.strategy
   const dates = req?.start
     ? (req.start===req.end ? req.start : `${req.start} to ${req.end}`)
     : nested?.start ? `${nested.start} to ${nested.end}` : ''
   const snap = req?.dataset ? req.dataset.slice(0,8) : nested?.dataset ? nested.dataset.slice(0,8) : ''
-  return {action: strat || j.operation, dates: dates || '—', snap: snap || '—'}
+  return {action: strat ? strategyName(strat) : humanStatus(j.operation), dates: dates || '—', snap: snap || '—'}
 }
+
+function comparisonMismatch(base:Job, candidate:Job) {
+  const a=base.request
+  const b=candidate.request
+  if (a?.dataset!==b?.dataset) return 'Different dataset snapshot'
+  if (a?.start!==b?.start || a?.end!==b?.end) return 'Different date range'
+  const sessions=(request?:JobRequest)=>Object.entries(request?.special_sessions??{})
+    .sort(([a],[b])=>a.localeCompare(b))
+    .map(([day,cutoffs])=>[day,cutoffs.entry_until,cutoffs.exit_at,cutoffs.square_off_cutoff])
+  if (JSON.stringify(sessions(a))!==JSON.stringify(sessions(b))) return 'Different session cutoffs'
+  const isYaml=(job:Job)=>'strategies' in ((job.result?.comparison as object|undefined)??{})
+  if (base.result?.comparison && candidate.result?.comparison && isYaml(base)!==isYaml(candidate)) return 'Different strategy engine'
+  return ''
+}
+
+function fullMonths(start:string, end:string) {
+  if (!start || !end) return []
+  const first=new Date(start+'T00:00:00Z')
+  const last=new Date(end+'T00:00:00Z')
+  if (first.getUTCDate()!==1) return []
+  const next=new Date(last)
+  next.setUTCDate(next.getUTCDate()+1)
+  if (next.getUTCDate()!==1) return []
+  const months:string[]=[]
+  while (first<=last && months.length<=60) {
+    months.push(first.toISOString().split('T')[0].slice(0,-3))
+    first.setUTCMonth(first.getUTCMonth()+1)
+  }
+  return months
+}
+
+const exitLabels:Record<string,string> = {
+  scheduled:'Scheduled exit time reached.',
+  target:'The option reached its profit target.',
+  premium_target:'The option reached its profit target.',
+  premium_stop:'The option reached its premium stop.',
+  trailing_stop:'The option hit the trailing stop.',
+  stop_loss:'The option reached its stop-loss level.',
+  overall_stop_loss:'The position reached its overall loss limit.',
+  overall_sl_mtm:'The position reached its overall loss limit.',
+  loss_limit:'The strategy reached its loss limit.',
+}
+const tradeReason = (trade:Trade) => exitLabels[String(trade.exit_reason??trade.reason)]??humanReason(String(trade.exit_reason??trade.reason??'—'))
+  .replaceAll('_',' ').replace(/^./,letter=>letter.toUpperCase())
 
 const tradeSide = (t:Trade) => {
   const s = String(t.opt_type || t.side || '').trim()
@@ -299,9 +344,9 @@ function GapTable({gaps}:{gaps:RawGaps}){
 function VariantTable({title,rows}:{title:string,rows:RankedRow[]}){
   if (!rows.length) return null
   return <>
-    <h4>{title} ({intFmt.format(rows.length)})</h4>
-    <div className="scroll"><table><thead><tr><th>Variant</th><th>Parameters</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">DD</th><th className="num">PF</th><th className="num">Consistency</th><th>Score or reason</th></tr></thead><tbody>
-      {rows.map(r=><tr key={r.id}><td className="mono">{r.id}</td><td className="wrap">{Object.entries(r.parameters).map(([k,v])=>`${k}=${v}`).join(', ')||'default'}</td><td className="num">{intFmt.format(r.trades)}</td><td className={`num ${r.net_pnl>=0?'pos':'neg'}`}>{rupee.format(r.net_pnl)}</td><td className="num">{formatDrawdownPct(r.drawdown)}</td><td className="num">{r.profit_factor===null?'n/a':r.profit_factor.toFixed(2)}</td><td className="num">{(r.consistency*100).toFixed(0)}%</td><td className="wrap">{r.score!==undefined?r.score.toFixed(3):r.reasons?.map(humanReason).join('; ')||'—'}</td></tr>)}
+    <h3>{title} ({intFmt.format(rows.length)})</h3>
+    <div className="scroll"><table><thead><tr><th>Variant</th><th>Parameters</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">Drawdown</th><th className="num">Profit factor</th><th className="num">Profitable months</th><th>Score or reason</th></tr></thead><tbody>
+      {rows.map(r=><tr key={r.id}><td className="mono">{r.id}</td><td className="wrap">{Object.entries(r.parameters).map(([k,v])=>`${parameterLabel(k)}: ${v}`).join(', ')||'default'}</td><td className="num">{intFmt.format(r.trades)}</td><td className={`num ${r.net_pnl>=0?'pos':'neg'}`}>{rupee.format(r.net_pnl)}</td><td className="num">{formatDrawdownPct(r.drawdown)}</td><td className="num">{r.profit_factor===null?'n/a':r.profit_factor.toFixed(2)}</td><td className="num">{(r.consistency*100).toFixed(0)}%</td><td className="wrap">{r.score!==undefined?r.score.toFixed(3):r.reasons?.map(humanReason).join('; ')||'—'}</td></tr>)}
     </tbody></table></div>
   </>
 }
@@ -333,6 +378,8 @@ function App(){
   const [end,setEnd]=useState('2026-03-02')
   const [band,setBand]=useState(2)
   const [error,setError]=useState('')
+  const [refreshVersion,setRefreshVersion]=useState(0)
+  const [connectionError,setConnectionError]=useState(false)
   const [specialError,setSpecialError]=useState('')
   const [gridError,setGridError]=useState('')
   const [ready,setReady]=useState(false)
@@ -346,6 +393,8 @@ function App(){
   const [forward,setForward]=useState(false)
   const [holdout,setHoldout]=useState(false)
   const [active,setActive]=useState(initialQuery.get('job')||'')
+  const [linkedJob,setLinkedJob]=useState<Job|null>(null)
+  const [linkedJobError,setLinkedJobError]=useState('')
   const [jobsPage,setJobsPage]=useState(0)
   const [trades,setTrades]=useState<Trade[]>([])
   const [total,setTotal]=useState(0)
@@ -364,24 +413,40 @@ function App(){
   const [special,setSpecial]=useState<SpecialSession[]>([])
   const nextSessionId=useRef(0)
   const destination=useRef<HTMLElement>(null)
+  const errorSummary=useRef<HTMLParagraphElement>(null)
+  const tradeHeading=useRef<HTMLHeadingElement>(null)
+  const [comparisonSettings,setComparisonSettings]=useState<{key:string,values:Record<string,RunSettings|null>}>()
 
   const busy = busyAction !== ''
 
-  async function refresh(){
-    const [d,s,j] = await Promise.all([request<Dataset[]>('/datasets'),request<Strategy[]>('/strategies'),request<Job[]>('/jobs')])
-    saveData(d);saveStrategies(s);saveJobs(j)
-    setDataset(old=>old||d[0]?.id||'')
-    setId(old=>old||s[0]?.id||'')
-    setReady(true)
-    setLoaded(true)
-  }
-
   useEffect(()=>{
-    const tick = () => refresh().catch(e=>{setReady(false);setLoaded(true);setError(e.message)})
-    tick()
-    const timer = setInterval(tick,2500)
-    return ()=>clearInterval(timer)
-  },[])
+    const controller=new AbortController()
+    const signal=controller.signal
+    let timer:number
+    async function refresh() {
+      try {
+        const [d,s,j]=await Promise.all([
+          request<Dataset[]>('/datasets',undefined,signal),
+          request<Strategy[]>('/strategies',undefined,signal),
+          request<Job[]>('/jobs',undefined,signal),
+        ])
+        if (signal.aborted) return
+        saveData(d);saveStrategies(s);saveJobs(j)
+        setDataset(old=>old||d[0]?.id||'')
+        setId(old=>old||s[0]?.id||'')
+        setReady(true)
+        setConnectionError(false)
+      } catch {
+        if (signal.aborted) return
+        setReady(false)
+        setConnectionError(true)
+      }
+      setLoaded(true)
+      timer=window.setTimeout(refresh,2500)
+    }
+    void refresh()
+    return ()=>{controller.abort();window.clearTimeout(timer)}
+  },[refreshVersion])
 
   useEffect(()=>{
     window.history.replaceState(null,'',workspaceUrl(view,active,offset))
@@ -409,9 +474,42 @@ function App(){
 
   const spec={strategy:id,dataset,start,end,parameters:params,selector:selector?{kind:selector,target,band:strikeBand,rate}:null}
   const selected=strategies.find(s=>s.id===id)
-  const job=jobs.find(j=>j.id===active)
+  const selectedDataset=datasets.find(d=>d.id===dataset)
+  const months=forward?fullMonths(start,end):[]
+  const forwardDatesInvalid=view==='Experiments' && forward && months.length!==60
+  const coveredMonths=months.filter(month=>selectedDataset?.months.includes(month)).length
+  const listedJob=jobs.find(j=>j.id===active)
+  const job=listedJob??(linkedJob?.id===active?linkedJob:null)
+  const needsLinkedJob=view==='Results & Export' && !!active && loaded && !listedJob
+  const holdoutConfig=JSON.stringify({id,dataset,start,end,params,grid,weights,minimum,maximum,selector,target,strikeBand,rate,special,forward})
+  useEffect(()=>{setHoldout(false)},[holdoutConfig])
+  useEffect(()=>{if(error) errorSummary.current?.focus()},[error])
+  useEffect(()=>{
+    setLinkedJobError('')
+    if (!needsLinkedJob) return
+    const controller=new AbortController()
+    const signal=controller.signal
+    let timer:number
+    async function loadJob() {
+      try {
+        const record=await request<Job>(`/jobs/${encodeURIComponent(active)}`,undefined,signal)
+        if(signal.aborted) return
+        setLinkedJob(record)
+        if (record.status==='queued'||record.status==='running') timer=window.setTimeout(loadJob,2500)
+      } catch(e) {
+        if(!signal.aborted) setLinkedJobError(`Could not load the saved job. ${(e as Error).message}`)
+      }
+    }
+    void loadJob()
+    return ()=>{controller.abort();window.clearTimeout(timer)}
+  },[active,needsLinkedJob,refreshVersion])
   const run=job?.result?.run as string|undefined
   const submitted=job?.request
+  const runSpec=typeof submitted?.run==='object'?submitted.run:submitted
+  const savedStrategy=runSpec?.strategy??''
+  const savedParameters=submitted?.parameters
+  const selectedSignal=strategySignal(id,{...selected?.parameters,...params})
+  const tradeSignal=trade && strategySignal(savedStrategy,savedParameters,tradeSide(trade))
   const researchOnly=!!submitted?.selector||!!Object.keys(submitted?.special_sessions??{}).length
   const downloadSpec={start,end,band}
   const previewKey=JSON.stringify(downloadSpec)
@@ -421,19 +519,62 @@ function App(){
   const firstYamlMeta=Object.values(yamlComparison?.strategies??{})[0]?.metadata
   const effectiveCapital=runSettings?.capital??firstYamlMeta?.capital
   const effectiveSlippage=runSettings?.slippage_ticks??firstYamlMeta?.slippage_ticks
+  const evidence=Object.entries(yamlComparison?.strategies??{})
+  const performance=evidence[0]?.[1].performance
+  const netPnl=performance?.net_pnl??yamlComparison?.net_pnl
+  const tradeCount=performance?.trade_count??yamlComparison?.trades
+  let equityPeak=0, closedDrawdown=0, wins=0, previousPnl=0
+  for(const point of equity) {
+    equityPeak=Math.max(equityPeak,point.net_pnl)
+    if(effectiveCapital) closedDrawdown=Math.max(closedDrawdown,100*(equityPeak-point.net_pnl)/(effectiveCapital+equityPeak))
+    if(Math.round((point.net_pnl-previousPnl)*100)>0) wins++
+    previousPnl=point.net_pnl
+  }
   const downloadCoverage=job?.result?.download_coverage as RawGaps|undefined
   const expRanked=job?.result?.ranked as RankedRow[]|undefined
   const expExcluded=job?.result?.excluded as RankedRow[]|undefined
   const expFolds=job?.result?.folds as Fold[]|undefined
   const expFinal=job?.result?.final_selection as Selection|undefined
   const expHoldout=job?.result?.holdout as string|RankedRow|undefined
+  const eligibleJobs=jobs.filter(j=>typeof j.result?.run==='string' && j.result.status==='complete')
+  const comparisonBase=eligibleJobs.find(j=>j.result?.run===compareIds[0])
+  const comparisonKey=view==='Results & Export' && comparisonBase
+    ? eligibleJobs.filter(j=>!comparisonMismatch(comparisonBase,j)).map(j=>String(j.result?.run)).sort().join(',')
+    : ''
+
+  useEffect(()=>{
+    if (!comparisonKey) return
+    const controller=new AbortController()
+    const reads=comparisonKey.split(',').map(async id=>{
+      const record=await request<{settings?:RunSettings}>(`/runs/${id}`,undefined,controller.signal).catch(()=>null)
+      return [id,record?.settings??null] as const
+    })
+    void Promise.all(reads).then(entries=>{
+      if (!controller.signal.aborted) setComparisonSettings({key:comparisonKey,values:Object.fromEntries(entries)})
+    })
+    return ()=>controller.abort()
+  },[comparisonKey])
+
+  function comparisonBlocked(candidate:Job) {
+    if (!comparisonBase || candidate===comparisonBase) return ''
+    const mismatch=comparisonMismatch(comparisonBase,candidate)
+    if (mismatch) return mismatch
+    if (comparisonSettings?.key!==comparisonKey) return 'Checking capital and slippage…'
+    const base=comparisonSettings.values[String(comparisonBase.result?.run)]
+    const other=comparisonSettings.values[String(candidate.result?.run)]
+    if (!base || !other) return 'Capital or slippage could not be verified'
+    if (base.capital!==other.capital) return 'Different starting capital'
+    if (base.slippage_ticks!==other.slippage_ticks) return 'Different slippage'
+    return ''
+  }
+
   const visibleJobs=jobs.slice(jobsPage*JOBS_PAGE_SIZE,(jobsPage+1)*JOBS_PAGE_SIZE)
 
   useEffect(()=>{
     const controller=new AbortController()
     setTrades([]);setTotal(0)
     if (run) request<{rows:Trade[],total:number}>(`/runs/${run}/trades?offset=${offset}`,undefined,controller.signal)
-      .then(r=>{if(!controller.signal.aborted){setTrades(r.rows);setTotal(r.total)}})
+      .then(r=>{if(!controller.signal.aborted){setTrades(r.rows);setTotal(r.total);if (offset>0 && offset>=r.total) setOffset(0)}})
       .catch(e=>{if(!controller.signal.aborted)setError(e.message)})
     return ()=>controller.abort()
   },[run,offset])
@@ -461,6 +602,10 @@ function App(){
     return ()=>controller.abort()
   },[run,tradeIndex])
 
+  useEffect(()=>{
+    if (view==='Results & Export' && tradeIndex!==null) tradeHeading.current?.focus()
+  },[tradeIndex,view])
+
   function clearTrade(){setTrade(null);setTradeIndex(null);setTape(null)}
   function selectJob(jobId:string){
     setError('')
@@ -474,7 +619,8 @@ function App(){
       const j = await request<Job>(route,body)
       selectJob(j.id)
       if (showResults) navigate('Results & Export',j.id)
-      await refresh()
+      saveJobs(previous=>[j,...previous.filter(job=>job.id!==j.id)].slice(0,100))
+      setRefreshVersion(version=>version+1)
     }catch(e){setError((e as Error).message)}
     finally{setBusyAction('')}
   }
@@ -488,6 +634,11 @@ function App(){
   function launch(e:FormEvent){
     e.preventDefault()
     setSpecialError('');setGridError('');setError('')
+    if (forwardDatesInvalid) return
+    if (view==='Experiments' && !Object.values(weights).some(weight=>weight>0)) {
+      setError('Set at least one scoring weight above zero.')
+      return
+    }
     if (new Set(special.map(session=>session.date)).size!==special.length){
       setSpecialError('Enter each special session date only once.')
       return
@@ -513,6 +664,8 @@ function App(){
     }
   }
 
+  const formView=view==='Backtest Studio'||view==='Experiments'
+  const notice=error && <p className="callout error" ref={errorSummary} tabIndex={-1} role="alert">{error}</p>
   const dates = <div className="fields">
     <label htmlFor="start-date">Start date<input id="start-date" name="start" type="date" autoComplete="off" value={start} onChange={e=>{setStart(e.target.value);setPreview(undefined)}} required/></label>
     <label htmlFor="end-date">End date<input id="end-date" name="end" type="date" autoComplete="off" value={end} min={start} onChange={e=>{setEnd(e.target.value);setPreview(undefined)}} required/></label>
@@ -520,6 +673,45 @@ function App(){
 
   const jobStatus = job ? (job.result?.status==='incomplete'?'incomplete':job.status) : ''
   const hasGaps = !!(readiness && ((typeof readiness.missing_slots==='number' && readiness.missing_slots>0) || (readiness.raw_option_gaps?.series_with_minute_gaps??0)>0))
+
+  const showJobPicker=view==='Results & Export' && !job
+  const recentJobs=<section className="panel jobs-panel" aria-labelledby="recent-jobs">
+        <h2 id="recent-jobs">{showJobPicker?'Choose a job':'Recent jobs'}</h2>
+        {showJobPicker && <p className="muted"><a href="#compare-runs" onClick={e=>{
+          e.preventDefault()
+          document.getElementById('compare-runs')?.focus()
+        }}>Go to run comparison</a></p>}
+        {!loaded ? <p className="muted" aria-live="polite">Loading jobs…</p> : jobs.length===0 ? <div className="actions">
+          <p className="muted" style={{margin:0}}>No jobs yet. Import a snapshot or run a March pilot backtest.</p>
+          <button type="button" onClick={()=>navigate('Data Manager')}>Open Data Manager</button>
+        </div> : <>
+          <div className="scroll outcome-scroll"><table className="outcome-table"><thead><tr><th>Action or strategy</th><th className="wide-column">Dates</th><th className="wide-column">Snapshot</th><th className="wide-column">ID</th><th>Status</th></tr></thead><tbody>
+            {visibleJobs.map(j=>{
+              const s = jobSummary(j)
+              const st = j.result?.status==='incomplete'?'incomplete':j.status
+              return <tr key={j.id}>
+                <td>
+                  <button type="button" onClick={()=>{navigate('Results & Export',j.id);selectJob(j.id)}}>{s.action}</button>
+                  <small className="compact-job-id muted"><code>{shortJobId(j.id,jobs)}</code>{s.dates!=='—' && ` · ${s.dates}`}</small>
+                  <details className="compact-details">
+                    <summary>Job metadata</summary>
+                    <dl><dt>Dates</dt><dd>{s.dates}</dd><dt>Snapshot</dt><dd>{s.snap}</dd><dt>Job ID</dt><dd><code>{j.id}</code></dd></dl>
+                  </details>
+                </td>
+                <td className="mono nowrap wide-column">{s.dates}</td>
+                <td className="mono nowrap wide-column">{s.snap}</td>
+                <td className="mono nowrap wide-column" title={j.id}>{shortJobId(j.id, jobs)}</td>
+                <td><span className={`badge ${statusTone(st)}`}>{humanStatus(st)}</span></td>
+              </tr>
+            })}
+          </tbody></table></div>
+          {jobs.length>JOBS_PAGE_SIZE && <div className="actions">
+            <button type="button" disabled={!jobsPage} onClick={()=>setJobsPage(p=>p-1)}>Previous jobs</button>
+            <span className="muted mono">{intFmt.format(jobsPage*JOBS_PAGE_SIZE+1)}–{intFmt.format(Math.min((jobsPage+1)*JOBS_PAGE_SIZE,jobs.length))} of {intFmt.format(jobs.length)}</span>
+            <button type="button" disabled={(jobsPage+1)*JOBS_PAGE_SIZE>=jobs.length} onClick={()=>setJobsPage(p=>p+1)}>Next jobs</button>
+          </div>}
+        </>}
+      </section>
 
   return <div className="frame">
     <a className="skip-link" href="#main-content">Skip to main content</a>
@@ -533,27 +725,41 @@ function App(){
     <main ref={destination} id="main-content" tabIndex={-1}>
       <header>
         <h1>{view}</h1>
-        <span className="badge warn">Intraday research only</span>
+        <span className="badge warn">Historical simulation</span>
       </header>
-      {error && <p className="callout error" role="alert">{error}</p>}
+      {connectionError && <p className="callout error" role="status">Could not refresh research data. Reconnecting automatically…</p>}
+      {!formView && notice}
+      {view==='Backtest Studio' && <p className="workspace-intro">Choose a strategy and a period of NIFTY market data. After the backtest, review the trades and see how costs affected performance.</p>}
+      {view==='Experiments' && <p className="workspace-intro">Test different settings for the same strategy. Compare the variants on profit, risk and consistency.</p>}
+      {view==='Results & Export' && needsLinkedJob && !job && <p className="callout" role="status">{linkedJobError||'Loading saved job…'}</p>}
 
       {(view==='Backtest Studio'||view==='Experiments') && <form className="panel studio-form" onSubmit={launch}>
-        <h2>{view==='Experiments'?'Configure experiment':'Configure run'}</h2>
+        <h2>{view==='Experiments'?'Choose a strategy to test':'Set up a backtest'}</h2>
         <div className="fields">
           <label htmlFor="strategy-select">Strategy
             <select id="strategy-select" name="strategy" autoComplete="off" value={id} onChange={e=>{setId(e.target.value);setParams({});setGrid({});setGridError('');setSelector('')}} required>
               {!strategies.length && <option value="">Loading strategies…</option>}
-              {strategies.map(s=><option key={s.id} value={s.id}>{s.id} ({s.kind})</option>)}
+              {strategies.map(s=><option key={s.id} value={s.id}>{strategyName(s.id)}</option>)}
             </select>
           </label>
-          <label htmlFor="dataset-select">Dataset snapshot
-            <select id="dataset-select" name="dataset" autoComplete="off" value={dataset} onChange={e=>setDataset(e.target.value)} required>
+          <label htmlFor="dataset-select"><span id="dataset-label">Historical market data</span>
+            <select id="dataset-select" name="dataset" aria-labelledby="dataset-label" aria-describedby={selectedDataset?.terms_id?"snapshot-terms":undefined} autoComplete="off" value={dataset} onChange={e=>setDataset(e.target.value)} required>
               <option value="">{loaded?'Select a snapshot':'Loading snapshots…'}</option>
               {datasets.map(d=><option key={d.id} value={d.id}>{datasetLabel(d)}</option>)}
             </select>
+            {selectedDataset?.terms_id && <small className="snapshot-terms" id="snapshot-terms">Terms <code>{selectedDataset.terms_id}</code></small>}
           </label>
         </div>
-        {loaded && !datasets.length && <p className="muted">No snapshots found yet. Import the local cache in Data Manager to start.</p>}
+        {loaded && !datasets.length && <p className="muted">Import historical market data to run a backtest. <button type="button" onClick={()=>navigate('Data Manager')}>Open Data Manager</button></p>}
+        {selectedSignal && <section className="strategy-guide" aria-label="Strategy rules">
+          <div><span className="eyebrow">Strategy rules</span><h3>{strategyName(id)}</h3></div>
+          <p>NIFTY spot signals · 1-minute bars · Intraday option buys</p>
+          <dl>
+            <div><dt>Entry signal</dt><dd>{selectedSignal}</dd></div>
+            <div><dt>Contract</dt><dd>{selector ? `Choose the strike by ${selectorLabels[selector].toLowerCase()}.` : 'Buy the nearest verified expiry at the strategy’s default strike.'}</dd></div>
+            <div><dt>Exit</dt><dd>Option stop, profit target, risk limit or scheduled square-off.</dd></div>
+          </dl>
+        </section>}
         {dates}
         <details>
           <summary>Special sessions (excluded by default)</summary>
@@ -580,15 +786,16 @@ function App(){
         </details>
         <div className="param-slot">
           {selected ? <div className="fields">
-            {Object.entries(selected.parameters).map(([k,v])=><label key={k} htmlFor={`param-${k}`}>{parameterLabel(k)}
-              <input id={`param-${k}`} name={`param_${k}`} type="number" step="any" autoComplete="off" value={params[k]??v} onChange={e=>setParams({...params,[k]:Number(e.target.value)})}/>
+            {Object.entries(selected.parameters).map(([k,v])=><label key={k} htmlFor={`param-${k}`}><span id={`param-label-${k}`}>{parameterLabel(k)}</span>
+              <input id={`param-${k}`} name={`param_${k}`} aria-labelledby={`param-label-${k}`} aria-describedby={parameterHelp[k]?`param-help-${k}`:undefined} type="number" step="any" autoComplete="off" value={params[k]??v} onChange={e=>setParams({...params,[k]:Number(e.target.value)})}/>
+              {parameterHelp[k] && <small className="muted" id={`param-help-${k}`}>{parameterHelp[k]}</small>}
             </label>)}
           </div> : !loaded ? <p className="muted" aria-live="polite">Loading strategy parameters…</p> : null}
         </div>
-        {selected?.kind==='python' && <>
+        {selected?.kind==='python' && <details className="advanced-settings"><summary>Advanced strike selection</summary>
           <label htmlFor="strike-selector">Strike selection
             <select id="strike-selector" name="selector" autoComplete="off" value={selector} onChange={e=>{setSelector(e.target.value);setTarget(e.target.value.includes('delta')?.5:100)}}>
-              <option value="">Strategy RMS offset</option>
+              <option value="">Use the strategy’s default strike</option>
               <option value="premium">Target premium (research only)</option>
               <option value="calculated_delta">Calculated delta (research only)</option>
               <option value="recorded_delta">Recorded delta (research only)</option>
@@ -599,10 +806,10 @@ function App(){
             <label htmlFor="selector-band">Strike band ±<input id="selector-band" name="selector_band" type="number" min="0" max="10" autoComplete="off" value={strikeBand} onChange={e=>setStrikeBand(Number(e.target.value))}/></label>
             {selector==='calculated_delta' && <label htmlFor="selector-rate">Annual rate (decimal)<input id="selector-rate" name="selector_rate" type="number" step=".001" autoComplete="off" value={rate} onChange={e=>setRate(Number(e.target.value))}/></label>}
           </div>}
-        </>}
+        </details>}
         {view==='Experiments' && <>
           {selected && Object.keys(selected.parameters).length>0 && <fieldset className="session-fields">
-            <legend>Parameter grid</legend>
+            <legend>Test different settings</legend>
             <p className="muted" id="grid-help">Enter comma-separated values to test, or leave a field blank to use the value above.</p>
             <div className="fields">
               {Object.keys(selected.parameters).map(key=><label key={key} htmlFor={`grid-${key}`}>
@@ -614,6 +821,8 @@ function App(){
             </div>
           </fieldset>}
           {gridError && <p className="field-error" role="alert">{gridError}</p>}
+          <details className="advanced-settings"><summary>Advanced scoring and validation</summary>
+          <p className="muted">Weights set how much each metric influences the ranking. Trade count and drawdown are eligibility limits.</p>
           <div className="fields">
             {Object.entries(weights).map(([k,v])=><label key={k} htmlFor={`weight-${k}`}>{weightLabels[k]} weight
               <input id={`weight-${k}`} name={`weight_${k}`} type="number" min={0} autoComplete="off" value={v} onChange={e=>setWeights({...weights,[k]:Number(e.target.value)})}/>
@@ -623,18 +832,26 @@ function App(){
             <label htmlFor="min-trades">Minimum trades<input id="min-trades" name="minimum_trades" type="number" min={1} autoComplete="off" value={minimum} onChange={e=>setMinimum(Number(e.target.value))}/></label>
             <label htmlFor="max-drawdown">Maximum drawdown (%)<input id="max-drawdown" name="maximum_drawdown" type="number" min={1} max={100} autoComplete="off" value={maximum} onChange={e=>setMaximum(Number(e.target.value))}/></label>
           </div>
-          <label className="check" htmlFor="walk-forward"><input id="walk-forward" name="walk_forward" type="checkbox" checked={forward} onChange={e=>setForward(e.target.checked)}/><span>Walk-forward over 60 full calendar months</span></label>
-          {forward && <label className="check" htmlFor="open-holdout"><input id="open-holdout" name="open_holdout" type="checkbox" checked={holdout} onChange={e=>setHoldout(e.target.checked)}/><span>Open the final holdout year</span></label>}
+          <label className="check" htmlFor="walk-forward"><input id="walk-forward" name="walk_forward" type="checkbox" checked={forward} aria-describedby={forward?"forward-history":undefined} onChange={e=>setForward(e.target.checked)}/><span>Walk-forward over 60 full calendar months</span></label>
+          {forward && <p id="forward-history" className={forwardDatesInvalid?'field-error':coveredMonths<60?'callout warn':'muted'}>
+            {forwardDatesInvalid
+              ? `Choose exactly 60 full calendar months, from the first day of a month to the last day of the final month. This snapshot has ${selectedDataset?.months.length??0} imported months.`
+              : `This snapshot includes ${coveredMonths} of the 60 requested months. Imported months can still contain gaps.`}
+          </p>}
+          {forward && <p className="muted" id="holdout-help">The final year stays sealed unless you opt in and every forward fold completes with an eligible training variant.</p>}
+          {forward && <label className="check" htmlFor="open-holdout"><input id="open-holdout" name="open_holdout" type="checkbox" checked={holdout} aria-describedby="holdout-help" onChange={e=>setHoldout(e.target.checked)}/><span>Use the final unseen year for validation</span></label>}
+          </details>
         </>}
-        <button className="primary" type="submit" disabled={!ready||busy||!dataset||!id}>
+        {notice}
+        <button className="primary" type="submit" disabled={!ready||busy||!dataset||!id||forwardDatesInvalid}>
           {busyAction==='backtest'||busyAction==='experiment'?'Starting…':view==='Experiments'?'Run experiment':'Run backtest'}
         </button>
       </form>}
 
       {view==='Data Manager' && <div className="grid">
         <section className="panel">
-          <h2>Dataset snapshots</h2>
-          <p className="muted">Matching months reflect imported spot and options. Check candidate windows, raw minute gaps, and replay status in Results &amp; Export.</p>
+          <h2>Historical market data</h2>
+          <p className="muted">These snapshots contain imported NIFTY spot and option candles. Results show whether your strategy had the data it needed.</p>
           <button type="button" disabled={busy||!ready} onClick={()=>void submit('import','/datasets/import',{},false)}>
             {busyAction==='import'?'Importing…':'Import local cache'}
           </button>
@@ -665,18 +882,35 @@ function App(){
         </section>
       </div>}
 
-      {view==='Results & Export' && <section className="panel">
-        <h2>Run details</h2>
-        {!job ? <p className="muted">Select a job below to inspect coverage, metrics, trades, and exports.</p> : <>
+      {showJobPicker && recentJobs}
+      {view==='Results & Export' && job && <section className="panel">
+        <h2>{savedStrategy ? `${strategyName(savedStrategy)}${job.operation==='experiment'?' experiment':''}` : 'Run details'}</h2>
+        {savedStrategy && <p className="muted">Base settings · {runConfiguration(runSpec)}</p>}
+        {evidence.map(([name,value])=><div className="evidence-verdict" key={name}>
+          <strong>Research verdict · {humanStatus(value.decision_status).toLowerCase()}{evidence.length>1?` · ${name}`:''}</strong>
+          {value.decision_reasons.length>0 && <p className="muted">{value.decision_reasons.map(humanReason).join(' · ')}</p>}
+        </div>)}
           <div className="actions">
-            <span className={`badge ${statusTone(jobStatus)}`}>{job.operation}: {humanStatus(jobStatus)}</span>
+            <span className={`badge ${statusTone(jobStatus)}`}>Execution {humanStatus(jobStatus).toLowerCase()}</span>
             <span className="run-title">{jobSummary(job).action}{jobSummary(job).dates!=='—' && ` (${jobSummary(job).dates})`}</span>
             <code className="muted" title={job.id}>{job.id.slice(0,8)}</code>
           </div>
           {['queued','running'].includes(job.status) && job.progress && <p className="muted" aria-live="polite">{job.progress}</p>}
+          {netPnl!==undefined && <div className="metric-block">
+            <h3>Backtest performance</h3>
+            <dl className="summary-grid performance-summary">
+              <div><dt>Net P&amp;L after charges</dt><dd className={netPnl>=0?'pos':'neg'}>{rupee.format(netPnl)}</dd></div>
+              <div><dt>Starting capital</dt><dd>{effectiveCapital===undefined?'Unavailable':rupee.format(effectiveCapital)}</dd></div>
+              <div><dt>Closed trades</dt><dd>{tradeCount===undefined?'Unavailable':intFmt.format(tradeCount)}</dd></div>
+              <div><dt>Profitable trades</dt><dd>{performance?.win_rate!=null?`${performance.win_rate.toFixed(1)}%`:equity.length?`${(100*wins/equity.length).toFixed(1)}%`:'—'}</dd></div>
+              <div><dt>Worst drawdown after trade exits</dt><dd>{effectiveCapital && equity.length?formatDrawdownPct(closedDrawdown):'—'}</dd></div>
+            </dl>
+            <p className="muted">Drawdown measures the largest percentage fall from a previous account peak. The figure above uses account values after each trade closes.</p>
+          </div>}
+          <Equity points={equity}/>
           {hasGaps && readiness && <p className="callout warn" role="note">
             {readiness.candidate_windows.status==='ready'
-              ? `Candidate windows passed (${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)}), `
+              ? `Required trading windows passed (${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)}), `
               : ''}
             {typeof readiness.missing_slots==='number' && readiness.missing_slots>0
               ? `${plural(readiness.missing_slots,'full-day option slot','full-day option slots')} remain incomplete`
@@ -685,10 +919,10 @@ function App(){
               ? ` (${plural(readiness.raw_option_gaps.total_missing_minutes??0,'missing minute bar','missing minute bars')} across ${intFmt.format(readiness.raw_option_gaps.series_with_minute_gaps)} series)`
               : ''}. Earlier-entry or option-warmup strategies are not covered on those sessions.
           </p>}
-          {readiness && <>
+          {readiness && <details className="advanced-settings"><summary>Data quality and replay checks</summary>
             <dl className="summary-grid">
               <div><dt>Imported months</dt><dd>{formatMonths(readiness.imported.matching_months)}</dd></div>
-              <div><dt>Candidate windows</dt><dd>{readiness.candidate_windows.status==='not_evaluated'?'Checked during Python replay':readiness.candidate_windows.status==='no_candidates'?'0 candidates':`${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)} ready`}</dd></div>
+              <div><dt>Required trading windows</dt><dd>{readiness.candidate_windows.status==='not_evaluated'?'Checked during Python replay':readiness.candidate_windows.status==='no_candidates'?'0 candidates':`${intFmt.format(readiness.candidate_windows.ready??0)} of ${intFmt.format(readiness.candidate_windows.total??0)} ready`}</dd></div>
               <div><dt>Preparation</dt><dd>{humanStatus(readiness.preparation)}</dd></div>
               <div><dt>Replay</dt><dd>{humanStatus(readiness.replay)}</dd></div>
               {typeof readiness.missing_slots==='number' && <div><dt>Incomplete full-day slots</dt><dd>{intFmt.format(readiness.missing_slots)}</dd></div>}
@@ -698,30 +932,17 @@ function App(){
             </dl>
             {readiness.imported.matching_months.length>3 && <details><summary>Show all {readiness.imported.matching_months.length} imported months</summary><p className="muted mono">{readiness.imported.matching_months.join(', ')}</p></details>}
             {readiness.raw_option_gaps && readiness.raw_option_gaps.series_with_minute_gaps>0 && <GapTable gaps={readiness.raw_option_gaps}/>}
-          </>}
-          {Object.entries(yamlComparison?.strategies??{}).map(([name,value])=><div key={name} className="metric-block">
-            <div className="actions">
-              <strong>{name}</strong>
-              <span className={`badge ${statusTone(value.decision_status)}`}>{humanStatus(value.decision_status)}</span>
-              {value.decision_reasons.length>0 && <span className="muted">{value.decision_reasons.map(humanReason).join('; ')}</span>}
-            </div>
-            {value.performance && <dl className="summary-grid">
-              <div><dt>Net P&amp;L (after costs)</dt><dd className={(value.performance.net_pnl??0)>=0?'pos':'neg'}>{rupee.format(value.performance.net_pnl??0)}</dd></div>
+          </details>}
+          {evidence.some(([, value])=>value.performance) && <details className="advanced-settings">
+            <summary>Charges and intratrade risk</summary>
+            {evidence.map(([name,value])=>value.performance && <dl key={name} className="summary-grid">
               <div><dt>Gross P&amp;L</dt><dd>{rupee.format(value.performance.gross_pnl??0)}</dd></div>
               <div><dt>Charges</dt><dd>{rupee.format(value.performance.total_charges??0)}</dd></div>
-              <div><dt>Trades</dt><dd>{intFmt.format(value.performance.trade_count??0)}</dd></div>
-              <div><dt>Win rate</dt><dd>{value.performance.win_rate===null||value.performance.win_rate===undefined?'n/a':`${value.performance.win_rate.toFixed(1)}%`}</dd></div>
-              <div><dt>Mark-to-market drawdown</dt><dd>{value.risk?.max_drawdown_pct!==undefined?`${formatDrawdownPct(value.risk.max_drawdown_pct)} (${rupee.format(value.risk.max_drawdown_rupees??0)})`:'n/a'}</dd></div>
-            </dl>}
-          </div>)}
-          {yamlComparison && !yamlComparison.strategies && typeof yamlComparison.net_pnl==='number' && <dl className="summary-grid">
-            <div><dt>Net P&amp;L (after costs)</dt><dd className={yamlComparison.net_pnl>=0?'pos':'neg'}>{rupee.format(yamlComparison.net_pnl)}</dd></div>
-            <div><dt>Trades</dt><dd>{intFmt.format(yamlComparison.trades??0)}</dd></div>
-            {effectiveCapital!==undefined && <div><dt>Starting capital</dt><dd>{rupee.format(effectiveCapital)}</dd></div>}
-            {effectiveSlippage!==undefined && <div><dt>Slippage</dt><dd>{plural(effectiveSlippage,'tick','ticks')}</dd></div>}
-            {yamlComparison.warnings && yamlComparison.warnings.length>0 && <div><dt>Warnings</dt><dd>{yamlComparison.warnings.join('; ')}</dd></div>}
-          </dl>}
-          {expRanked && <><p className="muted">Drawdown basis: {humanReason(String(job.result?.drawdown_basis??'closed_trade_equity'))}. YAML run cards report separate mark-to-market drawdown.</p><VariantTable title="Ranked variants" rows={expRanked}/></>}
+              <div><dt>Mark-to-market drawdown</dt><dd>{formatDrawdownPct(value.risk?.max_drawdown_pct)}</dd></div>
+            </dl>)}
+          </details>}
+          {!!yamlComparison?.warnings?.length && <p className="callout warn">{yamlComparison.warnings.map(humanReason).join(' · ')}</p>}
+          {expRanked && <><p className="muted">Drawdown uses balances after trades close. Profit factor divides total gains by total losses, using trade outcomes after charges.</p>{expRanked.length===0 && <p className="callout warn">No tested settings met the scoring requirements. Review the excluded variants below.</p>}<VariantTable title="Ranked variants" rows={expRanked}/></>}
           {expExcluded && <VariantTable title="Excluded variants" rows={expExcluded}/>}
           {expFolds && <>
             <h3>Walk-forward folds</h3>
@@ -734,18 +955,55 @@ function App(){
           {downloadCoverage && <><p>{intFmt.format(downloadCoverage.series_with_minute_gaps)} of {intFmt.format(downloadCoverage.series_checked)} downloaded series windows have minute gaps.</p><GapTable gaps={downloadCoverage}/></>}
           {typeof job.result?.error==='string' && <pre className="callout error">{job.result.error}</pre>}
           {job.error && <p className="callout error">{job.error}</p>}
-          <div className="actions">
+          {(job.operation==='download' && ['interrupted','cancelled','failed'].includes(job.status) || ['queued','running'].includes(job.status)) && <div className="actions">
             {job.operation==='download' && ['interrupted','cancelled','failed'].includes(job.status) && <button type="button" onClick={()=>void submit('resume',`/jobs/${job.id}/resume`,{})}>Resume download</button>}
             {['queued','running'].includes(job.status) && <button type="button" onClick={()=>request(`/jobs/${job.id}/cancel`,{}).catch(e=>setError(e.message))}>Stop after batch</button>}
-            {run && !researchOnly && job.result?.status==='complete' && <button type="button" className="primary" disabled={busy} onClick={()=>void submit('export','/exports',{run})}>{busyAction==='export'?'Exporting…':'Export Analyzer script'}</button>}
-          </div>
-          {run && researchOnly && <p className="muted">Research only: the selected strike or session rules cannot be exported to OpenAlgo.</p>}
+          </div>}
+          {run && <details className="advanced-settings">
+            <summary>Export to OpenAlgo Analyzer</summary>
+            {researchOnly ? <p className="muted">The selected strike or session rules are research only and cannot be exported to OpenAlgo.</p>
+              : job.result?.status!=='complete' ? <p className="muted">Export requires a completed run with full replay evidence.</p>
+              : <>
+                <p className="muted" id="analyzer-help">Completed replay allows log-only export, even when the research verdict is inconclusive. Orders and live mode are disabled in the script.</p>
+                <button type="button" aria-describedby="analyzer-help" disabled={busy} onClick={()=>void submit('export','/exports',{run})}>
+                  {busyAction==='export'?'Preparing…':'Prepare Analyzer export'}
+                </button>
+              </>}
+          </details>}
           {typeof job.result?.export==='string' && <p><a href={`${API}/exports/${job.result.export}/script`}>Download Python strategy</a> for manual upload in OpenAlgo (orders disabled, live disabled).</p>}
-          <Equity points={equity}/>
+
           {trades.length>0 && <>
-            <h3>Trades</h3>
-            <div className="scroll"><table><thead><tr><th>Contract</th><th className="num">Time (IST)</th><th className="num">Entry</th><th className="num">Exit</th><th>Reason</th><th className="num">Net P&amp;L</th></tr></thead><tbody>
-              {trades.map((t,i)=><tr key={i}><td><button type="button" className="contract-btn" onClick={()=>{setTrade(t);setTradeIndex(offset+i)}}>{contractLabel(t)}</button></td><td className="num">{formatTs(t.entry_ts)}–{formatTs(t.exit_ts)}</td><td className="num">{formatPrice(t.entry_price)}</td><td className="num">{formatPrice(t.exit_price)}</td><td className="wrap">{String(t.exit_reason??t.reason??'—')}</td><td className={`num ${Number(t.net_pnl)>=0?'pos':'neg'}`}>{rupee.format(Number(t.net_pnl))}</td></tr>)}
+            <h3>Trade log</h3>
+            <p className="muted">Select an option contract to see the entry signal, exit reason and price charts.</p>
+            <div className="scroll outcome-scroll"><table className="outcome-table"><thead><tr>
+              <th>Contract</th><th className="num wide-column">Time (IST)</th><th className="num wide-column">Entry</th>
+              <th className="num wide-column">Exit</th><th className="wide-column">Reason</th><th className="num">Net P&amp;L</th>
+            </tr></thead><tbody>
+              {trades.map((t,i)=>{
+                const index=offset+i
+                const selected=index===tradeIndex
+                const time=`${formatTs(t.entry_ts)}–${formatTs(t.exit_ts)}`
+                return <tr key={index} className={selected?'selected-trade':undefined}>
+                  <td>
+                    <button type="button" id={`trade-${index}`} className="contract-btn" aria-pressed={selected}
+                      aria-label={`${contractLabel(t)}, entry ${formatTs(t.entry_ts)} IST, trade ${index+1}`}
+                      onClick={()=>{
+                        if (selected) tradeHeading.current?.focus()
+                        else {setTrade(t);setTradeIndex(index)}
+                      }}>{contractLabel(t)}<small>{formatDateShort(t.entry_ts)} · {formatTs(t.entry_ts)} IST</small></button>
+                    <details className="compact-details">
+                      <summary>Trade prices and exit</summary>
+                      <dl><dt>Session (IST)</dt><dd>{formatDateShort(t.entry_ts)} · {time}</dd><dt>Entry</dt><dd>{formatPrice(t.entry_price)}</dd>
+                        <dt>Exit</dt><dd>{formatPrice(t.exit_price)}</dd><dt>Reason</dt><dd>{tradeReason(t)}</dd></dl>
+                    </details>
+                  </td>
+                  <td className="num wide-column">{time}</td>
+                  <td className="num wide-column">{formatPrice(t.entry_price)}</td>
+                  <td className="num wide-column">{formatPrice(t.exit_price)}</td>
+                  <td className="wrap wide-column">{tradeReason(t)}</td>
+                  <td className={`num ${Number(t.net_pnl)>=0?'pos':'neg'}`}>{rupee.format(Number(t.net_pnl))}</td>
+                </tr>
+              })}
             </tbody></table></div>
             <div className="actions">
               <button type="button" disabled={!offset} onClick={()=>page(offset-100)}>Previous page</button>
@@ -753,43 +1011,63 @@ function App(){
               <button type="button" disabled={offset+trades.length>=total} onClick={()=>page(offset+100)}>Next page</button>
             </div>
             {trade && <div className="metric-block">
-              <h3>Selected trade: {contractLabel(trade)}</h3>
+              <h3 ref={tradeHeading} tabIndex={-1}>Selected trade · {contractLabel(trade)}</h3>
+              <a href={`#trade-${tradeIndex}`} onClick={e=>{
+                e.preventDefault()
+                document.getElementById(`trade-${tradeIndex}`)?.focus()
+              }}>Back to selected trade in table</a>
+              <dl className="trade-explanation">
+                <div><dt>Why it entered</dt><dd>{tradeSignal??'This strategy has no entry explanation in Prism.'}</dd>
+                {trade.decision_ts ? <dd className="muted">Signal bar · {formatDateShort(trade.decision_ts)} at {formatTs(trade.decision_ts)} IST</dd> : null}</div>
+                <div><dt>Why it exited</dt><dd>{tradeReason(trade)}</dd></div>
+              </dl>
               <dl className="summary-grid">
+                <div><dt>Trading date (IST)</dt><dd>{formatDateShort(trade.entry_ts)}</dd></div>
                 <div><dt>Entry time / price</dt><dd>{formatTs(trade.entry_ts)} IST, {formatPrice(trade.entry_price)}</dd></div>
                 <div><dt>Exit time / price</dt><dd>{formatTs(trade.exit_ts)} IST, {formatPrice(trade.exit_price)}</dd></div>
                 <div><dt>Quantity</dt><dd>{intFmt.format(Number(trade.qty))}</dd></div>
                 <div><dt>Gross / Costs / Net</dt><dd>{rupee.format(Number(trade.gross_pnl))} / {rupee.format(Number(trade.cost??trade.costs??0))} / {rupee.format(Number(trade.net_pnl))}</dd></div>
-                <div><dt>Exit reason</dt><dd>{String(trade.exit_reason??trade.reason??'—')}</dd></div>
               </dl>
             </div>}
             {trade && tape && <><Candles bars={tape.spot} title="NIFTY spot" tape={tape}/><Candles bars={tape.option} title="Fixed option contract" tape={tape}/></>}
             {trade && <details><summary>Raw trade record (JSON)</summary><pre aria-label="Selected trade">{JSON.stringify(trade,null,2)}</pre></details>}
           </>}
           {job.result && <details><summary>Raw run evidence and metrics (JSON)</summary><pre>{JSON.stringify(job.result,null,2)}</pre></details>}
-        </>}
       </section>}
 
       {view==='Results & Export' && <section className="panel">
-        <h2>Compare completed runs</h2>
-        <p className="muted">Select 2 to 10 complete runs using the same dataset, date range, session cutoffs, capital, and slippage.</p>
-        {jobs.filter(j=>j.result?.run && j.result?.status==='complete').map(j=>{
+        <h2 id="compare-runs" tabIndex={-1}>Compare completed runs</h2>
+        <p className="muted comparison-help">Select 2–10 runs. They must share the same snapshot, dates, session cutoffs, engine, capital and slippage.</p>
+        {!eligibleJobs.length && <p className="muted">No completed runs are available for comparison.</p>}
+        {eligibleJobs.map(j=>{
           const rid = String(j.result?.run)
           const checked=compareIds.includes(rid)
+          const blocked=comparisonBlocked(j)
           const sum = jobSummary(j)
           return <label key={j.id} className="check" htmlFor={`cmp-${rid}`}>
-            <input id={`cmp-${rid}`} name={`compare_${rid}`} type="checkbox" checked={checked} disabled={busy||(!checked&&compareIds.length>=10)} onChange={e=>{
+            <input id={`cmp-${rid}`} name={`compare_${rid}`} type="checkbox" checked={checked} disabled={busy||(!checked&&(!!blocked||compareIds.length>=10))} onChange={e=>{
               setComparison(null);setError('')
+              if (!e.target.checked && compareIds.length===1) setComparisonSettings(undefined)
               setCompareIds(e.target.checked?[...compareIds,rid]:compareIds.filter(x=>x!==rid))
             }}/>
             <span>{sum.action} ({sum.dates}, snapshot {sum.snap}) · <code title={rid}>{shortJobId(rid,jobs)}</code>
               <small className="comparison-config">{runConfiguration(j.request)}</small>
+              {blocked && <small className="comparison-config comparison-reason">{blocked}</small>}
             </span>
           </label>
         })}
-        <button type="button" disabled={compareIds.length<2 || busy} onClick={()=>{
-          setComparison(null);setError('');setBusyAction('compare')
-          request<ComparisonItem[]>('/comparisons',compareIds).then(setComparison).catch(e=>setError(e.message)).finally(()=>setBusyAction(''))
-        }}>{busyAction==='compare'?'Comparing…':'Compare selected runs'}</button>
+        <div className="actions">
+          <button type="button" disabled={compareIds.length<2 || busy || compareIds.some(id=>{
+            const candidate=eligibleJobs.find(j=>j.result?.run===id)
+            return !candidate || !!comparisonBlocked(candidate)
+          })} onClick={()=>{
+            setComparison(null);setError('');setBusyAction('compare')
+            request<ComparisonItem[]>('/comparisons',compareIds).then(setComparison).catch(e=>setError(e.message)).finally(()=>setBusyAction(''))
+          }}>{busyAction==='compare'?'Comparing…':'Compare selected runs'}</button>
+          {compareIds.length>0 && <button type="button" disabled={busy} onClick={()=>{
+            setCompareIds([]);setComparison(null);setComparisonSettings(undefined)
+          }}>Clear comparison selection</button>}
+        </div>
         {comparison!==null && <>
           {comparison[0]?.capital!==undefined && comparison[0]?.slippage_ticks!==undefined &&
             <p className="muted">Shared basis: starting capital {rupee.format(comparison[0].capital)}, slippage {plural(comparison[0].slippage_ticks,'tick','ticks')}</p>}
@@ -802,39 +1080,14 @@ function App(){
               const note = yamlRep
                 ? `${humanStatus(yamlRep.decision_status)}${yamlRep.decision_reasons.length?': '+yamlRep.decision_reasons.map(humanReason).join('; '):''}`
                 : (item.comparison.warnings as string[]|undefined)?.join('; ') || 'Python replay complete'
-              return <tr key={item.id}><td className="mono">{item.id.slice(0,8)}</td><td className="wrap">{item.strategy}</td><td className="num">{count!==undefined?intFmt.format(count):'—'}</td><td className={`num ${net!==undefined?(net>=0?'pos':'neg'):''}`}>{net!==undefined?rupee.format(net):'—'}</td><td className="wrap">{note}</td></tr>
+              return <tr key={item.id}><td className="mono">{item.id.slice(0,8)}</td><td className="wrap">{strategyName(item.strategy)}</td><td className="num">{count!==undefined?intFmt.format(count):'—'}</td><td className={`num ${net!==undefined?(net>=0?'pos':'neg'):''}`}>{net!==undefined?rupee.format(net):'—'}</td><td className="wrap">{note}</td></tr>
             })}
           </tbody></table></div>
           <details><summary>Raw comparison (JSON)</summary><pre>{JSON.stringify(comparison,null,2)}</pre></details>
         </>}
       </section>}
 
-      <section className="panel jobs-panel">
-        <h2>Recent jobs</h2>
-        {!loaded ? <p className="muted" aria-live="polite">Loading jobs…</p> : jobs.length===0 ? <div className="actions">
-          <p className="muted" style={{margin:0}}>No jobs yet. Import a snapshot or run a March pilot backtest.</p>
-          <button type="button" onClick={()=>navigate('Data Manager')}>Open Data Manager</button>
-        </div> : <>
-          <div className="scroll"><table><thead><tr><th>Action or strategy</th><th>Dates</th><th>Snapshot</th><th>ID</th><th>Status</th></tr></thead><tbody>
-            {visibleJobs.map(j=>{
-              const s = jobSummary(j)
-              const st = j.result?.status==='incomplete'?'incomplete':j.status
-              return <tr key={j.id}>
-                <td><button type="button" onClick={()=>{navigate('Results & Export',j.id);selectJob(j.id)}}>{s.action}</button></td>
-                <td className="mono nowrap">{s.dates}</td>
-                <td className="mono nowrap">{s.snap}</td>
-                <td className="mono nowrap" title={j.id}>{shortJobId(j.id, jobs)}</td>
-                <td><span className={`badge ${statusTone(st)}`}>{humanStatus(st)}</span></td>
-              </tr>
-            })}
-          </tbody></table></div>
-          {jobs.length>JOBS_PAGE_SIZE && <div className="actions">
-            <button type="button" disabled={!jobsPage} onClick={()=>setJobsPage(p=>p-1)}>Previous jobs</button>
-            <span className="muted mono">{intFmt.format(jobsPage*JOBS_PAGE_SIZE+1)}–{intFmt.format(Math.min((jobsPage+1)*JOBS_PAGE_SIZE,jobs.length))} of {intFmt.format(jobs.length)}</span>
-            <button type="button" disabled={(jobsPage+1)*JOBS_PAGE_SIZE>=jobs.length} onClick={()=>setJobsPage(p=>p+1)}>Next jobs</button>
-          </div>}
-        </>}
-      </section>
+      {!showJobPicker && recentJobs}
     </main>
   </div>
 }

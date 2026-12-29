@@ -460,3 +460,8 @@ def test_entry_affordability_includes_estimated_fees(monkeypatch):
     data[0]["capital"] = round(premium + fee, 2)
     result = sim.replay(SOURCE, "manifest.json", DEFAULTS)
     assert result["trades"][0]["entry_price"] == 100.10
+
+    # The saved signal identifies the decision that actually opened this trade.
+    trade = result["trades"][0]
+    assert trade["decision_ts"] < trade["entry_ts"]
+    assert {"ts": trade["decision_ts"], "side": trade["side"]} in result["decisions"]

@@ -411,6 +411,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
         else int(strike[3:]) * (-1 if strike.startswith("I") else 1)
     )
     pending = None
+    decision_ts = None
     reserve = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
     loss = 0
     decisions, trades, steps = [], [], []
@@ -459,6 +460,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                 net = round(gross - fee, 2)
                 trades.append(
                     dict(
+                        decision_ts=decision_ts,
                         entry_ts=p.ts,
                         exit_ts=ts,
                         side=key[1],
@@ -496,6 +498,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                 and len(client.runs) < rms["max_trades_per_day"]
                 and loss + reserve + rms["overall_stop_loss"] <= rms["max_daily_loss"]
             ):
+                decision_ts = ts
                 if selector := prep.get("research_selector"):
                     from prism.backtest.selection import research_strike
 
