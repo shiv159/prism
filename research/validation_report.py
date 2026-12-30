@@ -4,13 +4,12 @@ from math import isfinite
 from pathlib import Path
 
 import duckdb
-import yaml
 from research.data import key
 
-from research.experiments import end_month, shift
+from research.experiments import end_month, holdout_outcome, shift
 from research.optimize import DEFAULT_WEIGHTS, rank
 from research.parameters import declaration
-from research.service import metrics, read, run_backtest
+from research.service import execution_config, metrics, read, run_backtest
 from research.validation import (
     DEFAULT_SIMULATION, analyze, capture, trade_metrics, trade_shuffle_monte_carlo,
 )
@@ -20,15 +19,12 @@ def trial(folder):
     record = read(folder / "trial.json")
     record["id"] = folder.name
     record["path"] = str(folder)
-    config = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+    config = execution_config(folder)
     record["execution"] = config["execution"]
-    definition = next((item for item in config.get("strategies", [])
-                       if item["id"] == record["request"]["strategy"]), None)
-    record["engine"] = "yaml" if definition else "python"
+    record["engine"] = "python"
     scripts = list((folder / "plugins").glob("*.py"))
-    record["parameters"] = (definition.get("parameters", {}) if definition else
-                            declaration(scripts[0].read_text(encoding="utf-8"))[1] if len(scripts) == 1
-                            else record["request"].get("parameters", {}))
+    record["parameters"] = (declaration(scripts[0].read_text(encoding="utf-8"))[1]
+                            if len(scripts) == 1 else record["request"].get("parameters", {}))
     stress = folder.with_name(folder.name + "-stress") / "trial.json"
     if stress.exists():
         candidate = read(stress)
@@ -71,7 +67,7 @@ def benchmark_history(root, folder):
 def saved_trial(folder, result, spec):
     path = folder / "trial.json"
     if not path.exists():
-        config = yaml.safe_load((folder / "strategy.yaml").read_text(encoding="utf-8"))
+        config = execution_config(folder)
         capital = config["account"]["capital"]
         capture(folder, result, spec, capital)
     return trial(folder)
@@ -247,22 +243,21 @@ def build_report(root, target, source_job, profile, progress):
                     if details["stress"][0]["pnl"] is not None else None
                 )
         reports.append({"label": label, **details})
-    holdout_status = saved.get("holdout")
+    holdout_job = None
     receipt_path = source / "holdout-job.json"
     if receipt_path.exists():
         try:
             holdout_job_id = read(receipt_path)["id"]
             holdout_job_file = root / "jobs" / holdout_job_id / "job.json"
             if holdout_job_file.exists():
-                hj = read(holdout_job_file)
-                if hj["status"] == "complete":
-                    holdout_status = hj.get("result", {}).get("holdout") or "evaluated"
-                elif hj["status"] in ("queued", "running"):
-                    holdout_status = hj["status"]
+                holdout_job = read(holdout_job_file)
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    holdout_state, holdout_payload = holdout_outcome(holdout_job, saved.get("holdout"))
     return {"strategy": run["strategy"], "dataset": run["dataset"], "source": source_job["id"],
-            "profile": profile, "windows": reports, "holdout": holdout_status,
+            "profile": profile, "windows": reports,
+            "holdout": holdout_payload if holdout_payload is not None else holdout_state,
+            "holdout_status": holdout_state,
             "folds": [{k: v for k, v in fold.items() if k != "selection"}
                       for fold in saved.get("folds", [])]}
 

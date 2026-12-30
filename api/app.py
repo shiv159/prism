@@ -13,14 +13,13 @@ from uuid import uuid4, UUID
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
-import yaml
 
 from prism.backtest.selection import validate_selector_target
 
 from research.data import bounds, create_snapshot, publish, snapshot
-from research.experiments import experiment
+from research.experiments import experiment, holdout_outcome
 from research.optimize import DEFAULT_WEIGHTS, validate_weights
-from research.service import catalog, cli, export_with_replay, read, run_backtest, trade_rows
+from research.service import catalog, cli, export_run, read, run_backtest, trade_rows
 from research.validation import DEFAULT_PROFILE, DEFAULT_SIMULATION
 
 
@@ -346,6 +345,8 @@ def validate_research(identity: UUID, _: dict):
     source = job(identity)
     if source["status"] != "complete" or source["operation"] not in ("experiment", "backtest"):
         raise ValueError("Choose a completed backtest or experiment")
+    if "strategies" in (source.get("result", {}).get("comparison") or {}):
+        raise ValueError("Archived reports are read-only. Run a Python strategy to validate it.")
     profile = validation_profile()
     def work(report_id, progress):
         folder = ROOT / "runs" / report_id
@@ -370,9 +371,10 @@ def validate_research(identity: UUID, _: dict):
 def holdout_status(identity: UUID):
     receipt_path = ROOT / "runs" / identity.hex / "holdout-job.json"
     if not receipt_path.exists():
-        return {"status": "none", "job": None}
+        return {"status": "none", "verified": False, "job": None}
     saved_job = job(UUID(read(receipt_path)["id"]))
-    return {"status": saved_job["status"], "job": saved_job}
+    state, _ = holdout_outcome(saved_job)
+    return {"status": state, "verified": state == "evaluated", "job": saved_job}
 
 
 @app.get(PREFIX + "/validation/{identity}/report")
@@ -401,14 +403,17 @@ def open_holdout(identity: UUID, _: dict):
         folder = ROOT / "runs" / holdout_id
         result = run_backtest(ROOT, folder, frozen, capital=50000,
                               frozen=ROOT / "runs" / identity.hex / "final-training" / ranked[0]["id"])
-        return {"run": holdout_id, "source": identity.hex, "strategy": spec["strategy"],
+        holdout = metrics(folder, result, None, frozen, 50000)
+        return {"status": "complete" if holdout["verified"] else "incomplete",
+                "run": holdout_id, "source": identity.hex, "strategy": spec["strategy"],
                 "evaluated_at": datetime.now(timezone.utc).isoformat(),
-                "holdout": metrics(folder, result, None, frozen, 50000)}
+                "holdout": holdout}
     receipt_path = ROOT / "runs" / identity.hex / "holdout-job.json"
     with holdout_lock:
         if receipt_path.exists():
             previous = job(UUID(read(receipt_path)["id"]))
-            if previous["status"] in ("complete", "queued", "running"):
+            prev_state, _ = holdout_outcome(previous)
+            if prev_state in ("evaluated", "queued", "running"):
                 return previous
         queued = enqueue("holdout", frozen | {"source": identity.hex}, work)
         publish(receipt_path, {"id": queued["id"]})
@@ -502,12 +507,12 @@ def _comparison_settings(folder: Path, record: dict) -> tuple[float, int]:
     from math import isfinite
 
     capital = slippage = None
-    is_yaml = "strategies" in record["comparison"]
-    primary = folder / "output" / ("manifest.json" if is_yaml else "prepared.json")
+    archived_format = "strategies" in record["comparison"]
+    primary = folder / "output" / ("manifest.json" if archived_format else "prepared.json")
     sources = []
     if primary.is_file():
         sources.append(read(primary))
-    if is_yaml:
+    if archived_format:
         strat = record["request"]["strategy"]
         strat_map = record["comparison"].get("strategies") or {}
         meta = (strat_map.get(strat) or next(iter(strat_map.values()), {})).get("metadata") or {}
@@ -539,21 +544,13 @@ def _run_parameters(folder: Path, record: dict) -> dict[str, float | int]:
     from research.parameters import declaration
 
     params: dict[str, float | int] = {}
-    yaml_path = folder / "strategy.yaml"
-    if yaml_path.is_file():
-        config = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
-        strat_id = record["request"]["strategy"]
-        definition = next((item for item in config.get("strategies", []) if item.get("id") == strat_id), None)
-        if definition and isinstance(definition.get("parameters"), dict):
-            params = {k: v for k, v in definition["parameters"].items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-    if not params:
-        scripts = list((folder / "plugins").glob("*.py"))
-        if len(scripts) == 1:
-            try:
-                declared = declaration(scripts[0].read_text(encoding="utf-8"))[1]
-                params = {k: v for k, v in declared.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-            except (OSError, ValueError):
-                pass
+    scripts = list((folder / "plugins").glob("*.py"))
+    if len(scripts) == 1:
+        try:
+            declared = declaration(scripts[0].read_text(encoding="utf-8"))[1]
+            params = {k: v for k, v in declared.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        except (OSError, ValueError):
+            pass
     overrides = record["request"].get("parameters") or {}
     for k, v in overrides.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -577,7 +574,7 @@ def compare(body: list[UUID]):
         raise ValueError("Runs must use the same session cutoff policy")
     kinds = {"strategies" in r["comparison"] for r in records}
     if len(kinds) > 1:
-        raise ValueError("Compare YAML runs separately from Python plugin runs")
+        raise ValueError("Compare archived runs separately from Python runs")
     settings = [_comparison_settings(ROOT / "runs" / identity.hex, row) for identity, row in zip(body, records, strict=True)]
     capitals = [cap for cap, _ in settings]
     if len(set(capitals)) > 1:
@@ -606,11 +603,13 @@ def export(body: Export):
         raise HTTPException(422, "This strategy or session policy is research only")
     if record["status"] != "complete":
         raise HTTPException(422, "Run has incomplete evidence")
+    if len(list((source / "plugins").glob("*.py"))) != 1:
+        raise HTTPException(422, "Frozen Python strategy is unavailable")
+
     def work(identity, progress):
         progress("Verifying the tested strategy")
-        receipt = export_with_replay(ROOT, source, ROOT / "releases" / identity,
-                                     ROOT / "runs" / identity / "verified-replay", progress)
-        return {"export": identity, "script": receipt["script"], "permissions": {
+        receipt = export_run(ROOT, source, ROOT / "releases" / identity)
+        return {"kind": "python", "export": identity, "script": receipt["script"], "permissions": {
             "orders_enabled": receipt.get("orders_enabled"), "live_enabled": receipt.get("live_enabled")}}
     return enqueue("export", {"run": body.run.hex}, work)
 
@@ -629,7 +628,7 @@ def script(identity: UUID):
     path = folder / name
     if receipt.get("orders_enabled") is not False or receipt.get("live_enabled") is not False:
         raise ValueError("Research download requires an order-disabled Analyzer release")
-    if receipt.get("script") and receipt["script"] != name:
+    if receipt.get("script") != name:
         raise ValueError("Exported script name mismatch")
     if digest(path) != receipt["sha256"]:
         raise ValueError("Exported script has changed")

@@ -95,32 +95,6 @@ def publish(folder, files):
 def backtest(args, source, meta):
     from prism.plugin_replay import replay
 
-    if (
-        not args.prepared
-        or not args.out
-        or args.exit_mode != "premium"
-        or any(
-            v is not None
-            for v in (
-                args.strategies,
-                args.db,
-                args.start,
-                args.end,
-                args.expiry_registry,
-                args.capital,
-                args.slippage_ticks,
-                args.spot_csv,
-                args.options_csv,
-                args.expiry,
-                args.expected_sessions,
-            )
-        )
-        or args.config != "config/strategies.yaml"
-        or args.min_trades != 30
-    ):
-        raise ValueError(
-            "Plugin replay requires --prepared and --out. Use plugin RMS and prepared execution settings."
-        )
     if Path(args.out).exists():
         raise FileExistsError(args.out)
     prepared = Path(args.prepared)

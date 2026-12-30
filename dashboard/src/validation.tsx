@@ -50,9 +50,56 @@ type WindowReport = {
   trade_shuffle?: TradeShuffle,
   monte_carlo?: { drawdown_95: number | null, bands: [number, number, number, number][], reason?: string }
 }
+type HoldoutState = 'evaluated' | 'queued' | 'running' | 'incomplete' | 'failed' | 'cancelled' | 'interrupted' | 'sealed' | 'unavailable'
 type Report = {
   strategy: string, dataset: string, source: string, profile: Profile, windows: WindowReport[],
-  folds: { test_start: string, test_end: string, status: string, test?: { net_pnl: number } }[], holdout?: unknown
+  folds: { test_start: string, test_end: string, status: string, test?: { net_pnl: number } }[],
+  holdout?: unknown, holdout_status?: HoldoutState
+}
+
+const isVerifiedHoldout = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && (value as { verified?: unknown }).verified === true
+
+function holdoutFromJob(job?: Job | null): { status: HoldoutState, payload: unknown } | null {
+  if (!job) return null
+  if (job.status === 'queued' || job.status === 'running') return { status: job.status, payload: null }
+  if (job.status === 'complete') {
+    const payload = job.result?.holdout
+    return isVerifiedHoldout(payload)
+      ? { status: 'evaluated', payload }
+      : { status: 'incomplete', payload: typeof payload === 'object' && payload !== null ? payload : null }
+  }
+  if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'interrupted') {
+    return { status: job.status, payload: null }
+  }
+  return null
+}
+
+function resolveHoldoutState(report: Report | undefined, holdoutJob?: Job | null): { status: HoldoutState, payload: unknown } {
+  const fromJob = holdoutFromJob(holdoutJob)
+  if (fromJob) return fromJob
+  const saved = report?.holdout
+  const payload = typeof saved === 'object' && saved !== null ? saved : null
+  if (report?.holdout_status) return { status: report.holdout_status, payload }
+  if (isVerifiedHoldout(saved)) return { status: 'evaluated', payload: saved }
+  if (payload) return { status: 'incomplete', payload }
+  if (saved === 'sealed') return { status: 'sealed', payload: null }
+  if (saved === 'queued' || saved === 'running' || saved === 'incomplete' || saved === 'failed' || saved === 'cancelled' || saved === 'interrupted') {
+    return { status: saved, payload: null }
+  }
+  return { status: 'unavailable', payload: null }
+}
+
+const holdoutBadge: Record<HoldoutState, { label: string, tone: 'ok' | 'warn' | 'bad' | '' }> = {
+  evaluated: { label: 'Evaluated', tone: 'ok' },
+  sealed: { label: 'Sealed', tone: 'warn' },
+  incomplete: { label: 'Incomplete', tone: 'warn' },
+  failed: { label: 'Failed', tone: 'bad' },
+  cancelled: { label: 'Cancelled', tone: 'warn' },
+  interrupted: { label: 'Interrupted', tone: 'warn' },
+  queued: { label: 'Queued', tone: '' },
+  running: { label: 'Running', tone: '' },
+  unavailable: { label: 'Unavailable', tone: '' },
 }
 
 const rupee = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 })
@@ -385,7 +432,7 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
   const [loadingReport, setLoadingReport] = useState(false)
   const [loadedOther, setLoadedOther] = useState<{ id: string, data: Report }>()
   const [loadingOther, setLoadingOther] = useState(false)
-  const [remoteHoldout, setRemoteHoldout] = useState<{ source: string, status: string, job: Job | null }>()
+  const [remoteHoldout, setRemoteHoldout] = useState<{ source: string, status: string, verified?: boolean, job: Job | null }>()
   const [pending, setPending] = useState<{ source: string, id: string }>()
   const [error, setError] = useState('')
   const [holdoutConfirm, setHoldoutConfirm] = useState('')
@@ -395,8 +442,10 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
   activeSourceRef.current = selected?.id ?? ''
   const reportId = jobs.find(j => j.operation === 'validation' && j.status === 'complete' && j.result?.source === selected?.id)?.id
   const otherId = jobs.find(j => j.operation === 'validation' && j.status === 'complete' && j.result?.source === compare)?.id
-  const listedHoldout = jobs.find(j => j.operation === 'holdout' && j.status === 'complete' && j.result?.source === selected?.id)
-  const holdoutJob = listedHoldout ?? (remoteHoldout && selected && remoteHoldout.source === selected.id && remoteHoldout.status === 'complete' ? remoteHoldout.job : null)
+  const listedHoldout = jobs.find(j => j.operation === 'holdout' && (j.request?.source === selected?.id || j.result?.source === selected?.id))
+  const holdoutJob = remoteHoldout && selected && remoteHoldout.source === selected.id && remoteHoldout.job
+    ? remoteHoldout.job
+    : (listedHoldout ?? null)
   const requested = pending?.source === selected?.id ? pending : undefined
   const matching = jobs.find(j => ['queued', 'running'].includes(j.status) && selected && (
     (j.operation === 'validation' && j.request?.run === selected.id) ||
@@ -425,13 +474,13 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
   }, [otherId])
 
   useEffect(() => {
-    if (!selected || selected.operation !== 'experiment' || listedHoldout) return
+    if (!selected || selected.operation !== 'experiment') return
     const controller = new AbortController()
-    api<{ status: string, job: Job | null }>('/validation/' + encodeURIComponent(selected.id) + '/holdout', undefined, controller.signal)
+    api<{ status: string, verified?: boolean, job: Job | null }>('/validation/' + encodeURIComponent(selected.id) + '/holdout', undefined, controller.signal)
       .then(res => { if (!controller.signal.aborted) setRemoteHoldout({ source: selected.id, ...res }) })
       .catch(() => { })
     return () => controller.abort()
-  }, [selected?.id, selected?.operation, listedHoldout])
+  }, [selected?.id, selected?.operation, listedHoldout?.id, listedHoldout?.status])
 
   async function launch(action: 'report' | 'holdout') {
     if (!selected || busy) return
@@ -445,8 +494,14 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         setPending({ source: targetSource, id: created.id })
       } else {
         setPending(undefined)
-        if (action === 'holdout' && created.status === 'complete') {
-          setRemoteHoldout({ source: targetSource, status: 'complete', job: created })
+        if (action === 'holdout') {
+          const outcome = holdoutFromJob(created)
+          setRemoteHoldout({
+            source: targetSource,
+            status: outcome?.status ?? created.status,
+            verified: outcome?.status === 'evaluated',
+            job: created,
+          })
         }
       }
     } catch (e) {
@@ -497,6 +552,11 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
   const bestLabel = sessionCount < 5 && sessionCount > 0 ? `Best ${sessionCount} session${sessionCount === 1 ? '' : 's'}` : 'Five best sessions'
   const zeroBench = win?.benchmarks?.zero
   const showInitialHint = !!selected && !active && !loadingReport && !reportId
+  const holdoutOutcome = resolveHoldoutState(active, holdoutJob)
+  const holdoutMeta = holdoutBadge[holdoutOutcome.status]
+  const canLaunchHoldout = selected?.operation === 'experiment' && selected.result?.holdout === 'sealed'
+  const showHoldoutButton = holdoutOutcome.status === 'sealed'
+    || (['incomplete', 'failed', 'cancelled', 'interrupted'].includes(holdoutOutcome.status) && canLaunchHoldout)
 
   return <section className="panel validation">
     <div className="panel-head">
@@ -774,15 +834,17 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
           Profitable quarters · {profitableFolds} / {completeFolds.length} completed ({active.folds.length} scheduled)
           {forwardRatio !== null && active.profile.thresholds.forward && <> · <span className={`badge ${assessmentTone(assessment('forward', forwardRatio, active.profile))}`}>{assessment('forward', forwardRatio, active.profile)}</span></>}
         </p>}
-        <p>Final holdout · <span className={`badge ${holdoutJob || active.holdout && active.holdout !== 'sealed' ? 'ok' : active.holdout === 'sealed' ? 'warn' : ''}`}>
-          {holdoutJob ? 'Evaluated' : active.holdout === 'sealed' ? 'Sealed' : active.holdout ? 'Evaluated' : 'Unavailable'}
-        </span></p>
-        {holdoutJob && <pre>{JSON.stringify(holdoutJob.result?.holdout, null, 2)}</pre>}
-        {active.holdout === 'sealed' && !holdoutJob && (
+        <p>Final holdout · <span className={`badge ${holdoutMeta.tone}`}>{holdoutMeta.label}</span></p>
+        {holdoutOutcome.payload !== null && <pre>{JSON.stringify(holdoutOutcome.payload, null, 2)}</pre>}
+        {holdoutOutcome.status === 'incomplete' && <p className="callout warn">The final holdout replay did not complete with verified evidence. Review the gap or retry once data is ready.</p>}
+        {['failed', 'cancelled', 'interrupted'].includes(holdoutOutcome.status) && holdoutJob?.error && <p className="callout error">{holdoutJob.error}</p>}
+        {showHoldoutButton && (
           holdoutConfirm === selected?.id ? <div className="actions"><p style={{ margin: 0 }}>Opening this report uses the final year of data.</p>
             <button type="button" className="primary" disabled={busy} onClick={() => { setHoldoutConfirm(''); void launch('holdout') }}>Evaluate final year</button>
             <button type="button" onClick={() => setHoldoutConfirm('')}>Cancel</button></div> :
-            <button type="button" disabled={busy} onClick={() => setHoldoutConfirm(selected?.id ?? '')}>Open holdout</button>)}
+            <button type="button" disabled={busy} onClick={() => setHoldoutConfirm(selected?.id ?? '')}>
+              {holdoutOutcome.status === 'sealed' ? 'Open holdout' : 'Retry holdout'}
+            </button>)}
       </>}
       {tab === 'Statistical Evidence' && <>
         <div className="scroll"><table>

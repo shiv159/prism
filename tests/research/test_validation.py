@@ -63,38 +63,23 @@ def test_short_history_and_missing_trial_are_distinct_from_failure():
     assert "pbo" not in result
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_export_refresh_checks_saved_trade_economics(tmp_path, monkeypatch, changed):
+def test_export_rejects_changed_python_evidence(tmp_path, monkeypatch):
     from research import service
     from research.data import publish
 
-    old = tmp_path / "saved"
-    fresh = tmp_path / "fresh"
-    old.mkdir()
-    publish(old / "request.json", {"strategy": "ema"})
-    common = {"side": "CE", "expiry": "2026-03-10", "strike": 24000, "entry_ts": 100,
-              "exit_ts": 160, "qty": 65, "entry_price": 80, "exit_price": 90, "net_pnl": 600}
+    publish(tmp_path / "finished.json", {"status": "complete"})
+    publish(tmp_path / "request.json", {"strategy": "ema_cross"})
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "ema_cross.py").touch()
 
-    def export(root, folder, target):
-        if folder == old:
-            raise ValueError("Source drift detected for engine")
-        return {"script": "ema.py"}
+    def reject(root, args, log):
+        assert args[0] == "export"
+        log.write_text("Plugin, settings or runtime changed. Repeat the backtest.", encoding="utf-8")
+        return 1
 
-    def run(root, folder, spec, *, frozen):
-        assert frozen == old
-        return {"status": "complete"}
-
-    monkeypatch.setattr(service, "export_run", export)
-    monkeypatch.setattr(service, "run_backtest", run)
-    monkeypatch.setattr(service, "trade_rows", lambda folder: [
-        common | {"net_pnl": 599 if folder == fresh and changed else 600}
-    ])
-    args = (tmp_path, old, tmp_path / "release", fresh, lambda _: None)
-    if changed:
-        with pytest.raises(ValueError, match="differs from the saved trades"):
-            service.export_with_replay(*args)
-    else:
-        assert service.export_with_replay(*args)["script"] == "ema.py"
+    monkeypatch.setattr(service, "cli", reject)
+    with pytest.raises(ValueError, match="Repeat the backtest"):
+        service.export_run(tmp_path, tmp_path, tmp_path / "release")
 
 
 def test_shared_pbo_uses_total_block_splits_as_denominator():
@@ -155,34 +140,9 @@ def test_archived_trials_skips_corrupt_receipts_and_excluded_siblings(tmp_path):
     assert counts.get("unreadable", 0) == 1
 
 
-def test_research_entry_delay_blocks_export_and_changes_fingerprint(tmp_path):
+def test_research_entry_delay_blocks_export(tmp_path):
     from types import SimpleNamespace
     import json
-    from prism.core.context import strategy_fingerprint
-    from prism.single_file import build_single_file
-
-    defn = SimpleNamespace(
-        id="ema", version="1.0", kind="ema", underlying="NIFTY", exchange="NSE",
-        interval="1m", product="MIS", parameters={"fast": 9}, side_filter="BOTH",
-        strike_step=50, strike_offset=0, expiry_policy="WEEK", lots=1, lot_size=65,
-        entry_until="15:00", exit_at="15:05", square_off_cutoff="15:10",
-        max_daily_loss=5000, max_trades_per_day=3,
-    )
-    fp_base = strategy_fingerprint(defn, {"slippage_ticks": 2})
-    fp_zero = strategy_fingerprint(defn, {"slippage_ticks": 2, "research_entry_delay": 0})
-    fp_delayed = strategy_fingerprint(defn, {"slippage_ticks": 2, "research_entry_delay": 1})
-    assert fp_base == fp_zero
-    assert fp_base != fp_delayed
-
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    (run_dir / "manifest.json").write_text(json.dumps({
-        "schema_version": 3, "live_enabled": False,
-        "execution": {"research_entry_delay": 1},
-    }), encoding="utf-8")
-    with pytest.raises(ValueError, match="Delayed-entry simulations are research only"):
-        build_single_file(run_dir, "ema", tmp_path / "out.py", purpose="analyzer")
-
     from prism.plugins import artifact_digest, export as export_plugin, fingerprint
     plugin_src = "STRATEGY = {'id': 'ema', 'version': '1'}\nRMS = {}\nPERSISTENT_STATE = {}\ndef evaluate(c, d, s): return None\n"
     meta = {"id": "ema", "version": "1"}
@@ -327,16 +287,16 @@ def test_sensitivity_profile_classifies_plateau_spike_and_unprofitable():
     assert none_nb["classification"] == "Insufficient"
 
 
-def test_run_parameters_merges_yaml_defaults_and_request_overrides(tmp_path):
+def test_run_parameters_merges_python_defaults_and_request_overrides(tmp_path):
     from api.app import _run_parameters
 
     folder = tmp_path / "run"
     folder.mkdir()
-    (folder / "strategy.yaml").write_text(
-        "strategies:\n  - id: ema_nifty_1m\n    parameters:\n      fast: 5\n      slow: 15\n      flag: true\n",
-        encoding="utf-8",
+    (folder / "plugins").mkdir()
+    (folder / "plugins" / "ema.py").write_text(
+        "PARAMS = {'fast': 5, 'slow': 15}", encoding="utf-8",
     )
-    record = {"request": {"strategy": "ema_nifty_1m", "parameters": {"fast": 9}}}
+    record = {"request": {"strategy": "ema_tunable", "parameters": {"fast": 9, "flag": True}}}
     assert _run_parameters(folder, record) == {"fast": 9, "slow": 15}
 
 
@@ -367,8 +327,8 @@ def test_run_analytics_aggregates_sides_daily_time_and_drawdown():
     assert out["median_win"] == 1250.0 and out["median_loss"] == -500.0
     assert out["win_loss_ratio"] == 2.5
     assert out["max_win_streak"] == 1 and out["max_loss_streak"] == 2
-    assert out["day_win_rate"] == 50.0
-    assert out["winning_days"] == 1 and out["losing_days"] == 0 and out["flat_days"] == 1
+    assert out["day_win_rate"] == 33.33
+    assert out["winning_days"] == 1 and out["losing_days"] == 0 and out["flat_days"] == 2
     assert out["expected_sessions"] == ["2026-03-02", "2026-03-03", "2026-03-04"]
     assert len(out["daily"]) == 2
     assert out["daily"][0]["net_pnl"] == 0.0 and out["daily"][0]["trades"] == 3
@@ -397,3 +357,22 @@ def test_run_analytics_handles_empty_and_zero_loss_trades():
     assert wins_only["profit_factor"] is None
     assert wins_only["avg_loss"] is None
     assert wins_only["win_loss_ratio"] is None
+
+
+def test_holdout_outcome_distinguishes_verified_incomplete_and_terminal_states():
+    from research.experiments import holdout_outcome
+
+    assert holdout_outcome({"status": "queued"}, "sealed") == ("queued", None)
+    assert holdout_outcome({"status": "running"}, "sealed") == ("running", None)
+    ok_payload = {"verified": True, "net_pnl": 100.0, "trades": 4}
+    assert holdout_outcome({"status": "complete", "result": {"holdout": ok_payload}}, "sealed") == ("evaluated", ok_payload)
+    bad_payload = {"verified": False, "net_pnl": 0.0, "trades": 0}
+    assert holdout_outcome({"status": "complete", "result": {"holdout": bad_payload}}, "sealed") == ("incomplete", bad_payload)
+    assert holdout_outcome({"status": "complete", "result": {}}, "sealed") == ("incomplete", None)
+    assert holdout_outcome({"status": "failed"}, "sealed") == ("failed", None)
+    assert holdout_outcome({"status": "cancelled"}, "sealed") == ("cancelled", None)
+    assert holdout_outcome({"status": "interrupted"}, "sealed") == ("interrupted", None)
+    assert holdout_outcome(None, ok_payload) == ("evaluated", ok_payload)
+    assert holdout_outcome(None, bad_payload) == ("incomplete", bad_payload)
+    assert holdout_outcome(None, "sealed") == ("sealed", None)
+    assert holdout_outcome(None, None) == ("unavailable", None)

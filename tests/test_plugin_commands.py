@@ -11,18 +11,17 @@ from prism.app import main
 from prism.plugins import discover, settings
 
 
-def test_ema_plugin_matches_builtin_for_each_completed_candle():
-    from prism.core.ema import evaluate_ema_crossover
+@pytest.mark.parametrize("name", ["ema_cross", "ema_tunable"])
+def test_ema_plugins_on_completed_candles(name):
     from prism.plugin_runtime import Runtime
 
-    source = (Path(__file__).parents[1] / "strategies/ema_cross.py").read_text()
+    source = (Path(__file__).parents[1] / f"strategies/{name}.py").read_text()
     plugin = Runtime(source, None)
     prices = [25000.0] * 16 + [25015.0, 24980.0, 25030.0, 24900.0]
     frame = pd.DataFrame(
         {"ts": [1772423100 + i * 60 for i in range(len(prices))], "close": prices}
     )
-    expected = {s.ts: s.side for s in evaluate_ema_crossover(frame)}
-    assert set(expected.values()) == {"CE", "PE"}
+    expected = dict(zip(frame.ts.iloc[16:], ["CE", "PE", "CE", "PE"], strict=True))
     for i, ts in enumerate(frame.ts):
         assert plugin.step(ts, frame.iloc[: i + 1]) == expected.get(ts)
 

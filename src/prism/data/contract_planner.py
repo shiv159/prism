@@ -1,14 +1,12 @@
 """Offline Phase 1 contract planning, expiry verification, coverage, and reconstruction.
 
 No network calls, broker clients, credentials, or DuckDB writes.
-Reuses existing pure Spot rules (`orb.py`, `ema.py`, `strike.py`) and
-`rebuild_options.py` while keeping unverified rolling rows and synthetic bars
-out of backtests.
+Keeps unverified rolling rows and synthetic bars out of backtests.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -18,8 +16,8 @@ from typing import Any
 
 import pandas as pd
 
-from prism.core.decisions import evaluate_exit_trigger, ts_to_ist_time as _ts_to_ist_time, validate_cutoffs
-from prism.core.registry import StrategyDefinition, evaluate_definition
+from prism.core.decisions import SpotSignal, ts_to_ist_time as _ts_to_ist_time, validate_cutoffs
+from prism.core.execution import load_execution_config
 from prism.core.strike import resolve_option_strike
 from prism.data.rebuild_options import quarantine_spikes, rebuild_contract
 
@@ -29,7 +27,6 @@ VALID_VERIFICATION_STATUSES = frozenset({"VERIFIED", "AMBIGUOUS", "UNVERIFIED"})
 DISALLOWED_EVIDENCE = frozenset(
     {"", "assumed", "inferred", "unverified", "sdk_only", "candidate", "unknown", "todo", "none"}
 )
-DEFAULT_STRATEGIES: tuple[tuple[str, str], ...] = (("ORB", "orb"), ("EMA", "ema"))
 _REBUILD_COLS = [
     "ts",
     "underlying",
@@ -314,52 +311,10 @@ def _validate_spot_frame(spot_1m: pd.DataFrame) -> pd.DataFrame:
     return work
 
 
-def _evaluate_strategy(
-    kind: str,
-    session_spot: pd.DataFrame,
-    *,
-    step: int,
-    exit_at: str,
-    square_off_cutoff: str,
-    entry_until: str | None = None,
-    params: Mapping[str, Any] | None = None,
-) -> list:
-    kw = dict(params or {})
-    side_filter = str(kw.pop("side_filter", "BOTH")).upper()
-    strike_offset = int(kw.pop("strike_offset", 0))
-    kw.pop("step", None)
-    kw.pop("exit_at", None)
-    kw.pop("square_off_cutoff", None)
-    kw.pop("entry_until", None)
-    if entry_until is not None:
-        eff_entry = entry_until
-    else:
-        t_ex = datetime.strptime(exit_at, "%H:%M")
-        t_max = datetime.strptime("15:00", "%H:%M")
-        if t_ex <= t_max:
-            eff_entry = (t_ex - timedelta(minutes=1)).strftime("%H:%M")
-        else:
-            eff_entry = "15:00"
-    defn = StrategyDefinition(
-        id=f"planner_{kind}",
-        version="1.0",
-        kind=str(kind).strip().lower(),
-        underlying="NIFTY",
-        parameters=kw,
-        side_filter=side_filter,  # type: ignore[arg-type]
-        strike_step=int(step),
-        strike_offset=strike_offset,
-        entry_until=eff_entry,
-        exit_at=exit_at,
-        square_off_cutoff=square_off_cutoff,
-    )
-    return evaluate_definition(defn, session_spot)
-
-
 def generate_candidate_signals(
     spot_1m: pd.DataFrame,
     *,
-    strategies: Iterable[tuple[str, str] | tuple[str, str, Mapping[str, Any]]] = DEFAULT_STRATEGIES,
+    strategies: Mapping[str, Callable[[pd.DataFrame], Iterable[SpotSignal]]],
     step: int = 50,
     offset_pad: int = 1,
     max_offset: int = 10,
@@ -370,11 +325,12 @@ def generate_candidate_signals(
     expiry_flag: str = "WEEK",
     expiry_code: int = 1,
     expiry_registry: Mapping[RegistryKey, ExpiryVerification] | None = None,
-    evaluated_signals: list | None = None,
     session_grid: range | None = None,
 ) -> pd.DataFrame:
-    """Evaluate Spot strategies causally and record fixed-strike holding offset ranges."""
-    t_exit, t_cutoff = validate_cutoffs(exit_at, square_off_cutoff, session_grid=session_grid)
+    """Evaluate Python signal functions per session and record fixed-strike holding offset ranges."""
+    t_exit, _ = validate_cutoffs(
+        exit_at, square_off_cutoff, entry_until=entry_until, session_grid=session_grid
+    )
     t_entry_until = (
         datetime.strptime(entry_until, "%H:%M").time() if entry_until is not None else None
     )
@@ -438,22 +394,8 @@ def generate_candidate_signals(
             ver_expiry = None
             ver_status = "UNVERIFIED"
 
-        for spec in strategies:
-            if len(spec) == 2:
-                strat_name, kind = spec
-                params = None
-            else:
-                strat_name, kind, params = spec
-            signals = evaluated_signals if evaluated_signals is not None else _evaluate_strategy(
-                kind,
-                session_spot,
-                step=step,
-                exit_at=exit_at,
-                square_off_cutoff=square_off_cutoff,
-                entry_until=entry_until,
-                params=params,
-            )
-            for sig in signals:
+        for strat_name, evaluate in strategies.items():
+            for sig in evaluate(session_spot):
                 entry_ts = int(sig.ts) + 60
                 if t_entry_until is not None and _ts_to_ist_time(entry_ts) >= t_entry_until:
                     continue
@@ -1636,7 +1578,6 @@ def prepare_dataset(
     out_dir: Path | str,
     expiry_registry_path: Path | str | None = None,
     contract_terms_path: Path | str | None = None,
-    plugin_evidence: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Read-only `data prepare`: emit manifest, coverage, and missing-window diagnostics.
 
@@ -1646,7 +1587,6 @@ def prepare_dataset(
     """
     import json
     import duckdb
-    from prism.core.registry import load_strategy_registry, strategy_fingerprint
 
     out = Path(out_dir)
     if out.exists():
@@ -1661,14 +1601,11 @@ def prepare_dataset(
     if not db_path.is_file():
         raise FileNotFoundError(f"Market database not found: {db_path}")
 
-    cfg = load_strategy_registry(config_path)
+    cfg = load_execution_config(config_path)
     reg = load_expiry_registry(expiry_registry_path) if expiry_registry_path else {}
     terms = load_contract_terms(contract_terms_path) if contract_terms_path else None
 
-    from dataclasses import replace
-    from prism.core.context import build_session_context
-    from prism.core.registry import resolve_rule
-    from prism.core.research_calendar import session_overrides, special_policy
+    from prism.core.research_calendar import special_policy
 
     excluded_sessions = []
     sessions = expected_sessions(start_dt, end_dt, excluded=excluded_sessions)
@@ -1676,28 +1613,16 @@ def prepare_dataset(
         raise ValueError('No trading sessions in requested range')
     contracts = session_contracts(reg, terms, sessions)
     issues = {}
-    spot_rows = raw_rows = terms_missing_rows = cached = missing = 0
+    spot_rows = raw_rows = terms_missing_rows = 0
     raw_gap_series = raw_gap_checked = raw_gap_minutes = 0
     raw_gap_examples: list[dict[str, Any]] = []
     seen = set()
-    cov_summary = {"by_strategy": {}}
-    bands = {}
-    spot_frames = []
     out.mkdir(parents=True, exist_ok=False)
-    definitions = () if plugin_evidence else cfg.strategies
-    prior_count = max((resolve_rule(d).requirements.prior_trading_sessions for d in definitions), default=0)
-    warm_start = start_dt
-    for _ in range(prior_count):
-        before = expected_sessions(warm_start - timedelta(days=30), warm_start - timedelta(days=1))
-        if not before:
-            raise ValueError("Missing prior trading calendar")
-        warm_start = date.fromisoformat(max(before))
-    all_days = expected_sessions(warm_start, end_dt)
     with duckdb.connect(str(db_path), read_only=True) as con:
         tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
         has_spot = "index_1m" in tables
         has_options = "opt_rolling_1m" in tables
-        for day, grid in all_days.items():
+        for day, grid in sessions.items():
             spot = (
                 con.execute(
                     "SELECT ts, open, high, low, close, volume FROM index_1m "
@@ -1716,14 +1641,10 @@ def prepare_dataset(
                         and prices.low.eq(prices.min(axis=1)).all()
                         and prices.high.eq(prices.max(axis=1)).all()):
                     issues.setdefault(day, []).append("invalid_spot_prices")
-            spot_frames.append(spot)
-            spot_frames = spot_frames[-(prior_count + 1):]
-            if day not in sessions:
-                continue
             if not spot.empty:
                 seen.add(day)
             spot_rows += len(spot)
-            expiry, step, flag = contracts.get(day, (None, None, "WEEK"))
+            expiry, _, flag = contracts.get(day, (None, None, "WEEK"))
             if not expiry:
                 issues.setdefault(day, []).append("missing_verified_near_expiry_or_terms")
             raw = pd.DataFrame()
@@ -1737,31 +1658,6 @@ def prepare_dataset(
                     raw["opt_type"] = raw["opt_type"].str.upper().replace({"CALL": "CE", "PUT": "PE"})
             raw_rows += len(raw)
             valid_option_rows_day = 0
-            parts = []
-            for d in definitions:
-                overrides = session_overrides(day)
-                session_grid = grid if overrides else None
-                effective = replace(d, strike_step=step or d.strike_step, **overrides)
-                rule = resolve_rule(effective, session_grid=session_grid)
-                signals = []
-                if not spot.empty:
-                    ctx = build_session_context(
-                        pd.concat(spot_frames, ignore_index=True), day, as_of_ts=grid.stop,
-                        prior_trading_sessions=rule.requirements.prior_trading_sessions,
-                        strike_step=effective.strike_step,
-                    )
-                    result = rule.evaluate_context(ctx)
-                    if not result.ready:
-                        issues.setdefault(day, []).append(f"{d.id}:{result.reason}")
-                    signals = result.signal_list
-                parts.append(generate_candidate_signals(
-                    spot, strategies=[(d.id, d.kind)], step=effective.strike_step,
-                    exit_at=effective.exit_at, square_off_cutoff=effective.square_off_cutoff,
-                    entry_until=effective.entry_until, expiry_registry=reg, expiry_flag=flag,
-                    evaluated_signals=signals, session_grid=session_grid,
-                ))
-            candidates = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
-            cache = {}
             if not raw.empty:
                 for (rel, side), group in raw.groupby(["rel_strike", "opt_type"], sort=True):
                     raw_gap_checked += 1
@@ -1769,9 +1665,7 @@ def prepare_dataset(
                     valid_option_rows_day += int(valid_mask.sum())
                     valid_ts = set(group.loc[valid_mask, "ts"].astype(int).tolist())
                     missing_ts = [t for t in grid if t not in valid_ts]
-                    if not missing_ts and group["ts"].tolist() == list(grid):
-                        cache[(day, "NIFTY", flag, 1, int(rel), side)] = "cached"
-                    elif missing_ts:
+                    if missing_ts:
                         raw_gap_series += 1
                         raw_gap_minutes += len(missing_ts)
                         if len(raw_gap_examples) < 12:
@@ -1788,36 +1682,13 @@ def prepare_dataset(
                     view, _ = build_verified_option_view(raw, spot, expiry_registry=reg,
                                                          contract_terms=terms, strict=False)
                     terms_missing_rows += int(view.lot_size.isna().sum())
-            if plugin_evidence and valid_option_rows_day == 0:
+            if valid_option_rows_day == 0:
                 issues.setdefault(day, []).append("missing_options")
-            detail, summary = build_coverage_report(candidates, raw, spot, expiry_registry=reg)
-            for key, value in summary.items():
-                if isinstance(value, int):
-                    cov_summary[key] = cov_summary.get(key, 0) + value
-            for name, counts in summary["by_strategy"].items():
-                accum = cov_summary["by_strategy"].setdefault(name, {})
-                for key, value in counts.items():
-                    accum[key] = accum.get(key, 0) + value
-            for band in summary["strike_band_coverage"]:
-                item = bands.setdefault(band["offset"], dict(band, candidates_covered=0))
-                item["candidates_covered"] += band["candidates_covered"]
-            slots = build_signal_manifest(candidates, cache_status=cache)
-            needed = slots.loc[slots["cache_state"] != "cached"] if len(slots) else slots
-            cached += len(slots) - len(needed)
-            missing += len(needed)
-            for name, frame in (("candidates", candidates), ("coverage-detail", detail),
-                                ("missing-requests", needed)):
-                path = out / f"{name}.csv"
-                frame.to_csv(path, mode="a", header=not path.exists(), index=False)
 
-    for item in bands.values():
-        item["pct"] = round(100 * item["candidates_covered"] / max(1, cov_summary["total_candidates"]), 1)
-    cov_summary["strike_band_coverage"] = list(bands.values())
-    if plugin_evidence and not raw_rows:
+    if not raw_rows:
         issues.setdefault("options", []).append("missing_options")
     terms_verified = bool(sessions and len(contracts) == len(sessions) and not terms_missing_rows)
-    evidence_complete = bool(terms_verified and not issues and
-                             cov_summary["ready_for_backtest"] == cov_summary["total_candidates"])
+    evidence_complete = terms_verified and not issues
     if not expiry_registry_path:
         status = "DIAGNOSTIC_NO_EXPIRY_REGISTRY"
     elif not contract_terms_path:
@@ -1828,7 +1699,6 @@ def prepare_dataset(
         status = "VERIFIED_READY"
 
     cov_payload = {
-        **cov_summary,
         "status": status,
         "spot_rows": spot_rows,
         "session_issues": issues,
@@ -1842,9 +1712,6 @@ def prepare_dataset(
             "total_missing_minutes": raw_gap_minutes,
             "examples": raw_gap_examples,
         },
-        "missing_slots": missing,
-        "cached_slots": cached,
-        "estimated_1day_requests": missing,
         "has_expiry_registry": bool(expiry_registry_path),
         "has_contract_terms": bool(contract_terms_path),
         "contract_terms_rows": len(terms) if terms is not None else 0,
@@ -1858,14 +1725,14 @@ def prepare_dataset(
     src_meta = source_revision_and_hashes()
     manifest = {
         "schema_version": 1,
-        **({"plugin_evidence": True} if plugin_evidence else {}),
+        "plugin_evidence": True,
         "status": status,
         "read_only": True,
         "network_calls": 0,
         "database_path": str(db_path),
         "database_sha256": _sha256_file(db_path),
         "start_date": start_dt.isoformat(),
-        "warm_start": warm_start.isoformat(),
+        "warm_start": start_dt.isoformat(),
         **({"special_sessions": active_special} if (active_special := {d: v for d, v in special_policy().items() if d in sessions}) else {}),
         **({"excluded_sessions": excluded_sessions} if excluded_sessions else {}),
         "expected_sessions": list(sessions),
@@ -1880,15 +1747,6 @@ def prepare_dataset(
         "src_dirty": src_meta["src_dirty"],
         "code_fingerprint": src_meta["code_fingerprint"],
         "source_files": src_meta["source_files"],
-        "strategies": [
-            {
-                "id": d.id,
-                "version": d.version,
-                "kind": d.kind,
-                "fingerprint": strategy_fingerprint(d, cfg.execution),
-            }
-            for d in cfg.strategies
-        ],
         "capital": cfg.capital,
         "execution": cfg.execution,
         "coverage_status": status,

@@ -1,15 +1,5 @@
-"""PRISM Option 2 pure Spot core package."""
+"""Shared execution, decision and strike utilities."""
 
-from .context import (
-    DataRequirements,
-    EvaluationResult,
-    StrategyContext,
-    build_derived_5m_bars,
-    build_session_context,
-    canonical_strategy_config,
-    compute_decision_id,
-    strategy_fingerprint,
-)
 from .decisions import (
     IST,
     MAX_ENTRY_UNTIL,
@@ -25,59 +15,24 @@ from .decisions import (
     ts_to_ist_time,
     validate_cutoffs,
 )
-from .orb import evaluate_orb
-from .registry import (
-    BoundStrategy,
-    CustomPythonStrategy,
-    RegistryConfig,
-    ResolvedRule,
-    StrategyDefinition,
-    build_strategy_instance,
-    evaluate_context,
-    evaluate_definition,
-    load_strategy_registry,
-    registered_rule_kinds,
-    resolve_rule,
-    verify_causal_context_rule,
-    verify_causal_rule,
-)
+from .execution import ExecutionConfig, load_execution_config
 from .strike import resolve_option_strike
 
 __all__ = [
-    "BoundStrategy",
-    "CustomPythonStrategy",
-    "DataRequirements",
     "DecisionRecord",
-    "EvaluationResult",
+    "ExecutionConfig",
     "ExitTrigger",
     "IST",
     "LockedContract",
     "MAX_ENTRY_UNTIL",
     "MAX_EXIT_AT",
     "MAX_SQUARE_OFF_CUTOFF",
-    "RegistryConfig",
-    "ResolvedRule",
     "SpotSignal",
-    "StrategyContext",
-    "StrategyDefinition",
-    "build_derived_5m_bars",
-    "build_session_context",
-    "build_strategy_instance",
-    "canonical_strategy_config",
-    "compute_decision_id",
-    "evaluate_context",
-    "evaluate_definition",
     "evaluate_exit_trigger",
-    "evaluate_orb",
     "is_entry_window_open",
-    "load_strategy_registry",
-    "registered_rule_kinds",
+    "load_execution_config",
     "resolve_option_strike",
-    "resolve_rule",
-    "strategy_fingerprint",
     "ts_to_ist_date",
     "ts_to_ist_time",
     "validate_cutoffs",
-    "verify_causal_context_rule",
-    "verify_causal_rule",
 ]

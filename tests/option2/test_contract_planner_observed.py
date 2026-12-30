@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
 
+from prism.core.decisions import SpotSignal
+from prism.core.execution import load_execution_config
 from prism.data import contract_planner as cp
 from prism.data.rebuild_options import rebuild_contract
 
@@ -162,7 +165,9 @@ def test_missing_locked_strike_is_incomplete(tmp_path) -> None:
     )
     cands = cp.generate_candidate_signals(
         spot,
-        strategies=[("ORB", "orb")],
+        strategies={"test": lambda session: [
+            SpotSignal(int(session.ts.iloc[15]), 1, "CE", 25000, 25020, 24998, 25064, "test")
+        ]},
         exit_at="09:34",
         square_off_cutoff="09:35",
         entry_until="09:33",
@@ -193,7 +198,7 @@ def test_missing_locked_strike_is_incomplete(tmp_path) -> None:
             "--end",
             "2026-03-09",
             "--config",
-            str(cp.Path(__file__).resolve().parents[2] / "config" / "strategies.yaml"),
+            str(cp.Path(__file__).resolve().parents[2] / "config" / "execution.yaml"),
             "--out",
             str(out_dir),
         ]
@@ -201,7 +206,10 @@ def test_missing_locked_strike_is_incomplete(tmp_path) -> None:
     assert rc == 1
     assert (out_dir / "manifest.json").is_file()
     assert (out_dir / "coverage.json").is_file()
-    assert (out_dir / "missing-requests.csv").is_file()
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["plugin_evidence"] is True
+    assert "strategies" not in manifest
+    assert manifest["status"] == "DIAGNOSTIC_NO_EXPIRY_REGISTRY"
     # Refuses overwriting existing dir with exit code 2.
     rc2 = main(
         [
@@ -214,7 +222,7 @@ def test_missing_locked_strike_is_incomplete(tmp_path) -> None:
             "--end",
             "2026-03-09",
             "--config",
-            str(cp.Path(__file__).resolve().parents[2] / "config" / "strategies.yaml"),
+            str(cp.Path(__file__).resolve().parents[2] / "config" / "execution.yaml"),
             "--out",
             str(out_dir),
         ]
@@ -316,3 +324,34 @@ def test_filter_observed_options_normalizes_opt_type_before_conflict_check() -> 
             expiry_registry=reg,
             strict=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [
+        ("strategies: []", "strategies"),
+        ("execution: {brokerage_per_order: true}", "brokerage_per_order"),
+        ("execution: {slippage_ticks: -1}", "slippage_ticks"),
+        ("execution: {brokerage_per_order: -1}", "brokerage_per_order"),
+        ("execution: {entry_until: '15:04'}", "entry_until"),
+        ("routes: {shadow: {orders_allowed: true}}", "orders_allowed"),
+        ("routes: {analyzer: {live_enabled: true}}", "live_enabled"),
+        ("routes: {analyzer: {mode_expected: live}}", "mode_expected"),
+    ],
+)
+def test_execution_config_rejects_strategy_definitions_and_invalid_settings(tmp_path, setting, error):
+    config = tmp_path / "execution.yaml"
+    config.write_text(f"mode_expected: sandbox\naccount: {{capital: 50000}}\n{setting}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        load_execution_config(config)
+
+
+@pytest.mark.parametrize(
+    ("mode", "capital", "error"),
+    [("live", "50000", "sandbox"), ("sandbox", "true", "capital"), ("sandbox", ".inf", "capital")],
+)
+def test_execution_config_validates_account(tmp_path, mode, capital, error):
+    config = tmp_path / "execution.yaml"
+    config.write_text(f"mode_expected: {mode}\naccount: {{capital: {capital}}}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        load_execution_config(config)

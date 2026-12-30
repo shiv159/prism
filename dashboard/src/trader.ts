@@ -8,8 +8,7 @@ type Rules = {
 
 const rules: Record<string, Rules> = {
   orb_nifty_1m: { name: 'Opening Range Breakout', signal: 'range', range: 15 },
-  ema_nifty_1m: { name: 'EMA Crossover', signal: 'cross', fast: 5, slow: 15 },
-  ema_cross: { name: 'EMA Crossover · Python', signal: 'cross', fast: 5, slow: 15 },
+  ema_cross: { name: 'EMA Crossover', signal: 'cross', fast: 5, slow: 15 },
   ema_tunable: { name: 'EMA Crossover · Tunable', signal: 'cross', fast: 5, slow: 15 },
   momentum: { name: 'EMA Momentum · Example', signal: 'momentum', fast: 9, slow: 21 },
   momentum_tunable: { name: 'EMA Momentum · Tunable Example', signal: 'momentum', fast: 9, slow: 21 },
@@ -51,6 +50,4 @@ export const parameterHelp: Record<string, string> = {
   fast: 'The shorter moving average, measured in 1-minute bars.',
   slow: 'The longer moving average, measured in 1-minute bars.',
   range_minutes: 'Number of opening bars used to set the breakout levels.',
-  rr: 'Reward multiple used to calculate the spot target. The default premium-based replay exits on option rules.',
-  stop_pct: 'Distance to the spot stop as a fraction of the signal price. For example, 0.002 means 0.2%.',
 }

@@ -8,8 +8,8 @@ def test_report(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PRISM_DATA_DIR",str(tmp_path/"prism-data"))
     monkeypatch.setattr(cli,"ROOT",tmp_path/"project")
     (cli.ROOT/"config").mkdir(parents=True)
-    (cli.ROOT/"config/strategies.yaml").write_text(
-        "mode_expected: sandbox\naccount: {capital: 10}\nstrategies: [{mode: shadow}]")
+    (cli.ROOT/"config/execution.yaml").write_text(
+        "mode_expected: sandbox\naccount: {capital: 10}\nroutes: {analyzer: {live_enabled: false}}")
     monkeypatch.setenv("DHAN_ACCESS_TOKEN","secret-canary")
     monkeypatch.setattr(sys,"argv",["probe","--offline"])
     cli.main()

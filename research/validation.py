@@ -9,7 +9,7 @@ import numpy as np
 
 from research.data import publish
 from research.optimize import rank
-from research.service import read, trade_rows
+from research.service import closed_trade_drawdown, read, trade_rows
 
 DEFAULT_PROFILE = {
     "pbo": [0.10, 0.20], "reality_check": [0.05, 0.10],
@@ -66,11 +66,10 @@ def trade_metrics(trial, days):
     for day, pnl in trial["trades"]:
         if day in days:
             months[day[:7]] += pnl
-    equity = np.r_[trial["capital"], trial["capital"] + vals.cumsum()]
-    peak = np.maximum.accumulate(equity)
     losses = -vals[vals < 0].sum()
+    dd = closed_trade_drawdown(((float(pnl), None) for pnl in vals), capital=trial["capital"])["pct"]
     return {"net_pnl": float(vals.sum()), "trades": len(vals), "verified": True,
-            "drawdown": float(((peak - equity) / peak).max() * 100),
+            "drawdown": 0.0 if dd is None else dd,
             "consistency": sum(v > 0 for v in months.values()) / len(months) if months else 0,
             "profit_factor": float(vals[vals > 0].sum() / losses) if losses else None,
             "stressed_pnl": sum(p for d, p in trial["stress"] if d in days)

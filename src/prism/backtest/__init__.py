@@ -1,1 +1,1 @@
-"""PRISM Option 2 thin public-API Spot-signal backtester."""
+"""Fill and contract selection utilities for Python strategy replay."""

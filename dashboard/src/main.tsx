@@ -16,18 +16,18 @@ type RawGaps = { series_checked: number, series_with_minute_gaps: number, total_
 type Readiness = {
   imported: { matching_months: string[] }
   preparation: string
-  candidate_windows: { status: string, ready: number | null, total: number | null }
+  candidate_windows?: { status: string, ready: number | null, total: number | null }
   missing_slots?: number | null
   raw_option_gaps?: RawGaps | null
   replay: string
 }
 type RunSettings = { capital: number, slippage_ticks: number }
-type Strategy = { id: string, kind: string, parameters: Record<string, number> }
+type Strategy = { id: string, parameters: Record<string, number> }
 type StrikeSelector = { kind: string, target: number, band: number, rate?: number }
 type Cutoffs = { entry_until: string, exit_at: string, square_off_cutoff: string }
 type SpecialSession = Cutoffs & { id: number, date: string }
 const cutoffFields = { entry_until: 'Entry cutoff', exit_at: 'Exit time', square_off_cutoff: 'Square-off cutoff' } as const
-const parameterLabel = (key: string) => ({ rr: 'Risk–reward ratio', fast: 'Fast EMA period', slow: 'Slow EMA period', stop_pct: 'Spot stop fraction' } as Record<string, string>)[key] ?? key.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
+const parameterLabel = (key: string) => ({ fast: 'Fast EMA period', slow: 'Slow EMA period' } as Record<string, string>)[key] ?? key.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())
 const selectorLabels: Record<string, string> = { premium: 'Target premium', calculated_delta: 'Calculated delta', recorded_delta: 'Recorded delta' }
 type JobRequest = { strategy?: string, dataset?: string, start?: string, end?: string, parameters?: Record<string, number>, selector?: StrikeSelector | null, special_sessions?: Record<string, Cutoffs>, run?: string | JobRequest }
 type Job = { id: string, operation: string, status: string, progress?: string, error?: string, request?: JobRequest, result?: Record<string, unknown> }
@@ -37,8 +37,9 @@ type Tape = { spot: Bar[], option: Bar[], entry_ts: number, exit_ts: number }
 type RankedRow = { id: string, parameters: Record<string, number>, net_pnl: number, drawdown: number, profit_factor: number | null, consistency: number, trades: number, stressed_pnl: number | null, verified?: boolean, score?: number, reasons?: string[] }
 type Selection = { ranked: RankedRow[], excluded: RankedRow[] }
 type Fold = { status: string, reason?: string, test_start: string, test_end: string, opening_cash: number, closing_cash?: number, test?: RankedRow, selection?: Selection }
-type ComparisonItem = { id: string, strategy: string, capital?: number, slippage_ticks?: number, parameters?: Record<string, number>, comparison: Record<string, unknown> }
-type YamlStrategySummary = {
+type ComparisonItem = { id: string, strategy: string, capital?: number, slippage_ticks?: number, parameters?: Record<string, number>, comparison: ReplaySummary }
+type ReplaySummary = { net_pnl?: number, trades?: number, warnings?: string[] }
+type ArchivedSummary = {
   decision_status: string
   decision_reasons: string[]
   metadata?: { capital?: number, slippage_ticks?: number }
@@ -173,6 +174,11 @@ const jobSummary = (j: Job) => {
   return { action: strat ? strategyName(strat) : humanStatus(j.operation), dates: dates || '—', snap: snap || '—' }
 }
 
+// Older reports store per-strategy summaries and are read-only.
+function archivedReport(job: Job | null) {
+  return (job?.result?.comparison as { strategies?: Record<string, ArchivedSummary> } | undefined)?.strategies
+}
+
 function comparisonMismatch(base: Job, candidate: Job) {
   const a = base.request
   const b = candidate.request
@@ -182,8 +188,6 @@ function comparisonMismatch(base: Job, candidate: Job) {
     .sort(([x], [y]) => x.localeCompare(y))
     .map(([day, cutoffs]) => [day, cutoffs.entry_until, cutoffs.exit_at, cutoffs.square_off_cutoff])
   if (JSON.stringify(sessions(a)) !== JSON.stringify(sessions(b))) return 'Different session cutoffs'
-  const isYaml = (job: Job) => 'strategies' in ((job.result?.comparison as object | undefined) ?? {})
-  if (base.result?.comparison && candidate.result?.comparison && isYaml(base) !== isYaml(candidate)) return 'Different strategy engine'
   return ''
 }
 
@@ -559,13 +563,11 @@ function ComparisonChart({ items }: { items: ComparisonItem[] }) {
   }
 
   // Metric bars split by unit (% vs ₹) so axes stay honest.
-  const metricRows = series.map(({ label, item }) => {
-    const yamlMap = item.comparison.strategies as Record<string, YamlStrategySummary> | undefined
-    const yamlRep = yamlMap ? yamlMap[item.strategy] ?? Object.values(yamlMap)[0] : undefined
-    const net = yamlRep ? yamlRep.performance?.net_pnl : item.comparison.net_pnl as number | undefined
+  const metricRows = series.map(({ label, item }, i) => {
+    const net = item.comparison.net_pnl
     const cap = isFiniteNum(item.capital) && item.capital > 0 ? item.capital : null
     const retPct = isFiniteNum(net) && cap ? (100 * net / cap) : null
-    const ddPct = isFiniteNum(yamlRep?.risk?.max_drawdown_pct) ? yamlRep!.risk!.max_drawdown_pct! : null
+    const ddPct = cap ? ddSeries[i].data.reduce((worst, [, dd]) => Math.min(worst, dd), 0) : null
     return { label, net: isFiniteNum(net) ? net : null, retPct, ddPct }
   })
 
@@ -635,8 +637,8 @@ function ComparisonChart({ items }: { items: ComparisonItem[] }) {
         }} />
       </section>
       <section className="chart">
-        <div className="chart-head"><span>Return % vs. max drawdown %</span></div>
-        <Chart title="Return percentage versus maximum drawdown percentage" height={220} option={{
+        <div className="chart-head"><span>Return % vs. max closed drawdown %</span></div>
+        <Chart title="Return percentage versus maximum closed-trade drawdown percentage" height={220} option={{
           ...chartBase,
           legend: { textStyle: chartText, top: 0 },
           grid: { left: 60, right: 20, top: 32, bottom: 52 },
@@ -650,9 +652,9 @@ function ComparisonChart({ items }: { items: ComparisonItem[] }) {
               data: metricRows.map(r => r.retPct),
             },
             {
-              name: 'Max DD %', type: 'bar', barMaxWidth: 24,
+              name: 'Max closed DD %', type: 'bar', barMaxWidth: 24,
               itemStyle: { color: chartPalette.negative },
-              data: metricRows.map(r => isFiniteNum(r.ddPct) ? -Math.abs(r.ddPct) : null),
+              data: metricRows.map(r => r.ddPct),
             },
           ],
         }} />
@@ -821,14 +823,15 @@ function App() {
   const previewKey = JSON.stringify({ start, end, band })
   const estimate = preview?.key === previewKey ? preview.result : null
   const readiness = job?.result?.readiness as Readiness | undefined
-  const yamlComparison = job?.result?.comparison as { strategies?: Record<string, YamlStrategySummary>, net_pnl?: number, trades?: number, warnings?: string[] } | undefined
-  const firstYamlMeta = Object.values(yamlComparison?.strategies ?? {})[0]?.metadata
-  const effectiveCapital = runSettings?.capital ?? firstYamlMeta?.capital
-  const effectiveSlippage = runSettings?.slippage_ticks ?? firstYamlMeta?.slippage_ticks
-  const evidence = Object.entries(yamlComparison?.strategies ?? {})
+  const report = job?.result?.comparison as ReplaySummary | undefined
+  const archived = archivedReport(job)
+  const evidence = Object.entries(archived ?? {})
+  const archivedSettings = evidence[0]?.[1].metadata
+  const effectiveCapital = runSettings?.capital ?? archivedSettings?.capital
+  const effectiveSlippage = runSettings?.slippage_ticks ?? archivedSettings?.slippage_ticks
   const performance = evidence[0]?.[1].performance
-  const netPnl = performance?.net_pnl ?? yamlComparison?.net_pnl
-  const tradeCount = performance?.trade_count ?? yamlComparison?.trades
+  const netPnl = performance?.net_pnl ?? report?.net_pnl
+  const tradeCount = performance?.trade_count ?? report?.trades
   let equityPeak = 0, closedDrawdown = 0, closedDrawdownRupees = 0, wins = 0, previousPnl = 0
   for (const point of equity) {
     equityPeak = Math.max(equityPeak, point.net_pnl)
@@ -847,8 +850,8 @@ function App() {
   const expFinal = job?.result?.final_selection as Selection | undefined
   const expHoldout = job?.result?.holdout as string | RankedRow | undefined
   const exportPermissions = job?.result?.permissions as { orders_enabled?: boolean, live_enabled?: boolean } | undefined
-  const exportSafe = !exportPermissions || (exportPermissions.orders_enabled === false && exportPermissions.live_enabled === false)
-  const eligibleJobs = jobs.filter(j => typeof j.result?.run === 'string' && j.result.status === 'complete')
+  const exportSafe = job?.result?.kind === 'python' && exportPermissions?.orders_enabled === false && exportPermissions.live_enabled === false
+  const eligibleJobs = jobs.filter(j => !archivedReport(j) && typeof j.result?.run === 'string' && j.result.status === 'complete')
   const comparisonBase = eligibleJobs.find(j => j.result?.run === compareIds[0])
   const comparisonKey = (view === 'Strategy Comparison' || view === 'Results & Export') && comparisonBase
     ? eligibleJobs.filter(j => !comparisonMismatch(comparisonBase, j)).map(j => String(j.result?.run)).sort().join(',')
@@ -1185,9 +1188,9 @@ function App() {
             <span className="mono muted" style={{ fontSize: 11 }}>Orders disabled · Live disabled</span>
           </div>
           <div className="fields">
-            <label htmlFor="strategy-select">Strategy
+            <label htmlFor="strategy-select">Python strategy
               <select id="strategy-select" name="strategy" autoComplete="off" value={id} onChange={e => { setId(e.target.value); setParams({}); setGrid({}); setGridError(''); setSelector('') }} required>
-                {!strategies.length && <option value="">Loading strategies…</option>}
+                {!strategies.length && <option value="">{loaded ? 'No Python strategies found' : 'Loading strategies…'}</option>}
                 {strategies.map(s => <option key={s.id} value={s.id}>{strategyName(s.id)}</option>)}
               </select>
             </label>
@@ -1244,7 +1247,7 @@ function App() {
               </label>)}
             </div> : !loaded ? <p className="muted" aria-live="polite">Loading strategy parameters…</p> : null}
           </div>
-          {selected?.kind === 'python' && <details className="advanced-settings"><summary>Advanced strike selection</summary>
+          {selected && <details className="advanced-settings"><summary>Advanced strike selection</summary>
             <label htmlFor="strike-selector">Strike selection
               <select id="strike-selector" name="selector" autoComplete="off" value={selector} onChange={e => { setSelector(e.target.value); setTarget(e.target.value.includes('delta') ? '0.5' : '100') }}>
                 <option value="">Use the strategy’s default strike</option>
@@ -1354,7 +1357,7 @@ function App() {
             }
           }
           if (hasGaps && readiness) {
-            const passed = readiness.candidate_windows.status === 'ready'
+            const passed = readiness.candidate_windows?.status === 'ready'
               ? `Required windows passed (${intFmt.format(readiness.candidate_windows.ready ?? 0)}/${intFmt.format(readiness.candidate_windows.total ?? 0)})`
               : ''
             const slots = typeof readiness.missing_slots === 'number' && readiness.missing_slots > 0
@@ -1365,7 +1368,7 @@ function App() {
               : ''
             diagnostics.push({ code: 'DATA GAP', tone: 'warn', message: [passed, slots, mins].filter(Boolean).join(' · ') || 'Missing raw option bars detected.' })
           }
-          for (const w of yamlComparison?.warnings ?? []) {
+          for (const w of report?.warnings ?? []) {
             diagnostics.push({ code: 'WARNING', tone: 'warn', message: humanReason(w) })
           }
           const winRateFallback = isFiniteNum(performance?.win_rate) ? performance!.win_rate : (equity.length ? (100 * wins) / equity.length : null)
@@ -1401,9 +1404,10 @@ function App() {
                 {value.decision_reasons.length > 0 && <p className="muted">{value.decision_reasons.map(humanReason).join(' · ')}</p>}
               </div>)}
               <div className="actions">
-                {job.status === 'complete' && ['backtest', 'experiment'].includes(job.operation) &&
+                {archived && <p className="muted">Archived report. Run a new Python backtest to compare, validate or export.</p>}
+                {!archived && job.status === 'complete' && ['backtest', 'experiment'].includes(job.operation) &&
                   <button type="button" onClick={() => navigate('Validation Lab', job.id)}>Open Validation Lab</button>}
-                {job.status === 'complete' && job.result?.status === 'complete' && run &&
+                {!archived && job.status === 'complete' && job.result?.status === 'complete' && run &&
                   <button type="button" onClick={() => { setCompareIds([run]); setComparison(null); navigate('Strategy Comparison') }}>Compare this run</button>}
                 {job.operation === 'download' && ['interrupted', 'cancelled', 'failed'].includes(job.status) &&
                   <button type="button" onClick={() => void submit('resume', `/jobs/${encodeURIComponent(job.id)}/resume`, {})}>Resume download</button>}
@@ -1413,7 +1417,7 @@ function App() {
               {readiness && <details className="advanced-settings"><summary>Data quality and replay checks</summary>
                 <dl className="summary-grid">
                   <div><dt>Imported months</dt><dd>{formatMonths(readiness.imported.matching_months)}</dd></div>
-                  <div><dt>Required windows</dt><dd>{readiness.candidate_windows.status === 'not_evaluated' ? 'Python replay' : readiness.candidate_windows.status === 'no_candidates' ? '0 candidates' : `${intFmt.format(readiness.candidate_windows.ready ?? 0)} of ${intFmt.format(readiness.candidate_windows.total ?? 0)} ready`}</dd></div>
+                  {archived && readiness.candidate_windows && <div><dt>Required windows</dt><dd>{intFmt.format(readiness.candidate_windows.ready ?? 0)} of {intFmt.format(readiness.candidate_windows.total ?? 0)} ready</dd></div>}
                   <div><dt>Preparation</dt><dd>{humanStatus(readiness.preparation)}</dd></div>
                   <div><dt>Replay</dt><dd>{humanStatus(readiness.replay)}</dd></div>
                   {typeof readiness.missing_slots === 'number' && <div><dt>Incomplete slots</dt><dd>{intFmt.format(readiness.missing_slots)}</dd></div>}
@@ -1430,7 +1434,7 @@ function App() {
                   <div><dt>Mark-to-market DD</dt><dd>{formatDrawdownPct(value.risk?.max_drawdown_pct)}</dd></div>
                 </dl>)}
               </details>}
-              {run && <details className="advanced-settings">
+              {run && !archived && <details className="advanced-settings">
                 <summary>Export to OpenAlgo Analyzer</summary>
                 {researchOnly ? <p className="muted">The selected strike or session rules are research only and cannot be exported to OpenAlgo.</p>
                   : job.result?.status !== 'complete' ? <p className="muted">Export requires a completed run with full replay evidence.</p>
@@ -1448,7 +1452,7 @@ function App() {
               {downloadCoverage && <><p className="mono">{intFmt.format(downloadCoverage.series_with_minute_gaps)} of {intFmt.format(downloadCoverage.series_checked)} downloaded series windows have minute gaps.</p><GapTable gaps={downloadCoverage} /></>}
               {typeof job.result?.error === 'string' && <pre className="callout error">{job.result.error}</pre>}
               {job.error && <p className="callout error">{job.error}</p>}
-              {!!yamlComparison?.warnings?.length && <p className="callout warn">{yamlComparison.warnings.map(humanReason).join(' · ')}</p>}
+              {!!report?.warnings?.length && <p className="callout warn">{report.warnings.map(humanReason).join(' · ')}</p>}
             </section>
           </div>
 
@@ -1568,7 +1572,7 @@ function App() {
             <h2 id="compare-runs" tabIndex={-1}>Compare completed runs</h2>
             {compareIds.length > 0 && <span className="badge ok">{compareIds.length} selected</span>}
           </div>
-          <p className="muted comparison-help">Select 2–10 runs sharing the same snapshot, dates, session cutoffs, engine, capital, and slippage.</p>
+          <p className="muted comparison-help">Select 2–10 runs sharing the same snapshot, dates, session cutoffs, capital, and slippage.</p>
           {!eligibleJobs.length && <p className="muted">No completed runs are available for comparison.</p>}
           {eligibleJobs.map(j => {
             const rid = String(j.result?.run)
@@ -1611,23 +1615,17 @@ function App() {
                 </select>
               </label>
             </div>
-            <div className="scroll"><table><thead><tr><th>Run ID</th><th>Strategy</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">Return</th><th className="num">MTM drawdown</th><th className="num">Profit factor</th><th>Status and notes</th></tr></thead><tbody>
+            <div className="scroll"><table><thead><tr><th>Run ID</th><th>Strategy</th><th className="num">Trades</th><th className="num">Net P&amp;L</th><th className="num">Return</th><th>Status and notes</th></tr></thead><tbody>
               {comparison.map((item, idx) => {
-                const yamlMap = item.comparison.strategies as Record<string, YamlStrategySummary> | undefined
-                const yamlRep = yamlMap ? yamlMap[item.strategy] ?? Object.values(yamlMap)[0] : undefined
-                const net = yamlRep ? yamlRep.performance?.net_pnl : item.comparison.net_pnl as number | undefined
-                const count = yamlRep ? yamlRep.performance?.trade_count : item.comparison.trades as number | undefined
+                const { net_pnl: net, trades: count, warnings } = item.comparison
                 const validNet = isFiniteNum(net)
-                const note = yamlRep
-                  ? `${humanStatus(yamlRep.decision_status)}${yamlRep.decision_reasons.length ? ': ' + yamlRep.decision_reasons.map(humanReason).join('; ') : ''}`
-                  : (item.comparison.warnings as string[] | undefined)?.join('; ') || 'Python replay complete'
+                const note = warnings?.map(humanReason).join('; ') || 'Python replay complete'
                 return {
                   idx, validNet, net: validNet ? net : 0, node: <tr key={item.id}><td className="mono">{item.id.slice(0, 8)}</td>
                     <td className="wrap">{strategyName(item.strategy)}</td><td className="num">{isFiniteNum(count) ? intFmt.format(count) : '—'}</td>
                     <td className={`num ${validNet ? (net >= 0 ? 'pos' : 'neg') : ''}`}>{validNet ? rupee.format(net) : '—'}</td>
                     <td className="num">{validNet && isFiniteNum(item.capital) && item.capital > 0 ? (100 * net / item.capital).toFixed(2) + '%' : '—'}</td>
-                    <td className="num neg">{formatDrawdownPct(yamlRep?.risk?.max_drawdown_pct)}</td>
-                    <td className="num">{fmtPF(yamlRep?.performance?.profit_factor)}</td><td className="wrap">{note}</td></tr>
+                    <td className="wrap">{note}</td></tr>
                 }
               }).sort((a, b) => {
                 if (comparisonSort !== 'net') return a.idx - b.idx
@@ -1639,7 +1637,7 @@ function App() {
           </>}
         </section>}
 
-        {view === 'Validation Lab' && <ValidationLab jobs={jobs} initial={active} />}
+        {view === 'Validation Lab' && <ValidationLab jobs={jobs.filter(j => !archivedReport(j))} initial={active} />}
         {view === 'Settings' && <ValidationSettings />}
         {!showJobPicker && ['Backtest Studio', 'Data Manager', 'Experiments', 'Results & Export'].includes(view) && recentJobs}
       </main>

@@ -48,6 +48,8 @@ export type RunAnalytics = BucketStats & {
     peak_ts: number | null
     trough_ts: number | null
     trough_pnl: number
+    pct_peak_ts?: number | null
+    pct_trough_ts?: number | null
   }
 }
 
@@ -168,6 +170,7 @@ export function RichKpiStrip({
   const ddRupees = analytics?.max_closed_drawdown.rupees ?? closedDrawdownRupees
   const dayWr = analytics?.day_win_rate ?? null
   const daily = analytics?.daily ?? []
+  const sessionCount = analytics ? analytics.winning_days + analytics.losing_days + analytics.flat_days : 0
   const maxDailyAbs = Math.max(1, ...daily.map(d => Math.abs(d.net_pnl)))
 
   return <dl className="kpi-strip kpi-strip-rich">
@@ -247,7 +250,7 @@ export function RichKpiStrip({
         </div>}
       </div>
       <span className="kpi-sub">
-        {analytics ? `${analytics.winning_days}W / ${analytics.losing_days}L${analytics.flat_days ? ` / ${analytics.flat_days}F` : ''} (${daily.length} days)` : 'Loading session stats…'}
+        {analytics ? `${analytics.winning_days}W / ${analytics.losing_days}L${analytics.flat_days ? ` / ${analytics.flat_days}F` : ''} (${sessionCount} ${sessionCount === 1 ? 'session' : 'sessions'})` : 'Loading session stats…'}
       </span>
     </div>
 

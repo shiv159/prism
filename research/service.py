@@ -6,7 +6,9 @@ import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
+from math import isfinite
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import yaml
 
@@ -21,14 +23,11 @@ def read(path):
 
 
 def catalog():
-    cfg = yaml.safe_load((PROJECT / "config/strategies.yaml").read_text(encoding="utf-8"))
     from prism.plugins import discover
 
     plugins, _ = discover(PROJECT / "strategies")
-    return ([{"id": row["id"], "kind": "yaml", "parameters": row["parameters"]}
-             for row in cfg["strategies"]] +
-            [{"id": identifier, "kind": "python", "parameters": declaration(source)[1]}
-             for identifier, (_, source, _) in sorted(plugins.items())])
+    return [{"id": identifier, "kind": "python", "parameters": declaration(source)[1]}
+            for identifier, (_, source, _) in sorted(plugins.items())]
 
 
 def cli(directory, args, log, timeout=7200, *, special=None):
@@ -40,6 +39,58 @@ def cli(directory, args, log, timeout=7200, *, special=None):
                                  cwd=PROJECT, env=env, stdout=stream,
                                  stderr=subprocess.STDOUT, timeout=timeout)
     return process.returncode
+
+
+def _write_atomic(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as tmp:
+        tmp.write(content)
+        temp_path = Path(tmp.name)
+    temp_path.replace(path)
+
+
+def execution_config(folder):
+    path = folder / "execution.yaml"
+    legacy_snapshot = not path.is_file() and (folder / "plugins").is_dir()
+    if legacy_snapshot:
+        # Older Python runs stored execution defaults alongside the old catalog.
+        path = folder / "strategy.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if legacy_snapshot:
+        config.pop("strategies", None)
+    elif "strategies" in config:
+        raise ValueError("Define strategies in Python files only")
+    return config
+
+
+def _read_strategy_source(identifier, source_dir=None):
+    if source_dir:
+        scripts = list((source_dir / "plugins").glob("*.py"))
+        if len(scripts) != 1:
+            raise ValueError("Frozen plugin source is unavailable")
+        return execution_config(source_dir), scripts[0].name, scripts[0].read_text(encoding="utf-8")
+    from prism.plugins import discover
+
+    plugins, _ = discover(PROJECT / "strategies")
+    if identifier not in plugins:
+        raise ValueError("Unknown strategy")
+    original, source, _ = plugins[identifier]
+    return execution_config(PROJECT / "config"), original.name, source
+
+
+def snapshot_strategy(destination, identifier):
+    """Capture the strategy definition and execution defaults once for reproducible runs."""
+    return materialize_variant(None, destination, identifier)
+
+
+def materialize_variant(source_dir, destination, identifier, parameters=None):
+    """Freeze a catalog strategy or apply parameters to its saved source."""
+    if (destination / "execution.yaml").is_file() or (destination / "strategy.yaml").is_file():
+        return destination
+    config, plugin_name, source = _read_strategy_source(identifier, source_dir)
+    _write_atomic(destination / "plugins" / plugin_name, freeze(source, parameters or {}))
+    _write_atomic(destination / "execution.yaml", yaml.safe_dump(config, sort_keys=False))
+    return destination
 
 
 def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=None,
@@ -69,40 +120,15 @@ def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay
     output = folder / "output"
     if (folder / "finished.json").is_file():
         return read(folder / "finished.json")
+    identifier = spec["strategy"]
+    config, plugin_name, source = _read_strategy_source(identifier, frozen)
+    if not frozen:
+        source = freeze(source, spec.get("parameters", {}))
     db = folder / "market.duckdb"
     expiry, terms = database(root, spec["dataset"], spec["start"], spec["end"], db)
-    config_path = frozen / "strategy.yaml" if frozen else PROJECT / "config/strategies.yaml"
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    identifier = spec["strategy"]
-    selected = next((item for item in config["strategies"] if item["id"] == identifier), None)
     plugin_dir = folder / "plugins"
-    command = ["--strategies", identifier] if selected else ["--strategy", identifier, "--plugins", plugin_dir]
-    if selected and spec.get("selector"):
-        raise ValueError("Dynamic selectors currently require a Python strategy")
-    if selected:
-        values = spec.get("parameters", {})
-        if values.keys() - selected["parameters"].keys():
-            raise ValueError("Unsupported strategy parameters")
-        selected["parameters"].update(values)
-        config["strategies"] = [selected]
-    else:
-        plugin_dir.mkdir(exist_ok=True)
-        if frozen:
-            from shutil import copyfile
-
-            scripts = list((frozen / "plugins").glob("*.py"))
-            if len(scripts) != 1:
-                raise ValueError("Frozen plugin source is unavailable")
-            copyfile(scripts[0], plugin_dir / scripts[0].name)
-        else:
-            from prism.plugins import discover
-
-            plugins, _ = discover(PROJECT / "strategies")
-            if identifier not in plugins:
-                raise ValueError("Unknown strategy")
-            original, source, _ = plugins[identifier]
-            (plugin_dir / original.name).write_text(freeze(source, spec.get("parameters", {})),
-                                                   encoding="utf-8")
+    _write_atomic(plugin_dir / plugin_name, source)
+    command = ["--strategy", identifier, "--plugins", plugin_dir]
     if slippage is not None:
         config["execution"]["slippage_ticks"] = slippage
     if entry_delay:
@@ -111,7 +137,7 @@ def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay
         config["execution"]["brokerage_per_order"] *= brokerage_factor
     if capital is not None:
         config["account"]["capital"] = capital
-    cfg = folder / "strategy.yaml"
+    cfg = folder / "execution.yaml"
     cfg.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     prep = folder / "prepared"
     log = folder / "run.log"
@@ -120,21 +146,14 @@ def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay
         checkpoint("Preparing snapshot and coverage")
     rc = cli(root, ["data", "prepare", "--database", db, "--start", spec["start"],
                     "--end", spec["end"], "--config", cfg, "--expiry-registry", expiry,
-                    "--contract-terms", terms, "--out", prep, *([] if selected else ["--plugin-evidence"])],
+                    "--contract-terms", terms, "--out", prep],
              log, special=spec.get("special_sessions"))
     report = prep / "coverage.json"
     if not report.is_file():
         raise ValueError(log.read_text(encoding="utf-8", errors="replace")[-2500:])
     coverage = read(report)
-    candidate_windows = {"status": "not_evaluated", "ready": None, "total": None}
-    if selected:
-        ready, total = coverage["ready_for_backtest"], coverage["total_candidates"]
-        window_status = "no_candidates" if not total else "ready" if ready == total else "incomplete"
-        candidate_windows = {"status": window_status, "ready": ready, "total": total}
     readiness = {
         "imported": {"dataset": spec["dataset"], "matching_months": snapshot(root, spec["dataset"])["months"]},
-        "candidate_windows": candidate_windows,
-        "missing_slots": coverage.get("missing_slots"),
         "raw_option_gaps": coverage.get("raw_option_gaps"),
         "preparation": coverage["status"],
         "replay": "not_run",
@@ -242,6 +261,53 @@ def _bucket_stats(rows):
     }
 
 
+def closed_trade_drawdown(points, capital=None, *, initial_peak_ts=None):
+    """Compute independent peak-to-trough rupee and percentage closed-trade drawdowns.
+
+    `points` yields chronological `(net_pnl, ts)` pairs. Percentage drawdown is tracked
+    separately against `capital + peak` whenever `capital` is finite and positive.
+    """
+    has_capital = (
+        not isinstance(capital, bool)
+        and isinstance(capital, (int, float))
+        and isfinite(capital)
+        and capital > 0
+    )
+    equity = peak = 0.0
+    peak_ts = initial_peak_ts
+    max_dd_rupees = 0.0
+    max_dd_pct = 0.0 if has_capital else None
+    dd_peak_ts = dd_trough_ts = None
+    dd_trough_pnl = 0.0
+    pct_peak_ts = pct_trough_ts = None
+    for net, ts in points:
+        equity += net
+        if equity >= peak:
+            peak = equity
+            peak_ts = ts
+        dd_rupees = peak - equity
+        if dd_rupees > max_dd_rupees:
+            max_dd_rupees = dd_rupees
+            dd_peak_ts = peak_ts
+            dd_trough_ts = ts
+            dd_trough_pnl = equity
+        if has_capital:
+            dd_pct = 100.0 * dd_rupees / (capital + peak)
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
+                pct_peak_ts = peak_ts
+                pct_trough_ts = ts
+    return {
+        "pct": max_dd_pct,
+        "rupees": max_dd_rupees,
+        "peak_ts": dd_peak_ts,
+        "trough_ts": dd_trough_ts,
+        "trough_pnl": dd_trough_pnl,
+        "pct_peak_ts": pct_peak_ts,
+        "pct_trough_ts": pct_trough_ts,
+    }
+
+
 def run_analytics(trades, capital=None, expected_sessions=None):
     """Aggregate exact full-run stats, daily P&L, CE/PE splits, time-of-day, and max DD."""
     ist = timezone(timedelta(hours=5, minutes=30))
@@ -252,13 +318,7 @@ def run_analytics(trades, capital=None, expected_sessions=None):
 
     daily_map = {}
     time_of_day = []
-    equity = peak = 0.0
-    peak_ts = int(ordered[0]["entry_ts"]) if ordered else None
-    max_dd_rupees = 0.0
-    max_dd_pct = 0.0 if (capital and capital > 0) else None
-    dd_peak_ts = dd_trough_ts = None
-    dd_trough_pnl = 0.0
-
+    dd_points = []
     for row in ordered:
         exit_ts = int(row["exit_ts"])
         entry_ts = int(row["entry_ts"])
@@ -284,34 +344,26 @@ def run_analytics(trades, capital=None, expected_sessions=None):
             "held_minutes": round(max(0.0, (exit_ts - entry_ts) / 60.0), 1),
             "exit_reason": str(row.get("exit_reason") or row.get("reason") or ""),
         })
+        dd_points.append((net, exit_ts))
 
-        equity += net
-        if equity >= peak:
-            peak = equity
-            peak_ts = exit_ts
-        dd_rupees = peak - equity
-        if dd_rupees > max_dd_rupees:
-            max_dd_rupees = dd_rupees
-            dd_peak_ts = peak_ts
-            dd_trough_ts = exit_ts
-            dd_trough_pnl = equity
-            if capital and capital > 0:
-                max_dd_pct = round(100.0 * dd_rupees / (capital + peak), 4)
-
+    initial_peak_ts = int(ordered[0]["entry_ts"]) if ordered else None
+    dd = closed_trade_drawdown(dd_points, capital=capital, initial_peak_ts=initial_peak_ts)
+    expected = sorted(set(expected_sessions or []))
+    all_sessions = sorted(set(daily_map) | set(expected))
     daily = [daily_map[d] for d in sorted(daily_map)]
-    winning_days = sum(1 for d in daily if d["net_pnl"] > 0)
-    losing_days = sum(1 for d in daily if d["net_pnl"] < 0)
-    flat_days = sum(1 for d in daily if d["net_pnl"] == 0)
+    winning_days = sum(1 for d in all_sessions if d in daily_map and daily_map[d]["net_pnl"] > 0)
+    losing_days = sum(1 for d in all_sessions if d in daily_map and daily_map[d]["net_pnl"] < 0)
+    flat_days = len(all_sessions) - winning_days - losing_days
     time_of_day.sort(key=lambda item: (item["entry_minute"], item["date"]))
 
     return {
         **all_stats,
-        "day_win_rate": round(100.0 * winning_days / len(daily), 2) if daily else None,
+        "day_win_rate": round(100.0 * winning_days / len(all_sessions), 2) if all_sessions else None,
         "winning_days": winning_days,
         "losing_days": losing_days,
         "flat_days": flat_days,
         "daily": daily,
-        "expected_sessions": sorted(set(expected_sessions or [])),
+        "expected_sessions": expected,
         "breakdown": {
             "all": all_stats,
             "ce": _bucket_stats(ce_rows),
@@ -319,30 +371,36 @@ def run_analytics(trades, capital=None, expected_sessions=None):
         },
         "time_of_day": time_of_day,
         "max_closed_drawdown": {
-            "pct": max_dd_pct,
-            "rupees": round(max_dd_rupees, 2),
-            "peak_ts": dd_peak_ts,
-            "trough_ts": dd_trough_ts,
-            "trough_pnl": round(dd_trough_pnl, 2),
+            "pct": round(dd["pct"], 4) if dd["pct"] is not None else None,
+            "rupees": round(dd["rupees"], 2),
+            "peak_ts": dd["peak_ts"],
+            "trough_ts": dd["trough_ts"],
+            "trough_pnl": round(dd["trough_pnl"], 2),
+            "pct_peak_ts": dd["pct_peak_ts"],
+            "pct_trough_ts": dd["pct_trough_ts"],
         },
     }
 
 
 def metrics(folder, result, stressed, spec, capital):
-    gains = losses = equity = peak = drawdown = 0.0
+    gains = losses = equity = 0.0
     months = {day[:7]: 0.0 for day in result["coverage"]["expected_sessions"]}
-    trades = trade_rows(folder)
-    for row in sorted(trades, key=lambda trade: int(trade["exit_ts"])):
+    trades = sorted(trade_rows(folder), key=lambda trade: int(trade["exit_ts"]))
+    dd_points = []
+    for row in trades:
         pnl = float(row["net_pnl"])
-        month = datetime.fromtimestamp(int(row["exit_ts"]), timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m")
+        exit_ts = int(row["exit_ts"])
+        month = datetime.fromtimestamp(exit_ts, timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m")
         months[month] = months.get(month, 0) + pnl
         gains += max(0, pnl)
         losses += max(0, -pnl)
         equity += pnl
-        peak = max(peak, equity)
-        drawdown = max(drawdown, (peak - equity) / (capital + peak) * 100)
+        dd_points.append((pnl, exit_ts))
+    dd = closed_trade_drawdown(dd_points, capital=capital)["pct"]
+    if dd is None:
+        raise ValueError("Capital must be finite and positive")
     return {"id": folder.name, "parameters": spec.get("parameters", {}),
-            "net_pnl": round(equity, 2), "drawdown": drawdown,
+            "net_pnl": round(equity, 2), "drawdown": dd,
             "profit_factor": gains / losses if losses else None,
             "consistency": sum(v > 0 for v in months.values()) / len(months) if months else 0,
             "trades": len(trades), "stressed_pnl": stressed,
@@ -357,8 +415,9 @@ def export_run(root, folder, target):
         raise ValueError("Custom selectors and session cutoffs are research only")
     args = ["export", "--run", folder / "output", "--strategy", spec["strategy"],
             "--out", target, "--purpose", "analyzer"]
-    if (folder / "plugins").is_dir():
-        args.extend(["--plugins", folder / "plugins"])
+    if len(list((folder / "plugins").glob("*.py"))) != 1:
+        raise ValueError("Frozen Python strategy is unavailable")
+    args.extend(["--plugins", folder / "plugins"])
     log = folder / "export.log"
     offset = log.stat().st_size if log.exists() else 0
     if cli(root, args, log):
@@ -373,27 +432,3 @@ def export_run(root, folder, target):
     if len(scripts) != 1:
         raise ValueError("Expected exactly one exported strategy")
     return receipt | {"script": scripts[0].name}
-
-
-def comparable_trades(folder):
-    """Preserve trade economics and timing when refreshing older release evidence."""
-    numbers = ("entry_ts", "exit_ts", "strike", "qty", "entry_price", "exit_price", "net_pnl")
-    return sorted(
-        (str(row.get("opt_type") or row.get("side")).upper(), str(row.get("expiry") or ""),
-         *(Decimal(str(row[key])) for key in numbers))
-        for row in trade_rows(folder)
-    )
-
-
-def export_with_replay(root, folder, target, replay_folder, progress):
-    try:
-        return export_run(root, folder, target)
-    except ValueError as error:
-        if "Source drift detected" not in str(error):
-            raise
-    progress("Replaying the saved snapshot and frozen strategy for current export evidence")
-    spec = read(folder / "request.json")
-    result = run_backtest(root, replay_folder, spec, frozen=folder)
-    if result["status"] != "complete" or comparable_trades(folder) != comparable_trades(replay_folder):
-        raise ValueError("The refreshed replay differs from the saved trades. Review a new backtest before exporting.")
-    return export_run(root, replay_folder, target)

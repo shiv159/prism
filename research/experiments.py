@@ -5,7 +5,38 @@ from itertools import product
 from math import prod
 
 from research.optimize import rank, validate_weights
-from research.service import metrics, run_backtest
+from research.service import materialize_variant, metrics, run_backtest, snapshot_strategy
+
+
+def is_verified_holdout(value) -> bool:
+    return isinstance(value, dict) and value.get("verified") is True
+
+
+def holdout_outcome(holdout_job=None, saved_holdout=None):
+    """Return canonical (status, payload) for an experiment's final holdout.
+
+    A finished holdout job is 'evaluated' only when result.holdout.verified is True.
+    """
+    if isinstance(holdout_job, dict):
+        job_status = holdout_job.get("status")
+        if job_status in ("queued", "running"):
+            return job_status, None
+        if job_status == "complete":
+            payload = (holdout_job.get("result") or {}).get("holdout")
+            if is_verified_holdout(payload):
+                return "evaluated", payload
+            return "incomplete", payload if isinstance(payload, dict) else None
+        if job_status in ("failed", "cancelled", "interrupted"):
+            return job_status, None
+    if is_verified_holdout(saved_holdout):
+        return "evaluated", saved_holdout
+    if isinstance(saved_holdout, dict):
+        return "incomplete", saved_holdout
+    if saved_holdout == "sealed":
+        return "sealed", None
+    if saved_holdout in ("queued", "running", "incomplete", "failed", "cancelled", "interrupted"):
+        return saved_holdout, None
+    return "unavailable", None
 
 
 def shift(day, count):
@@ -28,6 +59,8 @@ def experiment(root, folder, request, progress):
         start = date.fromisoformat(spec["start"])
         if start.day != 1 or spec["end"] != end_month(shift(start, 59)).isoformat():
             raise ValueError("Walk-forward uses 60 full calendar months")
+    base_source = folder / "strategy-source" / "base"
+    snapshot_strategy(base_source, spec["strategy"])
     variants = [dict(zip(grid, values, strict=True)) for values in product(*grid.values())]
     initial = 50000
     forward_cash = initial
@@ -40,12 +73,14 @@ def experiment(root, folder, request, progress):
             progress(f"{prefix}: training variant {n + 1}/{len(variants)}")
             job = item | {"parameters": item.get("parameters", {}) | variant}
             trial = folder / prefix / f"variant-{n:03}"
-            result = run_backtest(root, trial, job, capital=initial)
+            variant_source = folder / "strategy-source" / prefix / f"variant-{n:03}"
+            materialize_variant(base_source, variant_source, spec["strategy"], job["parameters"])
+            result = run_backtest(root, trial, job, capital=initial, frozen=variant_source)
             stress = None
             if result["status"] == "complete" and request["weights"].get("stressed_pnl", 0):
                 progress(f"{prefix}: stressing variant {n + 1}/{len(variants)}")
                 adverse = trial.parent / f"{trial.name}-stress"
-                adverse_result = run_backtest(root, adverse, job, slippage=4, capital=initial)
+                adverse_result = run_backtest(root, adverse, job, slippage=4, capital=initial, frozen=trial)
                 if adverse_result["status"] == "complete":
                     stress = metrics(adverse, adverse_result, None, job, initial)["net_pnl"]
             rows.append(metrics(trial, result, stress, job, initial))
@@ -82,7 +117,8 @@ def experiment(root, folder, request, progress):
         job = spec | {"start": str(test_begin), "end": str(test_end),
                       "parameters": selection["ranked"][0]["parameters"]}
         target = folder / f"fold-{n}/forward"
-        result = run_backtest(root, target, job, capital=forward_cash)
+        winner_dir = folder / f"fold-{n}" / selection["ranked"][0]["id"]
+        result = run_backtest(root, target, job, capital=forward_cash, frozen=winner_dir)
         score = metrics(target, result, None, job, forward_cash)
         fold["test"] = score
         if not score["verified"]:
@@ -101,7 +137,8 @@ def experiment(root, folder, request, progress):
         progress("Evaluating the final holdout")
         job = spec | {"start": str(shift(start, 48)), "parameters": selection["ranked"][0]["parameters"]}
         target = folder / "holdout"
-        result = run_backtest(root, target, job, capital=initial)
+        winner_dir = folder / "final-training" / selection["ranked"][0]["id"]
+        result = run_backtest(root, target, job, capital=initial, frozen=winner_dir)
         final = metrics(target, result, None, job, initial)
     holdout_failed = request["open_holdout"] and (final is None or not final["verified"])
     status = "complete" if selection["ranked"] and not holdout_failed else "incomplete"

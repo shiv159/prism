@@ -102,17 +102,20 @@ def test_walk_forward_seals_holdout_and_reports_skipped_fold(tmp_path, monkeypat
 
     calls = []
 
-    def run(root, folder, spec, *, capital):
+    def run(root, folder, spec, *, capital, frozen=None):
         calls.append((folder.name, spec["start"], spec["end"], capital))
+        assert frozen is not None
         return {"status": "complete"}
 
     def score(folder, result, stress, spec, capital):
         return {"id": folder.name, "parameters": {}, "verified": True,
                 "drawdown": 0, "net_pnl": 100, "trades": 0 if folder.parent.name == "fold-1" else 2}
 
+    monkeypatch.setattr(experiments, "snapshot_strategy", lambda dst, ident: dst)
+    monkeypatch.setattr(experiments, "materialize_variant", lambda src, dst, ident, params: dst)
     monkeypatch.setattr(experiments, "run_backtest", run)
     monkeypatch.setattr(experiments, "metrics", score)
-    request = {"run": {"start": "2021-01-01", "end": "2025-12-31"},
+    request = {"run": {"strategy": "demo", "start": "2021-01-01", "end": "2025-12-31"},
                "grid": {}, "weights": {"net_pnl": 1}, "minimum_trades": 1,
                "maximum_drawdown": 25, "walk_forward": True, "open_holdout": True}
     result = experiments.experiment(tmp_path, tmp_path, request, lambda _: None)
@@ -143,17 +146,26 @@ def test_walk_forward_completes_eight_folds_before_holdout(tmp_path, monkeypatch
 
     calls = []
 
-    def run(root, folder, spec, *, capital, slippage=None):
+    def run(root, folder, spec, *, capital, slippage=None, frozen=None):
         calls.append((folder.name, spec["start"], spec["end"], capital, slippage))
+        assert frozen is not None
+        if slippage == 4:
+            assert frozen == folder.parent / folder.name.removesuffix("-stress")
+        elif folder.name == "forward":
+            assert frozen == folder.parent / "variant-000"
+        elif folder.name == "holdout":
+            assert frozen == folder.parent / "final-training" / "variant-000"
         return {"status": "complete"}
 
     def score(folder, result, stress, spec, capital):
         return {"id": folder.name, "parameters": {}, "verified": True, "drawdown": 1,
                 "net_pnl": 100, "trades": 2, "stressed_pnl": stress}
 
+    monkeypatch.setattr(experiments, "snapshot_strategy", lambda dst, ident: dst)
+    monkeypatch.setattr(experiments, "materialize_variant", lambda src, dst, ident, params: dst)
     monkeypatch.setattr(experiments, "run_backtest", run)
     monkeypatch.setattr(experiments, "metrics", score)
-    request = {"run": {"start": "2021-01-01", "end": "2025-12-31"},
+    request = {"run": {"strategy": "demo", "start": "2021-01-01", "end": "2025-12-31"},
                "grid": {}, "weights": {"stressed_pnl": 1}, "minimum_trades": 1,
                "maximum_drawdown": 25, "walk_forward": True, "open_holdout": open_holdout}
     result = experiments.experiment(tmp_path, tmp_path, request, lambda _: None)
@@ -171,15 +183,14 @@ def test_walk_forward_completes_eight_folds_before_holdout(tmp_path, monkeypatch
         assert result["holdout"] == "sealed"
 
 
-@pytest.mark.parametrize("strategy", ["ema_nifty_1m", "ema_cross"])
-def test_run_readiness_keeps_import_preparation_and_replay_distinct(tmp_path, monkeypatch, strategy):
+@pytest.mark.parametrize("prep_failed", [True, False])
+def test_run_readiness_keeps_import_preparation_and_replay_distinct(tmp_path, monkeypatch, prep_failed):
     from research import service
     from research.data import publish
 
     monkeypatch.setattr(service, "database", lambda *args: ("expiry.csv", "terms.csv"))
     monkeypatch.setattr(service, "snapshot", lambda *args: {"months": ["2026-03"]})
     calls = []
-    yaml = strategy == "ema_nifty_1m"
 
     def cli(root, args, log, **kwargs):
         calls.append(args[0])
@@ -187,24 +198,23 @@ def test_run_readiness_keeps_import_preparation_and_replay_distinct(tmp_path, mo
             prep = args[args.index("--out") + 1]
             prep.mkdir()
             publish(prep / "coverage.json", {
-                "status": "INCOMPLETE_EVIDENCE" if yaml else "VERIFIED_READY",
-                "expected_sessions": ["2026-03-02"], "ready_for_backtest": 1 if yaml else 0,
-                "total_candidates": 1 if yaml else 0,
+                "status": "INCOMPLETE_EVIDENCE" if prep_failed else "VERIFIED_READY",
+                "expected_sessions": ["2026-03-02"],
             })
-            return int(yaml)
+            return int(prep_failed)
         log.write_text("Missing observed option candle", encoding="utf-8")
         return 1
 
     monkeypatch.setattr(service, "cli", cli)
-    spec = {"dataset": "fixture", "strategy": strategy, "start": "2026-03-02", "end": "2026-03-02"}
+    spec = {"dataset": "fixture", "strategy": "ema_cross", "start": "2026-03-02", "end": "2026-03-02"}
     result = service.run_backtest(tmp_path, tmp_path / "run", spec)
     assert result["status"] == "incomplete"
     readiness = result["readiness"]
     assert readiness["imported"]["matching_months"] == ["2026-03"]
-    assert readiness["candidate_windows"]["status"] == ("ready" if yaml else "not_evaluated")
-    assert readiness["replay"] == ("not_run" if yaml else "incomplete")
-    assert calls == (["data"] if yaml else ["data", "backtest"])
-    if not yaml:
+    assert "candidate_windows" not in readiness
+    assert readiness["replay"] == ("not_run" if prep_failed else "incomplete")
+    assert calls == (["data"] if prep_failed else ["data", "backtest"])
+    if not prep_failed:
         assert result["error"] == "Missing observed option candle"
 
 
