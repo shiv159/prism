@@ -1,6 +1,6 @@
 # Drop-in Python strategies
 
-Put one reviewed Python file per strategy in `strategies/`. The filename can differ from the ID. Use [ema_cross.py](../strategies/ema_cross.py) for indicator calculations or [momentum.py](../strategies/momentum.py) for a strategy that also remembers state and checks positions. Keep the original EMA and ORB commands for existing YAML strategies.
+Put one reviewed Python file per strategy in `strategies/`. The filename can differ from the ID. Use [ema_cross.py](../strategies/ema_cross.py) for indicator calculations or [momentum.py](../strategies/momentum.py) for a strategy that also remembers state and checks positions. Use [ema_tunable.py](../strategies/ema_tunable.py) or [orb_nifty_1m.py](../strategies/orb_nifty_1m.py) to experiment with a parameter grid.
 
 ## Run a local example
 
@@ -19,7 +19,7 @@ $work = "$data\runs\example-$(Get-Date -Format yyyyMMdd-HHmmss)"
 ./start.ps1 export --strategy momentum --run "$work\run" --out "$work\release"
 ```
 
-For a different folder, pass `--plugins PATH` to list, validate, backtest and export. Run each plugin separately with the same prepared data for a comparison. The singular `--strategy` selects a Python plugin. The plural `--strategies` retains its existing meaning for registered strategies.
+For a different folder, pass `--plugins PATH` to list, validate, backtest and export. Run each plugin separately with the same prepared data for a comparison. The singular `--strategy` selects a Python plugin. Supply only account, execution and route settings in `config/execution.yaml`.
 
 ## Write a strategy
 

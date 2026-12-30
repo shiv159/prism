@@ -14,12 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def validate_config(config):
     if config["mode_expected"] != "sandbox" or not config["account"]["capital"] > 0:
         raise ValueError("unsafe account")
-    if not config["strategies"] or any(
-        s.get("mode") not in ("research", "shadow")
-        or s.get("live_enabled", s.get("mode") != "shadow") is not False
-        for s in config["strategies"]
-    ):
-        raise ValueError("offline strategies require shadow or live-disabled research mode")
+    if "strategies" in config or config.get("routes", {}).get("analyzer", {}).get("live_enabled") is not False:
+        raise ValueError("Expected live-disabled execution settings without strategy definitions")
 
 
 def main():
@@ -32,7 +28,7 @@ def main():
     if args.manifest:
         print(json.dumps([probe_dhan.request(c) for c in cases], indent=2))
         return
-    validate_config(yaml.safe_load((ROOT / "config/strategies.yaml").read_text()))
+    validate_config(yaml.safe_load((ROOT / "config/execution.yaml").read_text()))
     result = dict(**probe_openalgo.evidence(),
                   portfolio=probe_sdk.check_sdk(), reference_sdk_only=probe_sdk.reference_checks(),
                   normalized_mock_cases=probe_dhan.simulate(cases, probe_dhan.fixture),

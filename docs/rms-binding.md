@@ -4,11 +4,10 @@ The Python host evaluates signals. OpenAlgo Strategy RMS owns entry orders, posi
 
 Authorize sandbox orders explicitly at export. For Python plugins the runner
 validates strike, lot size, exits, and any trailing or profit-lock settings.
-YAML releases support ATM premium exits with nearest verified expiry.
 
 Bind two dedicated stopped batch strategies per rule. Use one scheduled producer and no competing manual starts, webhooks or other producers. The API cannot atomically lock the pair.
 
-For legacy YAML exports, configure one weekly ATM NIFTY buy leg per side, MIS market, one lot, 20% stop, 40% target, INR 2400 overall stop, 15:05 exit, no internal entry schedule and live disabled. For plugin exports, match the Python file's `RMS` dictionary and leave `daily_loss_limit_inr` unset (`None`) on both strategies (hosted preflight rejects an independent OpenAlgo daily loss limit because `max_daily_loss` governs combined CE/PE entries). Check dated contract terms separately. The host checks both configurations and their run history, counts starts and reserves loss across both sides. Incomplete history or an ambiguous response requires operator review. Never retry an uncertain start.
+For each strategy, match the Python file's `RMS` dictionary and leave `daily_loss_limit_inr` unset (`None`) on both strategies (hosted preflight rejects an independent OpenAlgo daily loss limit because `max_daily_loss` governs combined CE/PE entries). Check dated contract terms separately. The host checks both configurations and their run history, counts starts and reserves loss across both sides. Incomplete history or an ambiguous response requires operator review. Never retry an uncertain start.
 
 Use OpenAlgo runs, orders and events to compare actual contracts, entry and exit times, reasons and fills. RMS resolves ATM at start and monitors ticks. Prism chooses the strike at bar close and models next-open fills and intrabar extremes. A matching signal cannot establish fill parity. Keep promotion on hold pending independent validation.
 

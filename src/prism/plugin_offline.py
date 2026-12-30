@@ -32,6 +32,66 @@ def recorded(queue, name, *args, **kwargs):
     return result
 
 
+def sessions(stream):
+    """Read one object at a time from an evidence JSON array."""
+    decoder = json.JSONDecoder()
+    buffer = ""
+    end = False
+    chunk_size = 65536
+
+    def extend(size=65536):
+        nonlocal buffer, end
+        chunk = stream.read(size)
+        end = not chunk
+        buffer += chunk
+
+    def next_token():
+        nonlocal buffer
+        while not end and not buffer.strip():
+            buffer = ""
+            extend()
+        buffer = buffer.lstrip()
+        return buffer[:1]
+
+    if next_token() != "[":
+        raise ValueError("Expected a tape array")
+    buffer = buffer[1:]
+    if next_token() == "]":
+        if buffer[1:].strip():
+            raise ValueError("Unexpected data after tape")
+        while extra := stream.read(65536):
+            if extra.strip():
+                raise ValueError("Unexpected data after tape")
+        return
+    while next_token():
+        if not buffer.startswith("{"):
+            raise ValueError("Expected a tape session")
+        read_size = chunk_size
+        while True:
+            try:
+                value, consumed = decoder.raw_decode(buffer)
+                break
+            except json.JSONDecodeError:
+                if end:
+                    raise
+                extend(read_size)
+                read_size = min(read_size * 2, 4 * 1024 * 1024)
+        yield value
+        buffer = buffer[consumed:]
+        token = next_token()
+        if token == "]":
+            if buffer[1:].strip():
+                raise ValueError("Unexpected data after tape")
+            while extra := stream.read(65536):
+                if extra.strip():
+                    raise ValueError("Unexpected data after tape")
+            return
+        if token != ",":
+            raise ValueError("Expected another tape session")
+        buffer = buffer[1:]
+    raise ValueError("Truncated tape")
+
+
 def decisions(source, tape):
     output = []
     for session in tape:

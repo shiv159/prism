@@ -92,30 +92,6 @@ def settings(raw):
     return rms
 
 
-def from_definition(rule):
-    if (
-        rule.underlying != "NIFTY"
-        or rule.product != "MIS"
-        or rule.strike_offset != 0
-        or rule.expiry_policy != "nearest_verified"
-    ):
-        raise ValueError("Expected NIFTY MIS ATM premium strategy")
-    return settings(
-        dict(
-            lots=rule.lots,
-            stop_loss_pct=float(rule.option_sl_pct * 100),
-            target_pct=float(rule.option_target_pct * 100),
-            overall_stop_loss=float(rule.overall_sl_mtm),
-            max_daily_loss=float(rule.max_daily_loss),
-            max_trades_per_day=rule.max_trades_per_day,
-            entry_until=rule.entry_until,
-            exit_at=rule.exit_at,
-            fee_reserve=float(rule.fee_reserve),
-            slippage_reserve=float(rule.slippage_reserve),
-        )
-    )
-
-
 def history(client, sid, day):
     reply = client.strategyruns(strategy_id=sid, limit=100)
     if reply["status"] != "success" or not isinstance(reply["data"], list):

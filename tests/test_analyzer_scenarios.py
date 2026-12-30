@@ -7,16 +7,11 @@ import pandas as pd
 import pytest
 
 from prism import plugin_offline, plugin_replay
-from prism.backtest.portfolio import run_portfolio_backtest
-from prism.core.registry import build_strategy_instance, load_strategy_registry
 from prism.plugin_runtime import inspect_plugin
 from prism.rms import settings
 
-RULES = load_strategy_registry(Path("config/strategies.yaml")).strategies
-
-
 @pytest.mark.parametrize(
-    "name", ["ema_cross", "momentum", "ema_nifty_1m", "orb_nifty_1m"]
+    "name", ["ema_cross", "momentum", "ema_tunable", "momentum_tunable", "orb_nifty_1m"]
 )
 @pytest.mark.parametrize("side", ["CE", "PE"])
 @pytest.mark.parametrize("outcome", ["stop", "target"])
@@ -57,39 +52,22 @@ def test_signal_to_exit(name, side, outcome):
     options.loc[21, "low" if outcome == "stop" else "high"] = (
         70 if outcome == "stop" else 150
     )
-    if name.endswith("_1m"):
-        (definition,) = [item for item in RULES if item.id == name]
-        rule = build_strategy_instance(definition, day)
-        assert [(s.ts, s.side) for s in rule.evaluate_session(spot)] == [
-            (spot.ts[20], side)
-        ]
-        result = run_portfolio_backtest(
-            spot,
-            options,
-            [rule],
-            capital=50000.0,
-            slippage_ticks=0,
-            exit_mode="premium",
+    source = Path("strategies", name + ".py").read_text()
+    data = (
+        dict(execution={}, capital=50000),
+        day,
+        day,
+        50,
+        spot,
+        options,
+        len(spot),
+    )
+    with patch.object(plugin_replay, "_sessions", return_value=[data]):
+        result = plugin_replay.replay(
+            source, "synthetic", settings(inspect_plugin(source)["rms"])
         )
-        (trade,) = result.all_trades
-        assert outcome in trade["exit_reason"]
-    else:
-        source = Path("strategies", name + ".py").read_text()
-        data = (
-            dict(execution={}, capital=50000),
-            day,
-            day,
-            50,
-            spot,
-            options,
-            len(spot),
-        )
-        with patch.object(plugin_replay, "_sessions", return_value=[data]):
-            result = plugin_replay.replay(
-                source, "synthetic", settings(inspect_plugin(source)["rms"])
-            )
-        assert plugin_offline.decisions(source, result["tape"]) == result["decisions"]
-        assert result["decisions"] == [dict(ts=spot.ts[20], side=side)]
-        (trade,) = result["trades"]
-        assert outcome in trade["reason"]
+    assert plugin_offline.decisions(source, result["tape"]) == result["decisions"]
+    assert result["decisions"] == [dict(ts=spot.ts[20], side=side)]
+    (trade,) = result["trades"]
+    assert outcome in trade["reason"]
     assert trade["entry_ts"] == trade["exit_ts"] == spot.ts[21]

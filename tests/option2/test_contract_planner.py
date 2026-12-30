@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 import pytest
 
+from prism.core.decisions import SpotSignal
 from prism.data.contract_planner import (
     ExpiryVerification,
     UnverifiedExpiryError,
@@ -29,7 +30,12 @@ def _ts(day: str, hh: int, mm: int) -> int:
     return int(datetime(y, m, d, hh, mm, tzinfo=IST).timestamp())
 
 
-def _orb_spot_session(day: str = "2026-03-09") -> pd.DataFrame:
+def _signal_after_price_rise(session: pd.DataFrame) -> list[SpotSignal]:
+    row = session.loc[session["close"] > 25000].iloc[0]
+    return [SpotSignal(int(row.ts), 1, "CE", 25000, float(row.close), 24990, 25080, "test")]
+
+
+def _spot_session(day: str = "2026-03-09") -> pd.DataFrame:
     """Synthetic 30-bar session starting 09:15 IST with a clear CE breakout and upward drift."""
     rows = []
     # 09:15..09:29 (15 bars): range high=25010, low=24990, closes=25000.
@@ -44,7 +50,7 @@ def _orb_spot_session(day: str = "2026-03-09") -> pd.DataFrame:
                 "volume": 100.0,
             }
         )
-    # 09:30: breakout bar close=25020 -> ORB CE signal (strike 25000, stop=24990, target=25080).
+    # 09:30: breakout bar close=25020 -> CE signal (strike 25000, stop=24990, target=25080).
     # 09:31: entry bar close=25055 -> ATM=25050, dhan_rel_strike=-1.
     # 09:32: hold bar close=25100 -> hits target 25080! exit_signal_ts=09:32, ATM=25100, rel=-2.
     # 09:33: exit fill bar close=25110 -> ATM=25100, rel=-2.
@@ -125,10 +131,10 @@ def test_dhan_offset_sign_and_symbol_format() -> None:
 
 
 def test_signal_manifest_tracks_fixed_strike_with_plus_minus_one_padding() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     candidates = generate_candidate_signals(
         spot,
-        strategies=(("ORB", "orb"),),
+        strategies={"test": _signal_after_price_rise},
         offset_pad=1,
         max_offset=10,
         expiry_registry=_verified_registry("2026-03-09", "2026-03-10"),
@@ -164,12 +170,12 @@ def test_signal_manifest_tracks_fixed_strike_with_plus_minus_one_padding() -> No
 
 
 def test_signal_manifest_flags_out_of_range_clamping_beyond_atm_10() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     # Push 09:31 close far above entry strike so required offset drops below ATM-10.
     spot.loc[spot["ts"] == _ts("2026-03-09", 9, 31), ["open", "high", "low", "close"]] = [
         25600.0, 25610.0, 25595.0, 25600.0
     ]
-    candidates = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), offset_pad=1, max_offset=10)
+    candidates = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, offset_pad=1, max_offset=10)
     sig = candidates.iloc[0]
     assert sig["min_dhan_rel_strike"] < -10
     assert sig["padded_min_rel"] == -10
@@ -254,9 +260,9 @@ def test_attach_verified_expiries_blocks_unverified_and_mismatched_rows() -> Non
 
 
 def test_coverage_report_separates_entry_intermediate_and_exit_gaps() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     registry = _verified_registry("2026-03-09", "2026-03-10")
-    candidates = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), expiry_registry=registry)
+    candidates = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, expiry_registry=registry)
 
     # Provide entry (09:31) and exit_fill (09:33), omit intermediate (09:32).
     raw = pd.DataFrame(
@@ -287,7 +293,7 @@ def test_coverage_report_separates_entry_intermediate_and_exit_gaps() -> None:
         [raw, pd.DataFrame([_rolling_row(_ts("2026-03-09", 9, 32), 25000.0, 25100.0, close=145.0, rel_strike=-2)])],
         ignore_index=True,
     )
-    unver_cands = generate_candidate_signals(spot, strategies=(("ORB", "orb"),))
+    unver_cands = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise})
     rep_unver, sum_unver = build_coverage_report(unver_cands, raw_full, spot, expiry_registry=None)
     assert bool(rep_unver.iloc[0]["continuous_available"]) is True
     assert bool(rep_unver.iloc[0]["expiry_verified"]) is False
@@ -296,7 +302,7 @@ def test_coverage_report_separates_entry_intermediate_and_exit_gaps() -> None:
 
 
 def test_reconstruct_verified_contracts_reuses_rebuild_and_excludes_synthetic() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     registry = _verified_registry("2026-03-09", "2026-03-10")
 
     # Provide 09:31 and 09:33 (09:32 missing -> B76_SYNTH excluded), plus a spike at 09:34 (quarantined).
@@ -337,8 +343,8 @@ def test_reconstruct_verified_contracts_reuses_rebuild_and_excludes_synthetic() 
 
 
 def test_download_estimate_compares_signal_driven_against_fixed_bands() -> None:
-    spot = _orb_spot_session("2026-03-09")
-    candidates = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), offset_pad=1, max_offset=10)
+    spot = _spot_session("2026-03-09")
+    candidates = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, offset_pad=1, max_offset=10)
     manifest = build_signal_manifest(candidates, offset_pad=1, max_offset=10)
 
     # Simulate 2 cached slots inside ATM±4 on March 9.
@@ -391,19 +397,19 @@ def test_generate_candidate_signals_respects_entry_until_cutoff() -> None:
             }
         )
     spot = pd.DataFrame(rows)
-    with_cutoff = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), entry_until="15:00")
-    without_cutoff = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), entry_until=None)
+    with_cutoff = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, entry_until="15:00")
+    without_cutoff = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, entry_until=None)
     assert len(with_cutoff) == 0
     assert len(without_cutoff) >= 1
     assert without_cutoff.iloc[0]["entry_ist"] == "15:00"
 
 
 def test_coverage_flags_missing_minute_absent_from_both_spot_and_options() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     # Remove 09:32 from Spot AND omit 09:32 from rolling options!
     spot_gap = spot.loc[spot["ts"] != _ts("2026-03-09", 9, 32)].reset_index(drop=True)
     registry = _verified_registry("2026-03-09", "2026-03-10")
-    candidates = generate_candidate_signals(spot_gap, strategies=(("ORB", "orb"),), expiry_registry=registry)
+    candidates = generate_candidate_signals(spot_gap, strategies={"test": _signal_after_price_rise}, expiry_registry=registry)
     assert len(candidates) == 1
     sig = candidates.iloc[0]
     assert sig["entry_ts"] == _ts("2026-03-09", 9, 31)
@@ -429,9 +435,9 @@ def test_coverage_flags_missing_minute_absent_from_both_spot_and_options() -> No
 
 
 def test_coverage_rejects_conflicting_expiry_on_raw_rolling_rows() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     registry = _verified_registry("2026-03-09", "2026-03-10")
-    candidates = generate_candidate_signals(spot, strategies=(("ORB", "orb"),), expiry_registry=registry)
+    candidates = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise}, expiry_registry=registry)
     raw_bad = pd.DataFrame(
         [
             _rolling_row(_ts("2026-03-09", 9, 31), 25000.0, 25055.0, close=120.0, rel_strike=-1),
@@ -469,7 +475,7 @@ def test_scheduled_exit_uses_candle_close_matching_openalgo() -> None:
             }
         )
     spot = pd.DataFrame(rows)
-    candidates = generate_candidate_signals(spot, strategies=(("ORB", "orb"),))
+    candidates = generate_candidate_signals(spot, strategies={"test": _signal_after_price_rise})
     assert len(candidates) == 1
     sig = candidates.iloc[0]
     assert sig["exit_reason"] == "scheduled"
@@ -479,11 +485,11 @@ def test_scheduled_exit_uses_candle_close_matching_openalgo() -> None:
 
 
 def test_truncated_session_never_falls_back_to_signal_candle_for_exit_fill() -> None:
-    spot = _orb_spot_session("2026-03-09")
+    spot = _spot_session("2026-03-09")
     # Truncate immediately after target bar 09:32 (no 09:33 bar!).
     spot_trunc = spot.loc[spot["ts"] <= _ts("2026-03-09", 9, 32)].reset_index(drop=True)
     registry = _verified_registry("2026-03-09", "2026-03-10")
-    candidates = generate_candidate_signals(spot_trunc, strategies=(("ORB", "orb"),), expiry_registry=registry)
+    candidates = generate_candidate_signals(spot_trunc, strategies={"test": _signal_after_price_rise}, expiry_registry=registry)
     assert len(candidates) == 1
     sig = candidates.iloc[0]
     assert sig["exit_signal_ts"] == _ts("2026-03-09", 9, 32)

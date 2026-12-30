@@ -139,9 +139,16 @@ def validate_cutoffs(
     square_off_cutoff: str,
     *,
     entry_until: str | None = None,
+    session_grid: range | None = None,
 ) -> tuple[time, time]:
     t_exit = parse_hhmm(exit_at, "exit_at")
     t_cutoff = parse_hhmm(square_off_cutoff, "square_off_cutoff")
+    if session_grid is not None:
+        first, end = map(ts_to_ist_time, (session_grid.start, session_grid.stop))
+        entry = parse_hhmm(entry_until, "entry_until") if entry_until is not None else None
+        if not (first < t_exit < t_cutoff < end and (entry is None or first < entry < t_exit)):
+            raise ValueError("Trading cutoffs must fit inside verified session hours")
+        return t_exit, t_cutoff
     if t_exit > MAX_EXIT_AT:
         raise ValueError(f"exit_at must be <= 15:05 IST (got {exit_at})")
     if t_cutoff > MAX_SQUARE_OFF_CUTOFF:
@@ -221,9 +228,31 @@ def evaluate_exit_trigger(
     )
 
 
-def entry_block(strategy, signal_ts, fill_ts, trades, pnl):
-    """Use the next minute only, with limits scoped to the current session."""
-    if fill_ts != signal_ts + MINUTE_SECONDS or ts_to_ist_date(
+def validate_entry_delay(entry_delay) -> int:
+    """Require a non-negative integer bar delay (excluding booleans)."""
+    if type(entry_delay) is not int or entry_delay < 0:
+        raise ValueError("entry_delay must be a non-negative integer")
+    return entry_delay
+
+
+REPLAY_MODES = ("strict", "rms_simulation")
+
+
+def validate_replay_mode(replay_mode: str | None) -> str:
+    """Require 'strict' (abort on unfunded entry) or 'rms_simulation' (reject and continue)."""
+    if replay_mode is None:
+        return "strict"
+    if not isinstance(replay_mode, str) or replay_mode not in REPLAY_MODES:
+        raise ValueError(
+            f"replay_mode must be one of {REPLAY_MODES}, got {replay_mode!r}"
+        )
+    return replay_mode
+
+
+def entry_block(strategy, signal_ts, fill_ts, trades, pnl, *, entry_delay=0):
+    """Require the scheduled fill minute within the current session."""
+    entry_delay = validate_entry_delay(entry_delay)
+    if fill_ts != signal_ts + (1 + entry_delay) * MINUTE_SECONDS or ts_to_ist_date(
         signal_ts
     ) != ts_to_ist_date(fill_ts):
         return "missing_entry_minute"

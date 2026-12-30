@@ -6,14 +6,14 @@ import probe_sdk as sdk
 
 
 def test_offline_research_requires_explicit_live_disable():
-    strategy = dict(mode="research")
-    cfg = dict(mode_expected="sandbox", account=dict(capital=1), strategies=[strategy])
+    route = {}
+    cfg = dict(mode_expected="sandbox", account=dict(capital=1), routes=dict(analyzer=route))
     with pytest.raises(ValueError):
         cli.validate_config(cfg)
-    strategy["live_enabled"] = True
+    route["live_enabled"] = True
     with pytest.raises(ValueError):
         cli.validate_config(cfg)
-    strategy["live_enabled"] = False
+    route["live_enabled"] = False
     cli.validate_config(cfg)
 
 

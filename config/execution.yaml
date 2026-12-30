@@ -1,0 +1,17 @@
+# Prism MVP configuration (Gate 1: HOLD -- sandbox only, live disabled)
+mode_expected: sandbox
+account:
+  capital: 50000
+execution:
+  brokerage_per_order: 20
+  slippage_ticks: 2
+  entry_until: "15:00"
+  exit_at: "15:05"
+  square_off_cutoff: "15:10"
+  rest_timeout_seconds: 5.0
+  max_quote_age_seconds: 5.0
+routes:
+  analyzer:
+    adapter: openalgo_rms
+    mode_expected: sandbox
+    live_enabled: false

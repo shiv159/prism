@@ -12,8 +12,12 @@ import pandas as pd
 from openalgo.backtest import calendar, reference
 from openalgo.backtest.data.quality import check_bars
 
-from prism.core.ema import evaluate_ema_crossover
-from prism.core.orb import evaluate_orb
+from pathlib import Path
+
+from prism.core.decisions import SpotSignal
+from prism.core.strike import resolve_option_strike
+from prism.plugin_runtime import Runtime
+
 
 MINUTE = pd.Timedelta(minutes=1)
 OHLCV = ["open", "high", "low", "close", "volume"]
@@ -92,13 +96,29 @@ def session_plan(day, expiry):
 
 
 def signal_schedule(rule, sessions):
-    """Evaluate each causal core once per day. Publish only at the bar close."""
-    evaluate = {"orb": evaluate_orb, "ema": evaluate_ema_crossover}[rule.kind]
-    return {
-        pd.Timestamp(sig.ts, unit="s", tz=IST) + MINUTE: sig
-        for frame in sessions.values()
-        for sig in evaluate(frame, strike_offset=rule.offset)
-    }
+    """Feed completed prefixes to the shipping plugins. Spot exits are SDK probe fixtures."""
+    filename = {"orb": "orb_nifty_1m.py", "ema": "ema_tunable.py"}[rule.kind]
+    source = (Path(__file__).resolve().parents[1] / "strategies" / filename).read_text(encoding="utf-8")
+    signals = {}
+    for frame in sessions.values():
+        runtime = Runtime(source, None)
+        for i, ts in enumerate(frame.ts):
+            prefix = frame.iloc[:i + 1]
+            side = runtime.step(int(ts), prefix)
+            if not side:
+                continue
+            direction = 1 if side == "CE" else -1
+            close = float(prefix.close.iat[-1])
+            if rule.kind == "orb":
+                opening = prefix.iloc[:15]
+                stop = opening.low.min() if direction == 1 else opening.high.max()
+            else:
+                stop = close * (1 - direction * 0.002)
+            strike = resolve_option_strike(close, 50, side, rule.offset)
+            signals[pd.Timestamp(ts, unit="s", tz=IST) + MINUTE] = SpotSignal(
+                int(ts), direction, side, strike, close, stop, close + 2 * (close - stop), rule.kind
+            )
+    return signals
 
 
 def _adapter(rule, sessions, symbols, expiries, events, plans):

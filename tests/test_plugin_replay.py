@@ -446,3 +446,146 @@ def test_multiple_skipped_boundaries_prior_peak_and_target_ordering():
         True,
         False,
     ) == (115.0, "trailing_stop")
+
+
+def test_entry_affordability_includes_estimated_fees(monkeypatch):
+    data = sample()
+    premium = 100.1 * 65
+    monkeypatch.setattr(sim, "_sessions", lambda path: [data])
+    data[0]["capital"] = round(premium + 1, 2)
+    with pytest.raises(ValueError, match="Insufficient capital"):
+        sim.replay(SOURCE, "manifest.json", DEFAULTS)
+
+    fee = sim.option_entry_cost(100.1, 65, trade_date="2026-03-02")
+    data[0]["capital"] = round(premium + fee, 2)
+    result = sim.replay(SOURCE, "manifest.json", DEFAULTS)
+    assert result["trades"][0]["entry_price"] == 100.10
+
+    # The saved signal identifies the decision that actually opened this trade.
+    trade = result["trades"][0]
+    assert trade["decision_ts"] < trade["entry_ts"]
+    assert {"ts": trade["decision_ts"], "side": trade["side"]} in result["decisions"]
+
+
+def test_entry_delay_validation_and_delayed_fill(monkeypatch):
+    prep, day, expiry, step, bars, options, _ = sample()
+    ts3 = int(bars.ts.iat[-1]) + 60
+    bars = pd.concat([bars, bars.iloc[[-1]].assign(ts=ts3)], ignore_index=True)
+    options = pd.concat([options, options.iloc[[-1]].assign(ts=ts3, low=70.0, high=150.0)], ignore_index=True)
+    prep["execution"]["research_entry_delay"] = 1
+    data = (prep, day, expiry, step, bars, options, len(bars))
+    monkeypatch.setattr(sim, "_sessions", lambda path: [data])
+    result = sim.replay(SOURCE, "manifest.json", DEFAULTS)
+    trade = result["trades"][0]
+    assert trade["entry_ts"] == trade["decision_ts"] + 120
+
+    for bad in (-1, True, 1.5):
+        data[0]["execution"]["research_entry_delay"] = bad
+        with pytest.raises(ValueError, match="non-negative integer"):
+            sim.replay(SOURCE, "manifest.json", DEFAULTS)
+
+
+def test_offline_sessions_rejects_trailing_garbage_after_newline():
+    import io
+    from prism.plugin_offline import sessions
+
+    with pytest.raises(ValueError, match="Unexpected data after tape"):
+        list(sessions(io.StringIO("[{}]\ngarbage")))
+    with pytest.raises(ValueError, match="Unexpected data after tape"):
+        list(sessions(io.StringIO("[]\ngarbage")))
+
+
+def test_research_strike_rejects_nan_close_missing_delta_and_bool():
+    from types import SimpleNamespace
+    from prism.backtest.selection import research_strike
+
+    chain = {(24000, "CE"): SimpleNamespace(close=float("nan"), delta=None, delta_ts=None, iv=20.0)}
+    with pytest.raises(ValueError, match="Non-finite option close"):
+        research_strike({"kind": "premium", "band": 0, "target": 100.0}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")
+    with pytest.raises(ValueError, match="recorded delta"):
+        research_strike({"kind": "recorded_delta", "band": 0, "target": 0.5}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")
+    with pytest.raises(ValueError, match="real number"):
+        research_strike({"kind": "premium", "band": 0, "target": True}, chain, 1772425260, 24000, 24000, 50, "CE", "2026-03-10")
+
+
+MULTI_SIGNAL_SOURCE = """
+STRATEGY = {"id":"multi","version":"1"}
+RMS = {"max_trades_per_day": 3, "overall_stop_loss": 2000, "max_daily_loss": 10000}
+PERSISTENT_STATE = {"step": 0}
+def evaluate(client, df, state, now):
+    step = state.get("step", 0)
+    state["step"] = step + 1
+    if step == 0:
+        return "CE"
+    if step == 2:
+        return "PE"
+    return None
+"""
+
+
+def test_rms_simulation_rejects_unaffordable_entry_and_continues(monkeypatch):
+    ts = 1772423100
+    bars = pd.DataFrame(
+        dict(
+            open=25000.0,
+            high=25010.0,
+            low=24990.0,
+            close=25000.0,
+            volume=1.0,
+            ts=[ts + 60 * i for i in range(5)],
+        )
+    )
+    options = pd.DataFrame(
+        [
+            # Bar 1: CE costs 200.1 * 65 = 13006.5 + fee (> 10000 capital) -> rejected.
+            dict(ts=ts + 60, strike=25000, opt_type="CE", lot_size=65, tick_size=0.05,
+                 open=200.0, low=199.0, high=201.0, close=200.0, oi=100, iv=20.0, volume=10.0),
+            # Bar 3: PE costs 100.1 * 65 = 6506.5 + fee (<= 10000 capital) -> filled.
+            dict(ts=ts + 180, strike=25000, opt_type="PE", lot_size=65, tick_size=0.05,
+                 open=100.0, low=99.0, high=110.0, close=105.0, oi=100, iv=20.0, volume=10.0),
+            # Bar 4: PE hits stop_loss (75.0 <= 80.08).
+            dict(ts=ts + 240, strike=25000, opt_type="PE", lot_size=65, tick_size=0.05,
+                 open=104.0, low=75.0, high=105.0, close=80.0, oi=100, iv=20.0, volume=10.0),
+        ]
+    )
+    prep = dict(execution=dict(slippage_ticks=2, replay_mode="rms_simulation"), capital=10000)
+    monkeypatch.setattr(sim, "_sessions", lambda path: [(prep, "2026-03-02", "2026-03-02", 50, bars, options, 5)])
+
+    result = sim.replay(MULTI_SIGNAL_SOURCE, "manifest.json", DEFAULTS)
+    assert result["replay_mode"] == "rms_simulation"
+    assert len(result["rejected_entries"]) == 1
+    rej = result["rejected_entries"][0]
+    assert rej["decision_ts"] == ts
+    assert rej["ts"] == ts + 60
+    assert rej["session_date"] == "2026-03-02"
+    assert rej["symbol"] == "NIFTY02MAR2625000CE"
+    assert rej["reason"] == "insufficient_capital"
+    assert rej["required_capital"] > rej["available_capital"] == 10000.0
+    assert rej["shortfall"] == round(rej["required_capital"] - rej["available_capital"], 2)
+
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["side"] == "PE"
+    summary = result["execution_summary"]
+    assert summary["mode"] == "rms_simulation"
+    assert summary["total_signals"] == 2
+    assert summary["attempted_entries"] == 2
+    assert summary["filled_entries"] == 1
+    assert summary["rejected_entries"] == 1
+    assert summary["entry_acceptance_pct"] == 50.0
+    assert summary["max_required_capital"] == rej["required_capital"]
+    assert summary["min_available_capital_on_reject"] == 10000.0
+    assert summary["max_shortfall"] == rej["shortfall"]
+    assert summary["peak_deployed_capital"] > 6500.0
+    assert summary["max_utilization_pct"] > 65.0
+    assert result["sensitivity"]["rejected_entries"] == 1
+    assert any("rejected 1 unaffordable entry" in w for w in result["warnings"])
+
+    # Strict mode remains default and aborts on the same unaffordable entry.
+    prep["execution"]["replay_mode"] = "strict"
+    with pytest.raises(ValueError, match="Insufficient capital"):
+        sim.replay(MULTI_SIGNAL_SOURCE, "manifest.json", DEFAULTS)
+
+    # Invalid replay_mode fails closed.
+    prep["execution"]["replay_mode"] = "bogus"
+    with pytest.raises(ValueError, match="replay_mode"):
+        sim.replay(MULTI_SIGNAL_SOURCE, "manifest.json", DEFAULTS)
