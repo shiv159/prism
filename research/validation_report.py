@@ -11,7 +11,9 @@ from research.experiments import end_month, shift
 from research.optimize import DEFAULT_WEIGHTS, rank
 from research.parameters import declaration
 from research.service import metrics, read, run_backtest
-from research.validation import analyze, capture, trade_metrics
+from research.validation import (
+    DEFAULT_SIMULATION, analyze, capture, trade_metrics, trade_shuffle_monte_carlo,
+)
 
 
 def trial(folder):
@@ -220,13 +222,23 @@ def build_report(root, target, source_job, profile, progress):
                 {
                     "parameters": row["parameters"],
                     "pnl": sum(pnl for _, pnl in row["trades"]),
-                    "drawdown": trade_metrics(row, days)["drawdown"],
+                    "drawdown": tm["drawdown"],
+                    "profit_factor": tm["profit_factor"],
                 }
                 for row in records if row["daily_returns"] is not None
+                for tm in (trade_metrics(row, days),)
             ]
             neighbors = adjacent_variants(details["parameters"], details["parameter_grid"])
             details["stability"] = (sum(row["pnl"] > 0 for row in neighbors) / len(neighbors)
                                     if neighbors else None)
+            details["sensitivity"] = sensitivity_profile(
+                details["performance"]["profit_factor"], neighbors
+            )
+            sim = DEFAULT_SIMULATION | (profile.get("simulation") or {})
+            details["trade_shuffle"] = trade_shuffle_monte_carlo(
+                [pnl for day, pnl in winner["trades"] if day in days],
+                winner["capital"], sim["monte_carlo"], sim["seed"],
+            )
             details["concentration"] = sum(sorted(winner["daily_returns"], reverse=True)[:5])
             if label in ("Backtest", "training", "Four-year development"):
                 details["stress"] = stress_tests(root, target / "stress", winner, progress)
@@ -253,6 +265,47 @@ def build_report(root, target, source_job, profile, progress):
             "profile": profile, "windows": reports, "holdout": holdout_status,
             "folds": [{k: v for k, v in fold.items() if k != "selection"}
                       for fold in saved.get("folds", [])]}
+
+
+def sensitivity_profile(selected_pf, neighbors):
+    """Classify immediate parameter neighborhood as Plateau, Spike, or Unprofitable."""
+    sel_pf = float(selected_pf) if (isinstance(selected_pf, (int, float))
+                                    and not isinstance(selected_pf, bool)
+                                    and isfinite(selected_pf)) else None
+    if not neighbors:
+        return {"classification": "Insufficient", "selected_pf": sel_pf,
+                "neighbor_count": 0, "profitable_neighbors": 0,
+                "mean_neighbor_pf": None, "min_neighbor_pf": None,
+                "pf_retention": None, "reason": "No adjacent grid neighbors"}
+    profitable = sum(row["pnl"] > 0 for row in neighbors)
+    pfs = [float(row["profit_factor"]) for row in neighbors
+           if (isinstance(row.get("profit_factor"), (int, float))
+               and not isinstance(row.get("profit_factor"), bool)
+               and isfinite(row["profit_factor"]))]
+    mean_pf = sum(pfs) / len(pfs) if pfs else None
+    min_pf = min(pfs) if pfs else None
+    retention = (mean_pf / sel_pf) if (sel_pf is not None and sel_pf > 0 and mean_pf is not None) else None
+    if sel_pf is None or sel_pf <= 1.0:
+        classification = "Unprofitable"
+        reason = "Selected variant profit factor is at or below 1.0"
+    elif (retention is not None and retention >= 0.80
+          and profitable / len(neighbors) >= 0.75
+          and min_pf is not None and min_pf > 1.0):
+        classification = "Plateau"
+        reason = "Neighbors remain profitable with ≥80% mean PF retention"
+    else:
+        classification = "Spike"
+        reason = "Performance drops sharply or turns unprofitable at adjacent parameters"
+    return {
+        "classification": classification,
+        "selected_pf": sel_pf,
+        "neighbor_count": len(neighbors),
+        "profitable_neighbors": profitable,
+        "mean_neighbor_pf": mean_pf,
+        "min_neighbor_pf": min_pf,
+        "pf_retention": retention,
+        "reason": reason,
+    }
 
 
 def adjacent_variants(selected, rows):

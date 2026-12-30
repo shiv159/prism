@@ -267,3 +267,61 @@ def test_risk_profile_sortino_var_cvar_and_histogram():
     assert bad["sortino"] is None
     assert bad["var_95"] is None
     assert bad["histogram"] == []
+
+
+def test_trade_shuffle_monte_carlo_preserves_final_return_and_bounds():
+    from research.validation import trade_shuffle_monte_carlo
+
+    # Alternating wins/losses have low sequential DD, while clustered losses spike DD.
+    pnls = [1500.0, -1000.0] * 12
+    res = trade_shuffle_monte_carlo(pnls, 50000.0, repetitions=1000, seed=7)
+    assert res["reason"] is None
+    assert res["trades"] == 24
+    assert res["repetitions"] == 1000
+    assert res["final_return"] == pytest.approx(sum(pnls) / 50000.0)
+    assert res["drawdown_95"] >= res["drawdown_50"]
+    assert res["drawdown_worst"] >= res["drawdown_95"]
+    assert res["drawdown_worst"] > res["backtest_drawdown"]
+    assert res["worst_5_multiple"] == pytest.approx(res["drawdown_95"] / res["backtest_drawdown"])
+    assert res["worst_case_multiple"] == pytest.approx(res["drawdown_worst"] / res["backtest_drawdown"])
+    assert sum(count for _, count in res["histogram"]) == 1000
+
+    # All-positive trades: backtest DD is 0 so multiples are None.
+    wins = trade_shuffle_monte_carlo([500.0, 200.0, 300.0], 50000.0, repetitions=100, seed=1)
+    assert wins["backtest_drawdown"] == 0.0
+    assert wins["worst_5_multiple"] is None
+    assert wins["worst_case_multiple"] is None
+    assert sum(count for _, count in wins["histogram"]) == 100
+
+    empty = trade_shuffle_monte_carlo([], 50000.0, repetitions=100)
+    assert empty["backtest_drawdown"] is None
+    assert empty["histogram"] == []
+
+
+def test_sensitivity_profile_classifies_plateau_spike_and_unprofitable():
+    from research.validation_report import sensitivity_profile
+
+    plateau = sensitivity_profile(
+        1.42,
+        [{"pnl": 1200.0, "profit_factor": 1.34}, {"pnl": 1500.0, "profit_factor": 1.38}],
+    )
+    assert plateau["classification"] == "Plateau"
+    assert plateau["profitable_neighbors"] == 2
+    assert plateau["pf_retention"] == pytest.approx((1.36) / 1.42)
+
+    spike = sensitivity_profile(
+        1.50,
+        [{"pnl": -400.0, "profit_factor": 0.89}, {"pnl": 900.0, "profit_factor": 1.15}],
+    )
+    assert spike["classification"] == "Spike"
+    assert spike["min_neighbor_pf"] == pytest.approx(0.89)
+
+    unprof = sensitivity_profile(
+        0.75,
+        [{"pnl": -18000.0, "profit_factor": 0.64}, {"pnl": -23000.0, "profit_factor": 0.70}],
+    )
+    assert unprof["classification"] == "Unprofitable"
+    assert unprof["profitable_neighbors"] == 0
+
+    none_nb = sensitivity_profile(1.40, [])
+    assert none_nb["classification"] == "Insufficient"

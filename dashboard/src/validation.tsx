@@ -19,20 +19,35 @@ type RiskProfile = {
   mean_return: number | null, std_return: number | null,
   sessions: number, histogram: [number, number][],
 }
+type TradeShuffle = {
+  backtest_drawdown: number | null, drawdown_50: number | null,
+  drawdown_95: number | null, drawdown_worst: number | null,
+  worst_5_multiple: number | null, worst_case_multiple: number | null,
+  final_return: number | null, trades: number, repetitions: number,
+  histogram: [number, number][], reason?: string | null,
+}
+type SensitivityProfile = {
+  classification: 'Plateau' | 'Spike' | 'Unprofitable' | 'Insufficient',
+  selected_pf: number | null, neighbor_count: number, profitable_neighbors: number,
+  mean_neighbor_pf: number | null, min_neighbor_pf: number | null,
+  pf_retention: number | null, reason?: string | null,
+}
 type WindowReport = {
   label: string, start?: string, end?: string, sessions?: number, reason?: string,
   basis?: string,
   trial_count: number, usable_trials: number, preliminary?: boolean, parameters?: Record<string, number>,
   archived_attempts?: Record<string, number>,
-  performance?: { net_pnl: number, drawdown: number, trades: number }, stability?: number | null,
+  performance?: { net_pnl: number, drawdown: number, trades: number, profit_factor?: number | null },
+  stability?: number | null, sensitivity?: SensitivityProfile,
   concentration?: number, monthly_returns?: [string, number][],
   regimes?: Record<string, { sessions: number, return: number }>,
   stress?: { scenario: string, pnl: number | null, reason?: string }[],
   stress_baseline_delta?: number | null,
-  parameter_grid?: { parameters: Record<string, number>, pnl: number, drawdown?: number }[],
+  parameter_grid?: { parameters: Record<string, number>, pnl: number, drawdown?: number, profit_factor?: number | null }[],
   pbo?: { weighted?: Metric, sharpe?: Metric, reason?: string, shared?: Record<string, Metric> },
   dsr?: Metric, benchmarks?: Record<string, Metric>,
   risk_profile?: RiskProfile,
+  trade_shuffle?: TradeShuffle,
   monte_carlo?: { drawdown_95: number | null, bands: [number, number, number, number][], reason?: string }
 }
 type Report = {
@@ -206,9 +221,10 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
       {rows.map((r, i) => <option key={i} value={i}>{x} {r.parameters[x]} · {y} {r.parameters[y]}</option>)}
     </select></label>
     <p className="mono" role="status">{x} {row.parameters[x]} · {y} {row.parameters[y]} · <span className={row.pnl >= 0 ? 'pos' : 'neg'}>{fmtNum(row.pnl, rupee.format)}</span></p>
-    <details><summary>Exact values</summary><div className="scroll"><table><thead><tr><th>{x}</th><th>{y}</th><th className="num">Net P&amp;L</th></tr></thead>
+    <details><summary>Exact values</summary><div className="scroll"><table><thead><tr><th>{x}</th><th>{y}</th><th className="num">Net P&amp;L</th><th className="num">PF</th></tr></thead>
       <tbody>{rows.map((r, i) => <tr key={i}><td className="num">{r.parameters[x]}</td>
-        <td className="num">{r.parameters[y]}</td><td className={`num ${r.pnl >= 0 ? 'pos' : 'neg'}`}>{fmtNum(r.pnl, rupee.format)}</td></tr>)}</tbody></table></div></details>
+        <td className="num">{r.parameters[y]}</td><td className={`num ${r.pnl >= 0 ? 'pos' : 'neg'}`}>{fmtNum(r.pnl, rupee.format)}</td>
+        <td className="num">{isFiniteNum(r.profit_factor) ? r.profit_factor.toFixed(2) : '—'}</td></tr>)}</tbody></table></div></details>
   </section>
 }
 
@@ -228,7 +244,8 @@ function VariantScatter({ rows }: { rows: NonNullable<WindowReport['parameter_gr
           const item = idx !== undefined ? plotted[idx] : undefined
           if (!item) return ''
           const label = Object.entries(item.parameters).map(([k, v]) => `${k} ${v}`).join(', ') || 'Default'
-          return `${label}\nNet P&L: ${rupee.format(item.pnl)}\nMax DD: ${item.drawdown!.toFixed(2)}%`
+          const pf = isFiniteNum(item.profit_factor) ? `\nProfit factor: ${item.profit_factor.toFixed(2)}` : ''
+          return `${label}\nNet P&L: ${rupee.format(item.pnl)}\nMax DD: ${item.drawdown!.toFixed(2)}%${pf}`
         },
       },
       xAxis: { type: 'value', name: 'Max DD (%)', nameLocation: 'middle', nameGap: 28, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
@@ -476,6 +493,19 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
             <span className="kpi-sub">{isFiniteNum(win?.stability) ? assessment('stability', win!.stability, active.profile) : 'Need nearby grid variants'}</span>
           </dl>
           <dl className="kpi-card inset" style={{ margin: 0 }}>
+            <dt>Plateau vs. spike</dt>
+            <dd>
+              {win?.sensitivity ? <span className={`badge ${win.sensitivity.classification === 'Plateau' ? 'ok' : win.sensitivity.classification === 'Insufficient' ? '' : 'bad'}`}>
+                {win.sensitivity.classification}
+              </span> : 'Unavailable'}
+            </dd>
+            <span className="kpi-sub">
+              {win?.sensitivity?.neighbor_count
+                ? `PF ${isFiniteNum(win.sensitivity.selected_pf) ? win.sensitivity.selected_pf.toFixed(2) : 'n/a'} → avg ${isFiniteNum(win.sensitivity.mean_neighbor_pf) ? win.sensitivity.mean_neighbor_pf.toFixed(2) : 'n/a'}${isFiniteNum(win.sensitivity.pf_retention) ? ` (${percent(win.sensitivity.pf_retention)} retained)` : ''}`
+                : win?.sensitivity?.reason ?? 'Regenerate report to evaluate'}
+            </span>
+          </dl>
+          <dl className="kpi-card inset" style={{ margin: 0 }}>
             <dt>{bestLabel} contribution</dt>
             <dd>{isFiniteNum(win?.concentration) ? percent(win!.concentration) : 'Unavailable'}</dd>
             <span className="kpi-sub">Share of starting capital</span>
@@ -508,11 +538,15 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
                 xAxis: { type: 'value', name: 'Session', axisLine: chartAxisLine, axisLabel: chartText },
                 yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => percent(Number(v)) } },
                 tooltip: { ...chartTooltip, trigger: 'axis', valueFormatter: (v) => isFiniteNum(v) ? percent(v) : 'Unavailable' },
-                series: [5, 50, 95].map((p, i) => ({
-                  name: p + 'th pct', type: 'line', showSymbol: false,
-                  lineStyle: { color: i === 1 ? chartPalette.accent : i === 0 ? chartPalette.negative : chartPalette.positive, width: i === 1 ? 2 : 1.25 },
-                  data: win.monte_carlo!.bands.map(row => [row[0], row[i + 1]]),
-                })),
+                series: [5, 50, 95].map((p, i) => {
+                  const color = i === 1 ? chartPalette.accent : i === 0 ? chartPalette.negative : chartPalette.positive
+                  return {
+                    name: p + 'th pct', type: 'line', showSymbol: false,
+                    itemStyle: { color },
+                    lineStyle: { color, width: i === 1 ? 2 : 1.25 },
+                    data: win.monte_carlo!.bands.map(row => [row[0], row[i + 1]]),
+                  }
+                }),
               }} />
               <details><summary>Simulation percentiles</summary><div className="scroll"><table><thead><tr><th className="num">Session</th><th className="num">5th</th><th className="num">50th</th><th className="num">95th</th></tr></thead>
                 <tbody>{win.monte_carlo.bands.map(([session, ...values]) => <tr key={session}><th className="num">{session}</th>
@@ -522,6 +556,34 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         </div>
         {(win?.stress ?? []).filter(row => row.reason).map(row =>
           <p key={row.scenario} className="callout warn">{row.scenario} · {row.reason}</p>)}
+        {win?.trade_shuffle && <section className="chart" style={{ marginTop: 12 }}>
+          <div className="chart-head">
+            <span>Trade-order shuffle Monte Carlo</span>
+            <span className="mono muted">
+              {win.trade_shuffle.repetitions
+                ? `${win.trade_shuffle.repetitions.toLocaleString('en-IN')} shuffles · ${win.trade_shuffle.trades} trades`
+                : 'Unavailable'}
+            </span>
+          </div>
+          {win.trade_shuffle.reason ? <p className="muted">{win.trade_shuffle.reason}</p> : <>
+            <dl className="research-kpis" style={{ marginTop: 8 }}>
+              <div><dt>Backtest DD</dt><dd className={isFiniteNum(win.trade_shuffle.backtest_drawdown) && win.trade_shuffle.backtest_drawdown > 0 ? 'neg' : ''}>{fmtNum(win.trade_shuffle.backtest_drawdown, percent)}</dd></div>
+              <div><dt>Median DD (P50)</dt><dd className={isFiniteNum(win.trade_shuffle.drawdown_50) && win.trade_shuffle.drawdown_50 > 0 ? 'neg' : ''}>{fmtNum(win.trade_shuffle.drawdown_50, percent)}</dd></div>
+              <div><dt>Worst 5% DD (P95)</dt><dd className={isFiniteNum(win.trade_shuffle.drawdown_95) && win.trade_shuffle.drawdown_95 > 0 ? 'neg' : ''}>
+                {fmtNum(win.trade_shuffle.drawdown_95, percent)}
+                {isFiniteNum(win.trade_shuffle.worst_5_multiple) && <small className="muted mono" style={{ display: 'block', fontSize: 11 }}>{win.trade_shuffle.worst_5_multiple.toFixed(2)}× backtest</small>}
+              </dd></div>
+              <div><dt>Worst case DD</dt><dd className={isFiniteNum(win.trade_shuffle.drawdown_worst) && win.trade_shuffle.drawdown_worst > 0 ? 'neg' : ''}>
+                {fmtNum(win.trade_shuffle.drawdown_worst, percent)}
+                {isFiniteNum(win.trade_shuffle.worst_case_multiple) && <small className="muted mono" style={{ display: 'block', fontSize: 11 }}>{win.trade_shuffle.worst_case_multiple.toFixed(2)}× backtest</small>}
+              </dd></div>
+              <div><dt>Final return (fixed)</dt><dd className={isFiniteNum(win.trade_shuffle.final_return) ? (win.trade_shuffle.final_return >= 0 ? 'pos' : 'neg') : ''}>{fmtNum(win.trade_shuffle.final_return, percent)}</dd></div>
+            </dl>
+            <Bars title="Shuffled max-drawdown distribution"
+              rows={(win.trade_shuffle.histogram ?? []).map(([mid, count]) => [percent(mid), count])}
+              format={String} height={220} />
+          </>}
+        </section>}
       </>}
       {tab === 'Walk-Forward' && <>
         <Bars title="Forward quarter net P&L" rows={active.folds.map(f => [f.test_start, f.test?.net_pnl ?? null])} />

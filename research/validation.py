@@ -252,6 +252,59 @@ def monte_carlo(series, repetitions=10000, seed=42):
             "bands": [[int(i), *map(float, bands[:, n])] for n, i in enumerate(offsets)]}
 
 
+def trade_shuffle_monte_carlo(pnls, capital, repetitions=10000, seed=42):
+    """Shuffle closed-trade P&L order without replacement (final return stays invariant)."""
+    if isinstance(capital, bool) or not isfinite(capital) or capital <= 0:
+        return {"backtest_drawdown": None, "drawdown_50": None, "drawdown_95": None,
+                "drawdown_worst": None, "worst_5_multiple": None, "worst_case_multiple": None,
+                "final_return": None, "trades": 0, "repetitions": 0, "histogram": [],
+                "reason": "Capital must be finite and positive"}
+    vals = np.asarray(pnls, dtype=float)
+    if vals.size == 0 or not np.all(np.isfinite(vals)):
+        return {"backtest_drawdown": None, "drawdown_50": None, "drawdown_95": None,
+                "drawdown_worst": None, "worst_5_multiple": None, "worst_case_multiple": None,
+                "final_return": None, "trades": 0, "repetitions": 0, "histogram": [],
+                "reason": "Requires at least one finite closed trade"}
+    if isinstance(repetitions, bool) or repetitions < 1:
+        raise ValueError("repetitions must be a positive integer")
+    base_eq = np.r_[capital, capital + vals.cumsum()]
+    base_peak = np.maximum.accumulate(base_eq)
+    backtest_dd = float(np.where(base_peak > 0, (base_peak - base_eq) / base_peak, 1.0).max())
+    final_ret = float(vals.sum() / capital)
+
+    rng = np.random.default_rng(seed)
+    drawdowns = np.empty(repetitions, dtype=float)
+    chunk = 512
+    for start in range(0, repetitions, chunk):
+        draws = min(chunk, repetitions - start)
+        shuffled = rng.permuted(np.broadcast_to(vals, (draws, vals.size)).copy(), axis=1)
+        equity = np.column_stack([np.full(draws, float(capital)), capital + shuffled.cumsum(axis=1)])
+        peaks = np.maximum.accumulate(equity, axis=1)
+        drawdowns[start:start + draws] = np.where(peaks > 0, (peaks - equity) / peaks, 1.0).max(axis=1)
+
+    dd_50, dd_95 = map(float, np.percentile(drawdowns, [50, 95]))
+    dd_worst = float(drawdowns.max())
+    if np.ptp(drawdowns) == 0.0:
+        histogram = [[float(drawdowns[0]), int(repetitions)]]
+    else:
+        counts, edges = np.histogram(drawdowns, bins=20)
+        histogram = [[float((edges[i] + edges[i + 1]) / 2.0), int(count)]
+                     for i, count in enumerate(counts)]
+    return {
+        "backtest_drawdown": backtest_dd,
+        "drawdown_50": dd_50,
+        "drawdown_95": dd_95,
+        "drawdown_worst": dd_worst,
+        "worst_5_multiple": (dd_95 / backtest_dd) if backtest_dd > 0 else None,
+        "worst_case_multiple": (dd_worst / backtest_dd) if backtest_dd > 0 else None,
+        "final_return": final_ret,
+        "trades": int(vals.size),
+        "repetitions": int(repetitions),
+        "histogram": histogram,
+        "reason": None,
+    }
+
+
 def risk_profile(series):
     """Descriptive daily-return risk metrics: annualized Sortino, historical 95% VaR/CVaR, histogram."""
     arr = np.asarray(series, dtype=float)
