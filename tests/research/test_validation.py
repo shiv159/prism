@@ -325,3 +325,16 @@ def test_sensitivity_profile_classifies_plateau_spike_and_unprofitable():
 
     none_nb = sensitivity_profile(1.40, [])
     assert none_nb["classification"] == "Insufficient"
+
+
+def test_run_parameters_merges_yaml_defaults_and_request_overrides(tmp_path):
+    from api.app import _run_parameters
+
+    folder = tmp_path / "run"
+    folder.mkdir()
+    (folder / "strategy.yaml").write_text(
+        "strategies:\n  - id: ema_nifty_1m\n    parameters:\n      fast: 5\n      slow: 15\n      flag: true\n",
+        encoding="utf-8",
+    )
+    record = {"request": {"strategy": "ema_nifty_1m", "parameters": {"fast": 9}}}
+    assert _run_parameters(folder, record) == {"fast": 9, "slow": 15}

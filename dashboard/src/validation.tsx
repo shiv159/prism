@@ -123,8 +123,31 @@ function Evidence({ metric, name, method, profile, format = percent, expectedTot
   </tr>
 }
 
-function Bars({ title, rows, format = rupee.format, height = 240, horizontal = false }: {
+type MarkRef = { index: number, label: string, color: string }
+
+function closestBinIndex(points: [number, number][], target: number | null | undefined): number | null {
+  if (!isFiniteNum(target) || !points.length) return null
+  let best = 0
+  let bestDist = Math.abs(points[0][0] - target)
+  for (let i = 1; i < points.length; i++) {
+    const d = Math.abs(points[i][0] - target)
+    if (d < bestDist) { bestDist = d; best = i }
+  }
+  return best
+}
+
+function buildHistogramMarks(points: [number, number][], specs: { value: number | null | undefined, label: string, color: string }[]): MarkRef[] {
+  const raw: MarkRef[] = []
+  for (const s of specs) {
+    const idx = closestBinIndex(points, s.value)
+    if (idx !== null) raw.push({ index: idx, label: s.label, color: s.color })
+  }
+  return raw
+}
+
+function Bars({ title, rows, format = rupee.format, height = 240, horizontal = false, barColors, marks }: {
   title: string, rows: [string, number | null][], format?: (n: number) => string, height?: number, horizontal?: boolean,
+  barColors?: string[], marks?: MarkRef[],
 }) {
   if (!rows.length) return null
   const chartHeight = horizontal ? Math.max(height, rows.length * 30 + 44) : height
@@ -134,6 +157,35 @@ function Bars({ title, rows, format = rupee.format, height = 240, horizontal = f
     }
     return format(v)
   }
+  const sortedMarks = marks && marks.length ? [...marks].sort((a, b) => a.index - b.index) : []
+  const placedMarks: (MarkRef & { row: number })[] = []
+  for (const m of sortedMarks) {
+    let row = 0
+    while (placedMarks.some(p => p.row === row && Math.abs(p.index - m.index) < Math.max(3, Math.ceil(rows.length / 4)))) {
+      row += 1
+    }
+    placedMarks.push({ ...m, row })
+  }
+  const maxMarkRow = placedMarks.length ? Math.max(...placedMarks.map(m => m.row)) : -1
+  const markLine = placedMarks.length ? {
+    symbol: ['none', 'none'],
+    silent: true,
+    animation: false,
+    data: placedMarks.map(m => ({
+      xAxis: m.index,
+      lineStyle: { color: m.color, type: 'dashed' as const, width: 1.5 },
+      label: {
+        show: true,
+        formatter: m.label,
+        color: m.color,
+        fontFamily: chartText.fontFamily,
+        fontSize: 10,
+        position: 'end' as const,
+        distance: 5 + m.row * 14,
+        align: m.index <= 2 ? 'left' as const : m.index >= rows.length - 3 ? 'right' as const : 'center' as const,
+      },
+    })),
+  } : undefined
   const option = horizontal ? {
     ...chartBase,
     grid: { left: 176, right: 22, top: 14, bottom: 34 },
@@ -143,14 +195,14 @@ function Bars({ title, rows, format = rupee.format, height = 240, horizontal = f
     series: [{
       type: 'bar' as const,
       barMaxWidth: 18,
-      data: rows.map(([, value]) => isFiniteNum(value) ? {
+      data: rows.map(([, value], idx) => isFiniteNum(value) ? {
         value,
-        itemStyle: { color: value >= 0 ? chartPalette.accent : chartPalette.negative },
+        itemStyle: { color: barColors?.[idx] ?? (value >= 0 ? chartPalette.accent : chartPalette.negative) },
       } : null),
     }],
   } : {
     ...chartBase,
-    grid: { left: 72, right: 18, top: 20, bottom: rows.length <= 4 ? 44 : 54 },
+    grid: { left: 72, right: 20, top: placedMarks.length ? 28 + (maxMarkRow + 1) * 14 : 20, bottom: rows.length <= 4 ? 44 : 54 },
     xAxis: {
       type: 'category' as const, data: rows.map(([name]) => name), axisLine: chartAxisLine,
       axisLabel: { ...chartText, interval: rows.length <= 4 ? 0 : 'auto' as const, hideOverlap: rows.length > 4 }
@@ -160,9 +212,10 @@ function Bars({ title, rows, format = rupee.format, height = 240, horizontal = f
     series: [{
       type: 'bar' as const,
       barMaxWidth: 28,
-      data: rows.map(([, value]) => isFiniteNum(value) ? {
+      markLine,
+      data: rows.map(([, value], idx) => isFiniteNum(value) ? {
         value,
-        itemStyle: { color: value >= 0 ? chartPalette.accent : chartPalette.negative },
+        itemStyle: { color: barColors?.[idx] ?? (value >= 0 ? chartPalette.accent : chartPalette.negative) },
       } : null),
     }],
   }
@@ -175,7 +228,9 @@ function Bars({ title, rows, format = rupee.format, height = 240, horizontal = f
   </section>
 }
 
-export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parameter_grid']> }) {
+export function ParameterGrid({ rows, selectedParameters }: {
+  rows: NonNullable<WindowReport['parameter_grid']>, selectedParameters?: Record<string, number>,
+}) {
   const [choice, setChoice] = useState(0)
   const keys = Object.keys(rows[0]?.parameters ?? {}).filter(key =>
     new Set(rows.map(row => row.parameters[key])).size > 1)
@@ -189,6 +244,9 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
   const scale = Math.max(1, ...finitePnls.map(Math.abs))
   const safeIndex = Math.min(choice, rows.length - 1)
   const row = rows[safeIndex]
+  const compactInr = (v: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(v)
+  const isSelectedTile = (r: NonNullable<WindowReport['parameter_grid']>[number]) =>
+    !!selectedParameters && Object.keys(r.parameters).every(k => r.parameters[k] === selectedParameters[k])
   return <section className="chart">
     <div className="chart-head"><span>{title}</span><span className="muted mono">{x} × {y}</span></div>
     <Chart title="Parameter grid ranked by net P&L" onSelect={setChoice} height={270} option={{
@@ -198,9 +256,11 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
         ...chartTooltip,
         trigger: 'item',
         formatter: (params: unknown) => {
-          const data = (params as { data?: [number, number, number] })?.data
-          if (!data) return ''
-          return `${x}: ${xs[data[0]]}\n${y}: ${ys[data[1]]}\nNet P&L: ${fmtNum(data[2], rupee.format)}`
+          const idx = (params as { dataIndex?: number })?.dataIndex
+          const r = idx !== undefined ? rows[idx] : undefined
+          if (!r) return ''
+          const pf = isFiniteNum(r.profit_factor) ? `<br/>Profit factor: ${r.profit_factor.toFixed(2)}` : ''
+          return `${x}: ${r.parameters[x]}<br/>${y}: ${r.parameters[y]}<br/>Net P&amp;L: ${fmtNum(r.pnl, rupee.format)}${pf}`
         },
       },
       xAxis: { type: 'category', name: x, nameLocation: 'middle', nameGap: 26, data: xs.map(String), axisLine: chartAxisLine, axisLabel: chartText },
@@ -213,8 +273,27 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
       },
       series: [{
         type: 'heatmap',
-        data: rows.map(r => [xs.indexOf(r.parameters[x]), ys.indexOf(r.parameters[y]), r.pnl]),
-        itemStyle: { borderColor: '#121316', borderWidth: 2 },
+        data: rows.map(r => {
+          const selected = isSelectedTile(r)
+          return {
+            value: [xs.indexOf(r.parameters[x]), ys.indexOf(r.parameters[y]), r.pnl],
+            itemStyle: { borderColor: selected ? chartPalette.text : '#121316', borderWidth: selected ? 2.5 : 2 },
+          }
+        }),
+        label: {
+          show: xs.length * ys.length <= 36,
+          color: chartPalette.text,
+          fontFamily: chartText.fontFamily,
+          fontSize: xs.length * ys.length <= 9 ? 11 : 9,
+          lineHeight: 14,
+          formatter: (params: unknown) => {
+            const idx = (params as { dataIndex?: number })?.dataIndex
+            const r = idx !== undefined ? rows[idx] : undefined
+            if (!r || !isFiniteNum(r.pnl)) return ''
+            const pf = isFiniteNum(r.profit_factor) ? `\nPF ${r.profit_factor.toFixed(2)}` : ''
+            return `${compactInr(r.pnl)}${pf}`
+          },
+        },
       }],
     }} />
     <label>Inspect variant<select value={safeIndex} onChange={e => setChoice(Number(e.target.value))}>
@@ -228,14 +307,29 @@ export function ParameterGrid({ rows }: { rows: NonNullable<WindowReport['parame
   </section>
 }
 
-function VariantScatter({ rows }: { rows: NonNullable<WindowReport['parameter_grid']> }) {
+function VariantScatter({ rows, selectedParameters }: {
+  rows: NonNullable<WindowReport['parameter_grid']>, selectedParameters?: Record<string, number>,
+}) {
   const plotted = rows.filter(r => isFiniteNum(r.drawdown) && isFiniteNum(r.pnl))
   if (!plotted.length) return null
+  const showLabels = plotted.length <= 12
+  const isSelected = (r: NonNullable<WindowReport['parameter_grid']>[number]) =>
+    !!selectedParameters && Object.keys(r.parameters).every(k => r.parameters[k] === selectedParameters[k])
+  // Alternate top/bottom placement for horizontally close points so labels don't collide.
+  const orderedIndices = plotted.map((_, i) => i).sort((a, b) => plotted[a].drawdown! - plotted[b].drawdown!)
+  const labelPositions = new Map<number, 'top' | 'bottom'>()
+  const span = Math.max(1, Math.max(...plotted.map(r => r.drawdown!)) - Math.min(...plotted.map(r => r.drawdown!)))
+  orderedIndices.forEach((idx, pos) => {
+    if (pos === 0) { labelPositions.set(idx, 'top'); return }
+    const prevIdx = orderedIndices[pos - 1]
+    const close = Math.abs(plotted[idx].drawdown! - plotted[prevIdx].drawdown!) < span * 0.25
+    labelPositions.set(idx, close && labelPositions.get(prevIdx) === 'top' ? 'bottom' : 'top')
+  })
   return <section className="chart">
     <div className="chart-head"><span>Variants: drawdown vs. net P&amp;L</span><span className="muted mono">{plotted.length} variant{plotted.length === 1 ? '' : 's'}</span></div>
-    <Chart title="Variant closed-trade drawdown versus net P&L" height={260} option={{
+    <Chart title="Variant closed-trade drawdown versus net P&L" height={270} option={{
       ...chartBase,
-      grid: { left: 74, right: 20, top: 20, bottom: 50 },
+      grid: { left: 74, right: 36, top: 28, bottom: 56 },
       tooltip: {
         ...chartTooltip,
         trigger: 'item',
@@ -244,19 +338,36 @@ function VariantScatter({ rows }: { rows: NonNullable<WindowReport['parameter_gr
           const item = idx !== undefined ? plotted[idx] : undefined
           if (!item) return ''
           const label = Object.entries(item.parameters).map(([k, v]) => `${k} ${v}`).join(', ') || 'Default'
-          const pf = isFiniteNum(item.profit_factor) ? `\nProfit factor: ${item.profit_factor.toFixed(2)}` : ''
-          return `${label}\nNet P&L: ${rupee.format(item.pnl)}\nMax DD: ${item.drawdown!.toFixed(2)}%${pf}`
+          const pf = isFiniteNum(item.profit_factor) ? `<br/>Profit factor: ${item.profit_factor.toFixed(2)}` : ''
+          return `${label}<br/>Net P&amp;L: ${rupee.format(item.pnl)}<br/>Max DD: ${item.drawdown!.toFixed(2)}%${pf}`
         },
       },
-      xAxis: { type: 'value', name: 'Max DD (%)', nameLocation: 'middle', nameGap: 28, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
-      yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(Number(v)) } },
+      xAxis: { type: 'value', name: 'Max DD (%)', nameLocation: 'middle', nameGap: 32, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
+      yAxis: { type: 'value', scale: true, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(Number(v)) } },
       series: [{
         type: 'scatter',
-        symbolSize: 11,
-        data: plotted.map(r => ({
-          value: [r.drawdown!, r.pnl],
-          itemStyle: { color: r.pnl >= 0 ? chartPalette.positive : chartPalette.negative, borderColor: chartPalette.text, borderWidth: 0.75 },
-        })),
+        data: plotted.map((r, i) => {
+          const chosen = isSelected(r)
+          const labelText = Object.entries(r.parameters).map(([k, v]) => `${k}=${v}`).join(', ') || 'Default'
+          return {
+            value: [r.drawdown!, r.pnl],
+            symbolSize: chosen ? 14 : 10,
+            itemStyle: {
+              color: r.pnl >= 0 ? chartPalette.positive : chartPalette.negative,
+              borderColor: chosen ? chartPalette.text : '#121316',
+              borderWidth: chosen ? 2 : 1,
+            },
+            label: {
+              show: showLabels,
+              position: labelPositions.get(i) ?? 'top',
+              distance: 7,
+              color: chosen ? chartPalette.text : chartPalette.muted,
+              fontFamily: chartText.fontFamily,
+              fontSize: 10,
+              formatter: labelText,
+            },
+          }
+        }),
       }],
     }} />
   </section>
@@ -462,7 +573,17 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         </table></div>}
         <div className="grid">
           <Bars title="Monthly net returns" rows={win?.monthly_returns ?? []} format={percent} />
-          <Bars title="Daily return distribution" rows={(win?.risk_profile?.histogram ?? []).map(([mid, count]) => [percent(mid), count])} format={String} />
+          <Bars
+            title="Daily return distribution"
+            rows={(win?.risk_profile?.histogram ?? []).map(([mid, count]) => [percent(mid), count])}
+            barColors={(win?.risk_profile?.histogram ?? []).map(([mid]) => mid < 0 ? chartPalette.negative : chartPalette.accent)}
+            marks={buildHistogramMarks(win?.risk_profile?.histogram ?? [], [
+              { value: win?.risk_profile?.var_95, label: `VaR 95% (${isFiniteNum(win?.risk_profile?.var_95) ? percent(win!.risk_profile!.var_95!) : ''})`, color: chartPalette.negativeText },
+              { value: win?.risk_profile?.cvar_95, label: `CVaR 95%`, color: chartPalette.negative },
+              { value: win?.risk_profile?.mean_return, label: `Mean (${isFiniteNum(win?.risk_profile?.mean_return) ? percent(win!.risk_profile!.mean_return!) : ''})`, color: chartPalette.text },
+            ])}
+            format={String}
+          />
         </div>
         <section className="chart" style={{ marginTop: 12 }}>
           <div className="chart-head"><span>Compare strategy family</span></div>
@@ -514,10 +635,10 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         <div className="grid">
           <Bars title="Market regimes by NIFTY daily return"
             rows={Object.entries(win?.regimes ?? {}).map(([k, v]) => [`${k} (${v.sessions}d)`, v.return])} format={percent} />
-          <ParameterGrid key={`${active.source}:${win?.label}`} rows={win?.parameter_grid ?? []} />
+          <ParameterGrid key={`${active.source}:${win?.label}`} rows={win?.parameter_grid ?? []} selectedParameters={win?.parameters} />
         </div>
         <div style={{ marginTop: 12 }}>
-          <VariantScatter rows={win?.parameter_grid ?? []} />
+          <VariantScatter rows={win?.parameter_grid ?? []} selectedParameters={win?.parameters} />
         </div>
       </>}
       {tab === 'Stress Tests' && <>
@@ -530,28 +651,85 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
           <section className="chart">
             <div className="chart-head"><span>Monte Carlo return bands</span>
               <span className="mono muted">{isFiniteNum(win?.monte_carlo?.drawdown_95) ? `P95 DD ${percent(win!.monte_carlo!.drawdown_95)}` : 'Unavailable'}</span></div>
-            {win?.monte_carlo?.bands?.length ? <>
-              <Chart title="Simulated return percentile paths" height={240} option={{
+            {win?.monte_carlo?.bands?.length ? (() => {
+              const bands = win.monte_carlo!.bands
+              const minVal = Math.min(...bands.map(r => Math.min(r[1], r[2], r[3])))
+              // Shift strictly non-negative so ECharts stacks the 5th-95th envelope accurately across 0%.
+              const shift = minVal < 0 ? Math.ceil(-minVal * 5) / 5 : 0
+              return <>
+              <Chart title="Simulated return percentile confidence band" height={240} option={{
                 ...chartBase,
-                legend: { textStyle: chartText, top: 0 },
+                legend: { textStyle: chartText, top: 0, data: ['5th pct', '50th pct', '95th pct'] },
                 grid: { left: 66, right: 18, top: 34, bottom: 40 },
                 xAxis: { type: 'value', name: 'Session', axisLine: chartAxisLine, axisLabel: chartText },
-                yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => percent(Number(v)) } },
-                tooltip: { ...chartTooltip, trigger: 'axis', valueFormatter: (v) => isFiniteNum(v) ? percent(v) : 'Unavailable' },
-                series: [5, 50, 95].map((p, i) => {
-                  const color = i === 1 ? chartPalette.accent : i === 0 ? chartPalette.negative : chartPalette.positive
-                  return {
-                    name: p + 'th pct', type: 'line', showSymbol: false,
-                    itemStyle: { color },
-                    lineStyle: { color, width: i === 1 ? 2 : 1.25 },
-                    data: win.monte_carlo!.bands.map(row => [row[0], row[i + 1]]),
-                  }
-                }),
+                yAxis: {
+                  type: 'value',
+                  min: 0,
+                  axisLine: chartAxisLine,
+                  splitLine: chartSplitLine,
+                  axisLabel: { ...chartText, formatter: (v: number) => percent(Number(v) - shift) },
+                },
+                tooltip: {
+                  ...chartTooltip,
+                  trigger: 'axis',
+                  formatter: (params: unknown) => {
+                    const list = Array.isArray(params) ? params as { dataIndex?: number }[] : []
+                    const idx = list[0]?.dataIndex
+                    const row = idx !== undefined ? bands[idx] : undefined
+                    if (!row) return ''
+                    const [session, p5, p50, p95] = row
+                    return [
+                      `Session ${session}`,
+                      `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${chartPalette.positive};margin-right:6px"></span>95th pct: ${percent(p95)}`,
+                      `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${chartPalette.accent};margin-right:6px"></span>50th pct: ${percent(p50)}`,
+                      `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${chartPalette.negative};margin-right:6px"></span>5th pct: ${percent(p5)}`,
+                    ].join('<br/>')
+                  },
+                },
+                series: [
+                  {
+                    name: '5th pct',
+                    type: 'line',
+                    stack: 'mc-band',
+                    showSymbol: false,
+                    itemStyle: { color: chartPalette.negative },
+                    lineStyle: { color: chartPalette.negative, width: 1.25 },
+                    data: bands.map(row => [row[0], row[1] + shift]),
+                  },
+                  {
+                    name: 'Confidence band',
+                    type: 'line',
+                    stack: 'mc-band',
+                    showSymbol: false,
+                    silent: true,
+                    lineStyle: { opacity: 0 },
+                    areaStyle: { color: 'rgba(88, 191, 163, 0.14)' },
+                    tooltip: { show: false },
+                    data: bands.map(row => [row[0], row[3] - row[1]]),
+                  },
+                  {
+                    name: '95th pct',
+                    type: 'line',
+                    showSymbol: false,
+                    itemStyle: { color: chartPalette.positive },
+                    lineStyle: { color: chartPalette.positive, width: 1.25 },
+                    data: bands.map(row => [row[0], row[3] + shift]),
+                  },
+                  {
+                    name: '50th pct',
+                    type: 'line',
+                    showSymbol: false,
+                    itemStyle: { color: chartPalette.accent },
+                    lineStyle: { color: chartPalette.accent, width: 2.25 },
+                    data: bands.map(row => [row[0], row[2] + shift]),
+                  },
+                ],
               }} />
               <details><summary>Simulation percentiles</summary><div className="scroll"><table><thead><tr><th className="num">Session</th><th className="num">5th</th><th className="num">50th</th><th className="num">95th</th></tr></thead>
-                <tbody>{win.monte_carlo.bands.map(([session, ...values]) => <tr key={session}><th className="num">{session}</th>
+                <tbody>{bands.map(([session, ...values]) => <tr key={session}><th className="num">{session}</th>
                   {values.map((v, i) => <td key={i} className="num">{percent(v)}</td>)}</tr>)}</tbody></table></div></details>
-            </> : <p className="muted">{win?.monte_carlo?.reason ?? 'Monte Carlo bands are unavailable for this run.'}</p>}
+            </>
+            })() : <p className="muted">{win?.monte_carlo?.reason ?? 'Monte Carlo bands are unavailable for this run.'}</p>}
           </section>
         </div>
         {(win?.stress ?? []).filter(row => row.reason).map(row =>
@@ -581,6 +759,11 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
             </dl>
             <Bars title="Shuffled max-drawdown distribution"
               rows={(win.trade_shuffle.histogram ?? []).map(([mid, count]) => [percent(mid), count])}
+              marks={buildHistogramMarks(win.trade_shuffle.histogram ?? [], [
+                { value: win.trade_shuffle.backtest_drawdown, label: `Backtest (${isFiniteNum(win.trade_shuffle.backtest_drawdown) ? percent(win.trade_shuffle.backtest_drawdown) : ''})`, color: chartPalette.text },
+                { value: win.trade_shuffle.drawdown_95, label: `P95 (${isFiniteNum(win.trade_shuffle.drawdown_95) ? percent(win.trade_shuffle.drawdown_95) : ''})`, color: chartPalette.negativeText },
+                { value: win.trade_shuffle.drawdown_worst, label: 'Worst', color: chartPalette.negative },
+              ])}
               format={String} height={220} />
           </>}
         </section>}
@@ -627,6 +810,9 @@ export function ValidationLab({ jobs, initial }: { jobs: Job[], initial?: string
         {isFiniteNum(zeroBench?.observed) && <p className="muted mono">Observed best mean daily return · {percent(zeroBench!.observed)}</p>}
         <Bars title="Reality Check bootstrap · zero benchmark"
           rows={(zeroBench?.histogram ?? []).map(([x, y]) => [new Intl.NumberFormat('en-IN', { style: 'percent', maximumFractionDigits: 3 }).format(x), y])}
+          marks={buildHistogramMarks(zeroBench?.histogram ?? [], [
+            { value: zeroBench?.observed, label: `Observed (${isFiniteNum(zeroBench?.observed) ? percent(zeroBench!.observed!) : ''})`, color: chartPalette.text },
+          ])}
           format={String} />
       </>}
     </>}

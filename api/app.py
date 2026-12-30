@@ -13,6 +13,7 @@ from uuid import uuid4, UUID
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
+import yaml
 
 from prism.backtest.selection import validate_selector_target
 
@@ -515,6 +516,32 @@ def _comparison_settings(folder: Path, record: dict) -> tuple[float, int]:
     return float(capital), slippage
 
 
+def _run_parameters(folder: Path, record: dict) -> dict[str, float | int]:
+    from research.parameters import declaration
+
+    params: dict[str, float | int] = {}
+    yaml_path = folder / "strategy.yaml"
+    if yaml_path.is_file():
+        config = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        strat_id = record["request"]["strategy"]
+        definition = next((item for item in config.get("strategies", []) if item.get("id") == strat_id), None)
+        if definition and isinstance(definition.get("parameters"), dict):
+            params = {k: v for k, v in definition["parameters"].items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if not params:
+        scripts = list((folder / "plugins").glob("*.py"))
+        if len(scripts) == 1:
+            try:
+                declared = declaration(scripts[0].read_text(encoding="utf-8"))[1]
+                params = {k: v for k, v in declared.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            except (OSError, ValueError):
+                pass
+    overrides = record["request"].get("parameters") or {}
+    for k, v in overrides.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            params[k] = v
+    return params
+
+
 @app.post(PREFIX + "/comparisons")
 def compare(body: list[UUID]):
     if not 2 <= len(body) <= 10 or len(set(body)) != len(body):
@@ -545,6 +572,7 @@ def compare(body: list[UUID]):
             "strategy": row["request"]["strategy"],
             "capital": cap,
             "slippage_ticks": slip,
+            "parameters": _run_parameters(ROOT / "runs" / identity.hex, row),
             "comparison": row["comparison"],
         }
         for identity, row, (cap, slip) in zip(body, records, settings, strict=True)

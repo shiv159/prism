@@ -35,7 +35,7 @@ type Tape = { spot: Bar[], option: Bar[], entry_ts: number, exit_ts: number }
 type RankedRow = { id: string, parameters: Record<string, number>, net_pnl: number, drawdown: number, profit_factor: number | null, consistency: number, trades: number, stressed_pnl: number | null, verified?: boolean, score?: number, reasons?: string[] }
 type Selection = { ranked: RankedRow[], excluded: RankedRow[] }
 type Fold = { status: string, reason?: string, test_start: string, test_end: string, opening_cash: number, closing_cash?: number, test?: RankedRow, selection?: Selection }
-type ComparisonItem = { id: string, strategy: string, capital?: number, slippage_ticks?: number, comparison: Record<string, unknown> }
+type ComparisonItem = { id: string, strategy: string, capital?: number, slippage_ticks?: number, parameters?: Record<string, number>, comparison: Record<string, unknown> }
 type YamlStrategySummary = {
   decision_status: string
   decision_reasons: string[]
@@ -400,40 +400,223 @@ async function request<T>(route: string, body?: unknown, signal?: AbortSignal): 
   return data as T
 }
 
+function comparisonLabel(item: ComparisonItem, all: ComparisonItem[]) {
+  const short = item.id.slice(0, 8)
+  const sameStratCount = all.filter(other => other.strategy === item.strategy).length
+  const params = item.parameters ?? {}
+  const keys = Object.keys(params).sort()
+  if (sameStratCount > 1 && keys.length) {
+    const varying = keys.filter(k => new Set(all.filter(o => o.strategy === item.strategy).map(o => o.parameters?.[k])).size > 1)
+    const shown = varying.length ? varying : keys.slice(0, 3)
+    const desc = shown.map(k => `${k}=${params[k]}`).join(', ')
+    return `${strategyName(item.strategy)} (${desc}) · ${short}`
+  }
+  return `${strategyName(item.strategy)} · ${short}`
+}
+
 function ComparisonChart({ items }: { items: ComparisonItem[] }) {
-  const [series, setSeries] = useState<{ name: string, points: Point[] }[]>([])
+  const [series, setSeries] = useState<{ label: string, item: ComparisonItem, points: Point[] }[]>([])
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
     setSeries([]); setFailed(false)
     Promise.all(items.map(async item => ({
-      name: strategyName(item.strategy) + ' · ' + item.id.slice(0, 8),
+      label: comparisonLabel(item, items),
+      item,
       points: await request<Point[]>(`/runs/${encodeURIComponent(item.id)}/closed-equity`, undefined, controller.signal),
     }))).then(setSeries).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
   }, [items])
   if (failed) return <p role="status" className="muted">The equity curves are unavailable. Compare the saved results below.</p>
   if (!series.length) return <p role="status" className="muted">Loading equity curves…</p>
-  const allPoints = series.flatMap(item => item.points)
+  const allPoints = series.flatMap(entry => entry.points)
   if (!allPoints.length) return <p className="muted">No closed trades to chart.</p>
   const first = Math.min(...allPoints.map(point => point.ts)) - 60
-  return <section className="chart">
-    <div className="chart-head"><span>Multi-strategy cumulative closed-trade P&amp;L</span></div>
-    <Chart title="Cumulative closed-trade P&L by strategy" height={320} option={{
-      ...chartBase,
-      color: chartPalette.series,
-      legend: { textStyle: chartText, type: 'scroll', top: 0 },
-      grid: { left: 72, right: 18, top: 34, bottom: 50 },
-      xAxis: { type: 'time', axisLine: chartAxisLine, axisLabel: chartText },
-      yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: chartText },
-      tooltip: { ...chartTooltip, trigger: 'axis', valueFormatter: (v) => isFiniteNum(v) ? rupee.format(v) : '—' },
-      dataZoom: [{ type: 'inside', zoomOnMouseWheel: 'ctrl' }, { type: 'slider', height: 14, bottom: 8, borderColor: chartPalette.border, fillerColor: 'rgba(88,191,163,0.12)' }],
-      series: series.map(({ name, points }) => ({
-        type: 'line', name, showSymbol: false, step: 'end', lineStyle: { width: 1.75 },
-        data: [[first * 1000, 0], ...points.map(point => [point.ts * 1000, point.net_pnl])]
-      })),
-    }} />
-  </section>
+  const lineStyles: ('solid' | 'dashed' | 'dotted' | number[])[] = ['solid', 'dashed', 'dotted', [7, 3, 2, 3], [8, 4]]
+  const compactInr = (v: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(v)
+
+  const equitySeries = series.map(({ label, points }, i) => {
+    const color = chartPalette.series[i % chartPalette.series.length]
+    return {
+      type: 'line' as const,
+      name: label,
+      xAxisIndex: 0,
+      yAxisIndex: 0,
+      showSymbol: false,
+      step: 'end' as const,
+      itemStyle: { color },
+      lineStyle: { color, width: 1.9, type: lineStyles[i % lineStyles.length] },
+      data: [[first * 1000, 0], ...points.map(p => [p.ts * 1000, p.net_pnl])],
+    }
+  })
+
+  const ddSeries = series.map(({ label, item, points }, i) => {
+    const color = chartPalette.series[i % chartPalette.series.length]
+    const cap = isFiniteNum(item.capital) && item.capital > 0 ? item.capital : 0
+    let peak = 0
+    const ddData: [number, number][] = [[first * 1000, 0]]
+    for (const p of points) {
+      peak = Math.max(peak, p.net_pnl)
+      const denom = cap > 0 ? cap + peak : Math.max(1, Math.abs(peak))
+      ddData.push([p.ts * 1000, cap > 0 ? 100 * (p.net_pnl - peak) / denom : 0])
+    }
+    return {
+      type: 'line' as const,
+      name: label,
+      xAxisIndex: 1,
+      yAxisIndex: 1,
+      showSymbol: false,
+      step: 'end' as const,
+      itemStyle: { color },
+      lineStyle: { color, width: 1.4, type: lineStyles[i % lineStyles.length] },
+      areaStyle: { color, opacity: 0.06 },
+      data: ddData,
+    }
+  })
+
+  // Step-aligned delta curve (run 2 minus run 1) when comparing exactly 2 runs.
+  let deltaBlock: React.ReactNode = null
+  if (series.length === 2) {
+    const [a, b] = series
+    const tsSet = new Set<number>([first, ...a.points.map(p => p.ts), ...b.points.map(p => p.ts)])
+    const tsList = [...tsSet].sort((x, y) => x - y)
+    const mapA = new Map(a.points.map(p => [p.ts, p.net_pnl]))
+    const mapB = new Map(b.points.map(p => [p.ts, p.net_pnl]))
+    let curA = 0, curB = 0
+    const deltaPoints = tsList.map(ts => {
+      if (mapA.has(ts)) curA = mapA.get(ts)!
+      if (mapB.has(ts)) curB = mapB.get(ts)!
+      return [ts * 1000, curB - curA] as [number, number]
+    })
+    const finalDelta = deltaPoints[deltaPoints.length - 1][1]
+    deltaBlock = <section className="chart" style={{ marginTop: 12 }}>
+      <div className="chart-head">
+        <span>Version delta P&amp;L ({b.label} − {a.label})</span>
+        <strong className={`mono ${finalDelta >= 0 ? 'pos' : 'neg'}`}>{rupee.format(finalDelta)}</strong>
+      </div>
+      <Chart title="Cumulative P&L difference between second and first run" height={200} option={{
+        ...chartBase,
+        grid: { left: 74, right: 20, top: 18, bottom: 44 },
+        xAxis: { type: 'time', axisLine: chartAxisLine, axisLabel: chartText },
+        yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => compactInr(Number(v)) } },
+        tooltip: { ...chartTooltip, trigger: 'axis', valueFormatter: v => isFiniteNum(v) ? rupee.format(v) : '—' },
+        dataZoom: [{ type: 'inside', zoomOnMouseWheel: 'ctrl' }, { type: 'slider', height: 12, bottom: 6, borderColor: chartPalette.border, fillerColor: 'rgba(88,191,163,0.12)' }],
+        series: [{
+          name: 'Delta P&L',
+          type: 'line',
+          showSymbol: false,
+          step: 'end',
+          itemStyle: { color: finalDelta >= 0 ? chartPalette.accent : chartPalette.negative },
+          lineStyle: { color: finalDelta >= 0 ? chartPalette.accent : chartPalette.negative, width: 1.75 },
+          areaStyle: { color: finalDelta >= 0 ? chartPalette.accentMuted : chartPalette.negativeArea },
+          markLine: { silent: true, symbol: 'none', lineStyle: { color: chartPalette.border, type: 'dashed', width: 1 }, label: { show: false }, data: [{ yAxis: 0 }] },
+          data: deltaPoints,
+        }],
+      }} />
+    </section>
+  }
+
+  // Metric bars split by unit (% vs ₹) so axes stay honest.
+  const metricRows = series.map(({ label, item }) => {
+    const yamlMap = item.comparison.strategies as Record<string, YamlStrategySummary> | undefined
+    const yamlRep = yamlMap ? yamlMap[item.strategy] ?? Object.values(yamlMap)[0] : undefined
+    const net = yamlRep ? yamlRep.performance?.net_pnl : item.comparison.net_pnl as number | undefined
+    const cap = isFiniteNum(item.capital) && item.capital > 0 ? item.capital : null
+    const retPct = isFiniteNum(net) && cap ? (100 * net / cap) : null
+    const ddPct = isFiniteNum(yamlRep?.risk?.max_drawdown_pct) ? yamlRep!.risk!.max_drawdown_pct! : null
+    return { label, net: isFiniteNum(net) ? net : null, retPct, ddPct }
+  })
+
+  return <>
+    <section className="chart">
+      <div className="chart-head"><span>Multi-strategy cumulative P&amp;L &amp; underwater drawdown</span></div>
+      <Chart title="Cumulative closed-trade P&L and synced drawdown by run" height={410} option={{
+        ...chartBase,
+        color: chartPalette.series,
+        legend: { textStyle: chartText, type: 'scroll', top: 0 },
+        axisPointer: { link: [{ xAxisIndex: 'all' }], lineStyle: { color: '#58BFA366', type: 'dashed' } },
+        grid: [
+          { left: 76, right: 20, top: 38, height: '44%' },
+          { left: 76, right: 20, top: '66%', height: '19%' },
+        ],
+        xAxis: [
+          { type: 'time', gridIndex: 0, axisLine: chartAxisLine, axisLabel: { show: false }, axisTick: { show: false } },
+          { type: 'time', gridIndex: 1, axisLine: chartAxisLine, axisLabel: chartText },
+        ],
+        yAxis: [
+          { type: 'value', gridIndex: 0, name: 'Net P&L', nameTextStyle: { ...chartText, padding: [0, 0, 0, 24] }, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => compactInr(Number(v)) } },
+          { type: 'value', gridIndex: 1, name: 'DD %', max: 0, splitNumber: 3, nameTextStyle: { ...chartText, padding: [0, 0, 0, 14] }, axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
+        ],
+        tooltip: {
+          ...chartTooltip,
+          trigger: 'axis',
+          formatter: (params: unknown) => {
+            const list = Array.isArray(params) ? params as { seriesName?: string, axisIndex?: number, axisDim?: string, data?: [number, number], axisValue?: number, color?: string }[] : []
+            if (!list.length) return ''
+            const ts = list[0].axisValue
+            const header = isFiniteNum(ts) ? `${formatDateShort(ts / 1000)} ${formatTs(ts / 1000)}` : ''
+            const lines = list.map(item => {
+              const isDd = (item as { seriesIndex?: number }).seriesIndex !== undefined && (item as { seriesIndex?: number }).seriesIndex! >= series.length
+              const val = Array.isArray(item.data) ? item.data[1] : undefined
+              const text = isFiniteNum(val) ? (isDd ? `${val.toFixed(2)}% DD` : rupee.format(val)) : '—'
+              return `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color};margin-right:6px"></span>${item.seriesName}: ${text}`
+            })
+            return [header, ...lines].join('<br/>')
+          },
+        },
+        dataZoom: [
+          { type: 'inside', xAxisIndex: [0, 1], zoomOnMouseWheel: 'ctrl' },
+          { type: 'slider', xAxisIndex: [0, 1], height: 14, bottom: 8, borderColor: chartPalette.border, fillerColor: 'rgba(88,191,163,0.12)' },
+        ],
+        series: [...equitySeries, ...ddSeries],
+      }} />
+    </section>
+    {deltaBlock}
+    <div className="grid" style={{ marginTop: 12 }}>
+      <section className="chart">
+        <div className="chart-head"><span>Net P&amp;L by run</span></div>
+        <Chart title="Net P&L comparison by run" height={220} option={{
+          ...chartBase,
+          grid: { left: 74, right: 20, top: 20, bottom: 52 },
+          xAxis: { type: 'category', data: metricRows.map(r => r.label.split(' · ').pop() ?? r.label), axisLine: chartAxisLine, axisLabel: chartText },
+          yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => compactInr(Number(v)) } },
+          tooltip: { ...chartTooltip, trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: (params: unknown) => {
+            const p = Array.isArray(params) ? params[0] as { dataIndex?: number } : undefined
+            const row = p?.dataIndex !== undefined ? metricRows[p.dataIndex] : undefined
+            return row ? `${row.label}<br/>Net P&amp;L: ${isFiniteNum(row.net) ? rupee.format(row.net) : '—'}` : ''
+          } },
+          series: [{
+            type: 'bar',
+            barMaxWidth: 38,
+            data: metricRows.map(r => isFiniteNum(r.net) ? { value: r.net, itemStyle: { color: r.net >= 0 ? chartPalette.accent : chartPalette.negative } } : null),
+          }],
+        }} />
+      </section>
+      <section className="chart">
+        <div className="chart-head"><span>Return % vs. max drawdown %</span></div>
+        <Chart title="Return percentage versus maximum drawdown percentage" height={220} option={{
+          ...chartBase,
+          legend: { textStyle: chartText, top: 0 },
+          grid: { left: 60, right: 20, top: 32, bottom: 52 },
+          xAxis: { type: 'category', data: metricRows.map(r => r.label.split(' · ').pop() ?? r.label), axisLine: chartAxisLine, axisLabel: chartText },
+          yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => `${v}%` } },
+          tooltip: { ...chartTooltip, trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: v => isFiniteNum(v) ? `${v.toFixed(2)}%` : '—' },
+          series: [
+            {
+              name: 'Return %', type: 'bar', barMaxWidth: 24,
+              itemStyle: { color: chartPalette.accent },
+              data: metricRows.map(r => r.retPct),
+            },
+            {
+              name: 'Max DD %', type: 'bar', barMaxWidth: 24,
+              itemStyle: { color: chartPalette.negative },
+              data: metricRows.map(r => isFiniteNum(r.ddPct) ? -Math.abs(r.ddPct) : null),
+            },
+          ],
+        }} />
+      </section>
+    </div>
+  </>
 }
 
 function App() {
