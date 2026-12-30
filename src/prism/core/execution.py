@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-from .decisions import validate_cutoffs
+from .decisions import validate_cutoffs, validate_replay_mode
 
 _ALLOWED_ROOT_KEYS = frozenset({"mode_expected", "account", "execution", "routes"})
 
@@ -63,6 +63,8 @@ def load_execution_config(path: Path | str) -> ExecutionConfig:
         st = execution["slippage_ticks"]
         if isinstance(st, bool) or not isinstance(st, int) or st < 0:
             raise ValueError(f"Invalid slippage_ticks: {st!r}")
+    if "replay_mode" in execution:
+        validate_replay_mode(execution["replay_mode"])
     routes = raw.get("routes", {})
     if "shadow" in routes:
         sh_route = routes["shadow"]

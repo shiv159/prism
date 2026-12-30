@@ -94,17 +94,20 @@ def materialize_variant(source_dir, destination, identifier, parameters=None):
 
 
 def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=None,
-                 entry_delay=0, brokerage_factor=1, frozen=None):
+                 entry_delay=0, brokerage_factor=1, frozen=None, replay_mode=None):
+    from prism.core.decisions import validate_replay_mode
+
+    mode = validate_replay_mode(replay_mode if replay_mode is not None else spec.get("replay_mode", "strict"))
     registry = root / "trial-registry"
     registry.mkdir(exist_ok=True)
     receipt = registry / (key(str(folder.resolve())) + ".json")
     record = {"path": str(folder.resolve()), "request": spec, "capital": capital,
               "slippage": slippage, "entry_delay": entry_delay,
-              "brokerage_factor": brokerage_factor, "status": "running"}
+              "brokerage_factor": brokerage_factor, "replay_mode": mode, "status": "running"}
     publish(receipt, record)
     try:
         result = _run_backtest(root, folder, spec, slippage, capital, checkpoint,
-                               entry_delay, brokerage_factor, frozen)
+                               entry_delay, brokerage_factor, frozen, mode)
     except Exception as error:
         publish(receipt, record | {"status": "failed", "error": str(error)})
         raise
@@ -113,7 +116,7 @@ def run_backtest(root, folder, spec, *, slippage=None, capital=None, checkpoint=
 
 
 def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay,
-                  brokerage_factor, frozen):
+                  brokerage_factor, frozen, replay_mode="strict"):
     from research.validation import capture
 
     folder.mkdir(parents=True, exist_ok=True)
@@ -135,6 +138,7 @@ def _run_backtest(root, folder, spec, slippage, capital, checkpoint, entry_delay
         config["execution"]["research_entry_delay"] = entry_delay
     if brokerage_factor != 1:
         config["execution"]["brokerage_per_order"] *= brokerage_factor
+    config["execution"]["replay_mode"] = replay_mode
     if capital is not None:
         config["account"]["capital"] = capital
     cfg = folder / "execution.yaml"
@@ -399,12 +403,17 @@ def metrics(folder, result, stressed, spec, capital):
     dd = closed_trade_drawdown(dd_points, capital=capital)["pct"]
     if dd is None:
         raise ValueError("Capital must be finite and positive")
+    comparison = result.get("comparison") or {}
+    exec_summary = comparison.get("execution_summary") or {}
     return {"id": folder.name, "parameters": spec.get("parameters", {}),
             "net_pnl": round(equity, 2), "drawdown": dd,
             "profit_factor": gains / losses if losses else None,
             "consistency": sum(v > 0 for v in months.values()) / len(months) if months else 0,
             "trades": len(trades), "stressed_pnl": stressed,
-            "verified": result["status"] == "complete"}
+            "verified": result["status"] == "complete",
+            "replay_mode": comparison.get("replay_mode") or spec.get("replay_mode") or "strict",
+            "rejected_entries": exec_summary.get("rejected_entries", 0),
+            "entry_acceptance_pct": exec_summary.get("entry_acceptance_pct")}
 
 
 def export_run(root, folder, target):

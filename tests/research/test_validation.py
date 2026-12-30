@@ -200,6 +200,35 @@ def test_benchmark_history_ignores_bool_and_corrupt_risk_free(tmp_path):
     assert "risk_free" not in hist2
 
 
+def test_archived_trials_do_not_mix_replay_modes(tmp_path):
+    from research.data import publish
+    from research.validation_report import archived_trials
+
+    req = {"strategy": "ema", "dataset": "a" * 64, "start": "2026-03-02", "end": "2026-03-02"}
+    anchor_dir = tmp_path / "runs" / "anchor"
+    strict_dir = tmp_path / "runs" / "strict"
+    rms_dir = tmp_path / "runs" / "rms"
+    (tmp_path / "trial-registry").mkdir(parents=True, exist_ok=True)
+    for folder, mode in ((strict_dir, "strict"), (rms_dir, "rms_simulation")):
+        folder.mkdir(parents=True)
+        (folder / "execution.yaml").write_text(
+            f"account: {{capital: 50000}}\nexecution: {{slippage_ticks: 2, replay_mode: {mode}}}\n",
+            encoding="utf-8",
+        )
+        publish(folder / "trial.json", {"request": req, "status": "complete", "capital": 50000, "sessions": ["2026-03-02"], "trades": [], "daily_returns": [0.0]})
+        publish(tmp_path / "trial-registry" / f"{folder.name}.json", {
+            "path": str(folder.resolve()), "slippage": None, "entry_delay": 0,
+            "brokerage_factor": 1, "status": "complete", "request": req, "replay_mode": mode,
+        })
+    anchor = {
+        "path": str(anchor_dir.resolve()), "request": req, "capital": 50000,
+        "execution": {"slippage_ticks": 2, "replay_mode": "rms_simulation"},
+        "replay_mode": "rms_simulation",
+    }
+    found, _ = archived_trials(tmp_path, anchor)
+    assert [row["id"] for row in found] == ["rms"]
+
+
 def test_risk_profile_sortino_var_cvar_and_histogram():
     from math import sqrt
     from research.validation import risk_profile

@@ -266,3 +266,27 @@ def test_incomplete_holdout_reports_incomplete_and_allows_retry(api, tmp_path, m
     assert third.json()["id"] == second.json()["id"]
     assert len(calls) == 2
     assert all(frozen == winner_dir for _, _, frozen in calls)
+
+
+def test_comparisons_reject_mixed_replay_modes(api, tmp_path):
+    run_a, dir_a = saved_run(tmp_path, dataset="a" * 64, start="2026-03-02", end="2026-03-02")
+    run_b, dir_b = saved_run(tmp_path, dataset="a" * 64, start="2026-03-02", end="2026-03-02")
+    for folder, mode in ((dir_a, "strict"), (dir_b, "rms_simulation")):
+        publish(folder / "finished.json", {"status": "complete", "comparison": {"net_pnl": 0, "trades": 0, "replay_mode": mode}})
+        (folder / "execution.yaml").write_text(
+            f"account: {{capital: 50000}}\nexecution: {{slippage_ticks: 2, replay_mode: {mode}}}\n",
+            encoding="utf-8",
+        )
+        out = folder / "prepared"
+        out.mkdir()
+        publish(out / "manifest.json", {"capital": 50000, "execution": {"slippage_ticks": 2, "replay_mode": mode}})
+
+    resp = api.post("/api/v1/comparisons", json=[run_a, run_b])
+    assert resp.status_code == 422
+    assert "replay mode" in resp.json()["detail"].lower()
+
+    publish(dir_b / "prepared" / "manifest.json", {"capital": 50000, "execution": {"slippage_ticks": 2, "replay_mode": "strict"}})
+    publish(dir_b / "finished.json", {"status": "complete", "comparison": {"net_pnl": 0, "trades": 0, "replay_mode": "strict"}})
+    ok = api.post("/api/v1/comparisons", json=[run_a, run_b])
+    assert ok.status_code == 200
+    assert [row["replay_mode"] for row in ok.json()] == ["strict", "strict"]

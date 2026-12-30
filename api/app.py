@@ -123,6 +123,7 @@ class Run(Period):
     parameters: dict[str, float | int] = Field(default_factory=dict, max_length=24)
     selector: Selector | None = None
     special_sessions: dict[str, SessionCutoffs] = Field(default_factory=dict, max_length=64)
+    replay_mode: Literal["strict", "rms_simulation"] = "strict"
 
     @model_validator(mode="after")
     def check_run_inputs(self):
@@ -503,6 +504,19 @@ def bars(identity: UUID, trade: int = Query(ge=0)):
     return candles(ROOT, ROOT / "runs" / identity.hex, trade)
 
 
+def _comparison_replay_mode(folder: Path, record: dict) -> str:
+    from prism.core.decisions import validate_replay_mode
+
+    mode = (record.get("comparison") or {}).get("replay_mode")
+    if mode is None:
+        manifest = folder / "prepared" / "manifest.json"
+        if manifest.is_file():
+            mode = (read(manifest).get("execution") or {}).get("replay_mode")
+    if mode is None:
+        mode = record.get("request", {}).get("replay_mode")
+    return validate_replay_mode(mode)
+
+
 def _comparison_settings(folder: Path, record: dict) -> tuple[float, int]:
     from math import isfinite
 
@@ -582,16 +596,20 @@ def compare(body: list[UUID]):
     slippages = [slip for _, slip in settings]
     if len(set(slippages)) > 1:
         raise ValueError(f"Runs must use the same slippage ticks to compare ({', '.join(str(s) for s in slippages)})")
+    modes = [_comparison_replay_mode(ROOT / "runs" / identity.hex, row) for identity, row in zip(body, records, strict=True)]
+    if len(set(modes)) > 1:
+        raise ValueError(f"Runs must use the same replay mode to compare ({', '.join(modes)})")
     return [
         {
             "id": identity.hex,
             "strategy": row["request"]["strategy"],
             "capital": cap,
             "slippage_ticks": slip,
+            "replay_mode": mode,
             "parameters": _run_parameters(ROOT / "runs" / identity.hex, row),
             "comparison": row["comparison"],
         }
-        for identity, row, (cap, slip) in zip(body, records, settings, strict=True)
+        for identity, row, (cap, slip), mode in zip(body, records, settings, modes, strict=True)
     ]
 
 

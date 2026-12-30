@@ -13,7 +13,14 @@ import duckdb
 import pandas as pd
 
 from .backtest.fills import option_fill_price
-from .core.decisions import IST, ts_to_ist_date, ts_to_ist_time, validate_cutoffs, validate_entry_delay
+from .core.decisions import (
+    IST,
+    ts_to_ist_date,
+    ts_to_ist_time,
+    validate_cutoffs,
+    validate_entry_delay,
+    validate_replay_mode,
+)
 from .core.reference import costs, option_entry_cost, option_round_trip_cost_breakdown
 from .core.strike import resolve_option_strike
 from .data.contract_planner import (
@@ -395,6 +402,38 @@ class _Position:
         return None
 
 
+def _execution_summary(
+    replay_mode: str,
+    initial_capital: float,
+    total_signals: int,
+    filled_entries: int,
+    rejected_entries: list[dict],
+    deployments: list[tuple[float, float]],
+) -> dict:
+    rejected = len(rejected_entries)
+    attempted = filled_entries + rejected
+    deployed_vals = [d for d, _ in deployments]
+    cash_utils = [100.0 * d / avail for d, avail in deployments if avail > 0]
+    peak_deployed = round(max(deployed_vals), 2) if deployed_vals else 0.0
+    avg_deployed = round(sum(deployed_vals) / len(deployed_vals), 2) if deployed_vals else 0.0
+    return dict(
+        mode=replay_mode,
+        total_signals=total_signals,
+        attempted_entries=attempted,
+        filled_entries=filled_entries,
+        rejected_entries=rejected,
+        entry_acceptance_pct=round(100.0 * filled_entries / attempted, 2) if attempted else None,
+        peak_deployed_capital=peak_deployed,
+        avg_deployed_capital=avg_deployed,
+        max_utilization_pct=round(100.0 * peak_deployed / initial_capital, 2) if initial_capital > 0 else None,
+        avg_utilization_pct=round(100.0 * avg_deployed / initial_capital, 2) if initial_capital > 0 else None,
+        max_cash_utilization_pct=round(max(cash_utils), 2) if cash_utils else None,
+        max_required_capital=round(max(r["required_capital"] for r in rejected_entries), 2) if rejected_entries else None,
+        min_available_capital_on_reject=round(min(r["available_capital"] for r in rejected_entries), 2) if rejected_entries else None,
+        max_shortfall=round(max(r["shortfall"] for r in rejected_entries), 2) if rejected_entries else None,
+    )
+
+
 def _simulate(source, rms, data, high_first, approximation, cash):
     prep, day, expiry, step, bars, options, count = data
     override = prep.get("special_sessions", {}).get(day)
@@ -408,6 +447,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
     runtime = Runtime(source, client)
     execution = prep["execution"]
     slip = execution.get("slippage_ticks", 2)
+    replay_mode = validate_replay_mode(execution.get("replay_mode", "strict"))
     brokerage = costs.flat(execution.get("brokerage_per_order", 20))
     strike = rms["strike"]
     offset = (
@@ -420,7 +460,7 @@ def _simulate(source, rms, data, high_first, approximation, cash):
     entry_delay = validate_entry_delay(execution.get("research_entry_delay", 0))
     reserve = rms.get("fee_reserve", 100) + rms.get("slippage_reserve", 0)
     loss = 0
-    decisions, trades, steps = [], [], []
+    decisions, trades, steps, rejected_entries, deployments = [], [], [], [], []
     for i in range(len(bars) - count, len(bars)):
         ts = int(bars.ts.iat[i])
         clock = ts_to_ist_time(ts).strftime("%H:%M")
@@ -434,62 +474,89 @@ def _simulate(source, rms, data, high_first, approximation, cash):
                 raise ValueError(
                     f"Missing observed option candle for {client.symbol(key)} at {day} {clock}"
                 )
+            rejected_now = False
             if pending:
                 tick = float(b.tick_size)
                 entry = option_fill_price(b.open, tick, slip, buy=True)
                 qty = int(b.lot_size) * rms["lots"]
                 entry_fee = option_entry_cost(entry, qty, trade_date=day, brokerage=brokerage)
-                if round(entry * qty + entry_fee, 2) > round(client.cash, 2):
-                    raise ValueError(
-                        f"Insufficient capital for {client.symbol(key)} at {day} {clock}"
+                required_capital = round(entry * qty + entry_fee, 2)
+                available_capital = round(client.cash, 2)
+                if required_capital > available_capital:
+                    if replay_mode == "strict":
+                        raise ValueError(
+                            f"Insufficient capital for {client.symbol(key)} at {day} {clock}"
+                        )
+                    rejected_entries.append(
+                        dict(
+                            decision_ts=decision_ts,
+                            ts=ts,
+                            session_date=day,
+                            time_ist=clock,
+                            symbol=client.symbol(key),
+                            side=key[1],
+                            strike=key[0],
+                            expiry=expiry,
+                            qty=qty,
+                            entry_price=entry,
+                            required_capital=required_capital,
+                            available_capital=available_capital,
+                            shortfall=round(required_capital - available_capital, 2),
+                            reason="insufficient_capital",
+                        )
                     )
-                client.cash -= entry * qty + entry_fee
-                client.pos = p = _Position(key, ts, entry, qty, tick, entry, entry, entry_fee)
-                pending = None
-                client.runs.append(
-                    dict(
-                        id=len(client.runs) + 1,
-                        mode="sandbox",
-                        side=key[1],
-                        started_at=pd.Timestamp(ts, unit="s", tz=IST).isoformat(),
-                        stopped_at=None,
-                        pnl_realized=0,
+                    pending = None
+                    rejected_now = True
+                else:
+                    deployments.append((required_capital, available_capital))
+                    client.cash -= entry * qty + entry_fee
+                    client.pos = p = _Position(key, ts, entry, qty, tick, entry, entry, entry_fee)
+                    pending = None
+                    client.runs.append(
+                        dict(
+                            id=len(client.runs) + 1,
+                            mode="sandbox",
+                            side=key[1],
+                            started_at=pd.Timestamp(ts, unit="s", tz=IST).isoformat(),
+                            stopped_at=None,
+                            pnl_realized=0,
+                        )
                     )
-                )
-            fill = p.evaluate(b, rms, high_first, clock >= rms["exit_at"])
-            if fill:
-                price, reason = fill
-                exit_price = option_fill_price(price, p.tick, slip, buy=False)
-                fees = option_round_trip_cost_breakdown(
-                    p.entry, exit_price, p.qty, trade_date=day, brokerage=brokerage
-                )
-                gross = round((exit_price - p.entry) * p.qty, 2)
-                fee = round(float(fees["total"]), 2)
-                net = round(gross - fee, 2)
-                trades.append(
-                    dict(
-                        decision_ts=decision_ts,
-                        entry_ts=p.ts,
-                        exit_ts=ts,
-                        side=key[1],
-                        strike=key[0],
-                        expiry=expiry,
-                        qty=p.qty,
-                        entry_price=p.entry,
-                        exit_price=exit_price,
-                        gross_pnl=gross,
-                        costs=fee,
-                        net_pnl=net,
-                        reason=reason,
+            if not rejected_now:
+                fill = p.evaluate(b, rms, high_first, clock >= rms["exit_at"])
+                if fill:
+                    price, reason = fill
+                    exit_price = option_fill_price(price, p.tick, slip, buy=False)
+                    fees = option_round_trip_cost_breakdown(
+                        p.entry, exit_price, p.qty, trade_date=day, brokerage=brokerage
                     )
-                )
-                client.cash += p.entry * p.qty + p.entry_fee + net
-                loss += max(0, -gross) + reserve
-                client.runs[-1].update(
-                    stopped_at=pd.Timestamp(ts + 60, unit="s", tz=IST).isoformat(),
-                    pnl_realized=gross,
-                )
-                client.pos = None
+                    gross = round((exit_price - p.entry) * p.qty, 2)
+                    fee = round(float(fees["total"]), 2)
+                    net = round(gross - fee, 2)
+                    trades.append(
+                        dict(
+                            decision_ts=decision_ts,
+                            entry_ts=p.ts,
+                            exit_ts=ts,
+                            side=key[1],
+                            strike=key[0],
+                            expiry=expiry,
+                            qty=p.qty,
+                            entry_price=p.entry,
+                            exit_price=exit_price,
+                            gross_pnl=gross,
+                            costs=fee,
+                            net_pnl=net,
+                            reason=reason,
+                        )
+                    )
+                    client.cash += p.entry * p.qty + p.entry_fee + net
+                    loss += max(0, -gross) + reserve
+                    client.runs[-1].update(
+                        stopped_at=pd.Timestamp(ts + 60, unit="s", tz=IST).isoformat(),
+                        pnl_realized=gross,
+                    )
+                    client.pos = None
         client.ts = ts
         client.frame = bars.iloc[: i + 1]
         client.close = float(bars.close.iat[i])
@@ -520,20 +587,23 @@ def _simulate(source, rms, data, high_first, approximation, cash):
     if client.pos or pending:
         raise ValueError(f"Unresolved exposure {day}")
     tape = dict(bars=bars.to_dict("records"), steps=steps)
-    return decisions, trades, tape, round(client.cash, 2)
+    return decisions, trades, tape, round(client.cash, 2), rejected_entries, deployments
 
 
 def replay(source: str, prepared: Path, rms: dict, *, approximation=False, tape_sink=None):
     decisions, trades, tape, other = [], [], [], []
+    rejected_entries, alt_rejected, deployments = [], [], []
     changed_signals = []
-    cash = alt_cash = None
+    cash = alt_cash = initial_capital = None
+    replay_mode = "strict"
     for data in _sessions(Path(prepared)):
         if cash is None:
-            cash = alt_cash = float(data[0]["capital"])
-        signals, fills, session, cash = _simulate(
+            initial_capital = cash = alt_cash = float(data[0]["capital"])
+            replay_mode = validate_replay_mode(data[0]["execution"].get("replay_mode", "strict"))
+        signals, fills, session, cash, rej, dep = _simulate(
             source, rms, data, False, approximation, cash
         )
-        alt_signals, alt, _, alt_cash = _simulate(
+        alt_signals, alt, _, alt_cash, alt_rej, _ = _simulate(
             source, rms, data, True, approximation, alt_cash
         )
         primary = {s["ts"]: s["side"] for s in signals}
@@ -545,6 +615,9 @@ def replay(source: str, prepared: Path, rms: dict, *, approximation=False, tape_
         )
         decisions.extend(signals)
         trades.extend(fills)
+        rejected_entries.extend(rej)
+        alt_rejected.extend(alt_rej)
+        deployments.extend(dep)
         if tape_sink is None:
             tape.append(session)
         else:
@@ -566,16 +639,31 @@ def replay(source: str, prepared: Path, rms: dict, *, approximation=False, tape_
         warnings.append(
             "trail_y exceeds trail_x; trailing stop may clamp to the peak and exit immediately"
         )
+    if replay_mode == "rms_simulation" and rejected_entries:
+        noun = "entry" if len(rejected_entries) == 1 else "entries"
+        warnings.append(f"RMS simulation rejected {len(rejected_entries)} unaffordable {noun}")
+    execution_summary = _execution_summary(
+        replay_mode,
+        initial_capital or 0.0,
+        len(decisions),
+        len(trades),
+        rejected_entries,
+        deployments,
+    )
     return dict(
         decisions=decisions,
         trades=trades,
         tape=tape,
         net_pnl=net,
         warnings=warnings,
+        replay_mode=replay_mode,
+        rejected_entries=rejected_entries,
+        execution_summary=execution_summary,
         sensitivity=dict(
             net_pnl=alternative,
             delta=round(alternative - net, 2),
             trades=len(other),
+            rejected_entries=len(alt_rejected),
             path="open-high-low-close",
             primary_path="open-low-high-close",
             affected_entries=affected,

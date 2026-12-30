@@ -16,12 +16,20 @@ from research.validation import (
 
 
 def trial(folder):
+    from prism.core.decisions import validate_replay_mode
+
     record = read(folder / "trial.json")
     record["id"] = folder.name
     record["path"] = str(folder)
     config = execution_config(folder)
     record["execution"] = config["execution"]
+    record["replay_mode"] = validate_replay_mode(config["execution"].get("replay_mode", "strict"))
     record["engine"] = "python"
+    comparison_path = folder / "output" / "comparison.json"
+    if comparison_path.is_file():
+        comparison = read(comparison_path)
+        record["execution_summary"] = comparison.get("execution_summary")
+        record["rejected_entries"] = comparison.get("rejected_entries", [])
     scripts = list((folder / "plugins").glob("*.py"))
     record["parameters"] = (declaration(scripts[0].read_text(encoding="utf-8"))[1]
                             if len(scripts) == 1 else record["request"].get("parameters", {}))
@@ -109,7 +117,9 @@ def archived_trials(root, anchor, exclude_paths=None):
             except (OSError, ValueError, KeyError, TypeError):
                 counts["unreadable"] = counts.get("unreadable", 0) + 1
                 continue
-            if previous["capital"] == anchor["capital"] and previous["execution"] == anchor["execution"]:
+            if (previous["capital"] == anchor["capital"]
+                    and previous["execution"] == anchor["execution"]
+                    and previous.get("replay_mode", "strict") == anchor.get("replay_mode", "strict")):
                 candidates.append(previous)
     return candidates, counts
 
@@ -207,8 +217,12 @@ def build_report(root, target, source_job, profile, progress):
         if winner:
             details["basis"] = key({
                 "capital": winner["capital"], "execution": winner["execution"], "engine": winner["engine"],
+                "replay_mode": winner.get("replay_mode", "strict"),
                 "special_sessions": winner["request"].get("special_sessions") or {},
             })
+            details["replay_mode"] = winner.get("replay_mode", "strict")
+            details["execution_summary"] = winner.get("execution_summary")
+            details["rejected_entries"] = winner.get("rejected_entries", [])
             details["monthly_returns"] = monthly_returns(winner)
             details["regimes"] = regimes(winner, benchmark.get("nifty", {}))
             days = set(winner["sessions"])
@@ -255,6 +269,7 @@ def build_report(root, target, source_job, profile, progress):
             pass
     holdout_state, holdout_payload = holdout_outcome(holdout_job, saved.get("holdout"))
     return {"strategy": run["strategy"], "dataset": run["dataset"], "source": source_job["id"],
+            "replay_mode": run.get("replay_mode", "strict"),
             "profile": profile, "windows": reports,
             "holdout": holdout_payload if holdout_payload is not None else holdout_state,
             "holdout_status": holdout_state,

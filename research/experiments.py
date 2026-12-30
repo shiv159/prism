@@ -50,7 +50,10 @@ def end_month(day):
 
 
 def experiment(root, folder, request, progress):
-    spec = request["run"]
+    from prism.core.decisions import validate_replay_mode
+
+    mode = validate_replay_mode(request["run"].get("replay_mode", "strict"))
+    spec = request["run"] | {"replay_mode": mode}
     grid = request["grid"]
     validate_weights(request["weights"])
     if not 1 <= prod(len(values) for values in grid.values()) <= 128:
@@ -88,6 +91,7 @@ def experiment(root, folder, request, progress):
 
     if not request["walk_forward"]:
         return train("training", spec) | {"status": "complete",
+                                           "replay_mode": mode,
                                            "drawdown_basis": "closed_trade_equity"}
     start = date.fromisoformat(spec["start"])
     for n in range(8):
@@ -143,4 +147,4 @@ def experiment(root, folder, request, progress):
     holdout_failed = request["open_holdout"] and (final is None or not final["verified"])
     status = "complete" if selection["ranked"] and not holdout_failed else "incomplete"
     return {"folds": folds, "final_selection": selection, "holdout": final or "sealed",
-            "status": status, "drawdown_basis": "closed_trade_equity"}
+            "status": status, "replay_mode": mode, "drawdown_basis": "closed_trade_equity"}

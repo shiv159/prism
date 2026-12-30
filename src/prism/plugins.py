@@ -135,6 +135,9 @@ def publish_plugin_result(args, result, tape, data, record):
         sensitivity=result["sensitivity"],
         warnings=result.get("warnings", []),
         approximate_quotes=args.approximate_quotes,
+        replay_mode=result.get("replay_mode", "strict"),
+        execution_summary=result.get("execution_summary"),
+        rejected_entries=result.get("rejected_entries", []),
     )
     files = {
         "comparison.json": encode(summary),
