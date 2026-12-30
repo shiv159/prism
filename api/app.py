@@ -473,6 +473,25 @@ def closed_equity(identity: UUID):
     return closed_trade_equity(trade_rows(folder))
 
 
+@app.get(PREFIX + "/runs/{identity}/analytics")
+def run_analytics_endpoint(identity: UUID):
+    folder = ROOT / "runs" / identity.hex
+    finished_path = folder / "finished.json"
+    if not finished_path.is_file():
+        raise FileNotFoundError(folder)
+    from research.service import run_analytics
+
+    record = read(finished_path) | {"request": read(folder / "request.json")}
+    capital = None
+    if "comparison" in record:
+        try:
+            capital, _ = _comparison_settings(folder, record)
+        except ValueError:
+            pass
+    expected = (record.get("coverage") or {}).get("expected_sessions") or []
+    return run_analytics(trade_rows(folder), capital=capital, expected_sessions=expected)
+
+
 @app.get(PREFIX + "/runs/{identity}/bars")
 def bars(identity: UUID, trade: int = Query(ge=0)):
     from research.charts import candles

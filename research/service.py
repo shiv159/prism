@@ -184,6 +184,150 @@ def closed_trade_equity(trades):
     return points
 
 
+def _trade_side(row):
+    raw = str(row.get("opt_type") or row.get("side") or "").strip().upper()
+    if raw in ("CE", "CALL"):
+        return "CE"
+    if raw in ("PE", "PUT"):
+        return "PE"
+    return raw
+
+
+def _bucket_stats(rows):
+    from statistics import median
+
+    ordered = sorted(rows, key=lambda row: int(row["exit_ts"]))
+    nets = [float(row["net_pnl"]) for row in ordered]
+    grosses = [float(row.get("gross_pnl", row["net_pnl"])) for row in ordered]
+    costs = [float(row.get("cost") if row.get("cost") not in (None, "") else row.get("costs") or 0) for row in ordered]
+    holds = [max(0.0, (int(row["exit_ts"]) - int(row["entry_ts"])) / 60.0) for row in ordered]
+    wins = [v for v in nets if v > 0]
+    losses = [v for v in nets if v < 0]
+    gain_sum = sum(wins)
+    loss_sum = sum(-v for v in losses)
+    max_win_streak = max_loss_streak = cur_win = cur_loss = 0
+    for v in nets:
+        if v > 0:
+            cur_win += 1
+            cur_loss = 0
+            max_win_streak = max(max_win_streak, cur_win)
+        elif v < 0:
+            cur_loss += 1
+            cur_win = 0
+            max_loss_streak = max(max_loss_streak, cur_loss)
+        else:
+            cur_win = cur_loss = 0
+    total = len(ordered)
+    avg_win = round(sum(wins) / len(wins), 2) if wins else None
+    avg_loss = round(sum(losses) / len(losses), 2) if losses else None
+    return {
+        "trades": total,
+        "wins": len(wins),
+        "losses": len(losses),
+        "net_pnl": round(sum(nets), 2),
+        "gross_pnl": round(sum(grosses), 2),
+        "total_cost": round(sum(costs), 2),
+        "win_rate": round(100.0 * len(wins) / total, 2) if total else None,
+        "profit_factor": round(gain_sum / loss_sum, 4) if loss_sum > 0 else None,
+        "expectancy": round(sum(nets) / total, 2) if total else None,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "median_win": round(median(wins), 2) if wins else None,
+        "median_loss": round(median(losses), 2) if losses else None,
+        "win_loss_ratio": round(abs(avg_win / avg_loss), 2) if avg_win is not None and avg_loss not in (None, 0) else None,
+        "max_win_streak": max_win_streak,
+        "max_loss_streak": max_loss_streak,
+        "avg_hold_minutes": round(sum(holds) / total, 1) if total else None,
+        "median_hold_minutes": round(median(holds), 1) if total else None,
+    }
+
+
+def run_analytics(trades, capital=None, expected_sessions=None):
+    """Aggregate exact full-run stats, daily P&L, CE/PE splits, time-of-day, and max DD."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    ordered = sorted(trades, key=lambda row: int(row["exit_ts"]))
+    ce_rows = [row for row in ordered if _trade_side(row) == "CE"]
+    pe_rows = [row for row in ordered if _trade_side(row) == "PE"]
+    all_stats = _bucket_stats(ordered)
+
+    daily_map = {}
+    time_of_day = []
+    equity = peak = 0.0
+    peak_ts = int(ordered[0]["entry_ts"]) if ordered else None
+    max_dd_rupees = 0.0
+    max_dd_pct = 0.0 if (capital and capital > 0) else None
+    dd_peak_ts = dd_trough_ts = None
+    dd_trough_pnl = 0.0
+
+    for row in ordered:
+        exit_ts = int(row["exit_ts"])
+        entry_ts = int(row["entry_ts"])
+        net = float(row["net_pnl"])
+        side = _trade_side(row)
+        raw_day = str(row.get("session_date") or "").strip()
+        day = raw_day if len(raw_day) == 10 and raw_day[4] == "-" and raw_day[7] == "-" else datetime.fromtimestamp(exit_ts, ist).strftime("%Y-%m-%d")
+        bucket = daily_map.setdefault(day, {"date": day, "net_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0})
+        bucket["net_pnl"] = round(bucket["net_pnl"] + net, 2)
+        bucket["trades"] += 1
+        if net > 0:
+            bucket["wins"] += 1
+        elif net < 0:
+            bucket["losses"] += 1
+
+        entry_dt = datetime.fromtimestamp(entry_ts, ist)
+        time_of_day.append({
+            "entry_minute": entry_dt.hour * 60 + entry_dt.minute,
+            "entry_label": entry_dt.strftime("%H:%M"),
+            "date": day,
+            "opt_type": side,
+            "net_pnl": round(net, 2),
+            "held_minutes": round(max(0.0, (exit_ts - entry_ts) / 60.0), 1),
+            "exit_reason": str(row.get("exit_reason") or row.get("reason") or ""),
+        })
+
+        equity += net
+        if equity >= peak:
+            peak = equity
+            peak_ts = exit_ts
+        dd_rupees = peak - equity
+        if dd_rupees > max_dd_rupees:
+            max_dd_rupees = dd_rupees
+            dd_peak_ts = peak_ts
+            dd_trough_ts = exit_ts
+            dd_trough_pnl = equity
+            if capital and capital > 0:
+                max_dd_pct = round(100.0 * dd_rupees / (capital + peak), 4)
+
+    daily = [daily_map[d] for d in sorted(daily_map)]
+    winning_days = sum(1 for d in daily if d["net_pnl"] > 0)
+    losing_days = sum(1 for d in daily if d["net_pnl"] < 0)
+    flat_days = sum(1 for d in daily if d["net_pnl"] == 0)
+    time_of_day.sort(key=lambda item: (item["entry_minute"], item["date"]))
+
+    return {
+        **all_stats,
+        "day_win_rate": round(100.0 * winning_days / len(daily), 2) if daily else None,
+        "winning_days": winning_days,
+        "losing_days": losing_days,
+        "flat_days": flat_days,
+        "daily": daily,
+        "expected_sessions": sorted(set(expected_sessions or [])),
+        "breakdown": {
+            "all": all_stats,
+            "ce": _bucket_stats(ce_rows),
+            "pe": _bucket_stats(pe_rows),
+        },
+        "time_of_day": time_of_day,
+        "max_closed_drawdown": {
+            "pct": max_dd_pct,
+            "rupees": round(max_dd_rupees, 2),
+            "peak_ts": dd_peak_ts,
+            "trough_ts": dd_trough_ts,
+            "trough_pnl": round(dd_trough_pnl, 2),
+        },
+    }
+
+
 def metrics(folder, result, stressed, spec, capital):
     gains = losses = equity = peak = drawdown = 0.0
     months = {day[:7]: 0.0 for day in result["coverage"]["expected_sessions"]}

@@ -338,3 +338,62 @@ def test_run_parameters_merges_yaml_defaults_and_request_overrides(tmp_path):
     )
     record = {"request": {"strategy": "ema_nifty_1m", "parameters": {"fast": 9}}}
     assert _run_parameters(folder, record) == {"fast": 9, "slow": 15}
+
+
+def test_run_analytics_aggregates_sides_daily_time_and_drawdown():
+    from research.service import run_analytics
+
+    # 2026-03-02 IST: 09:20 -> 09:35 (CE +1000), 10:15 -> 10:45 (PE -400), 13:00 -> 13:10 (CE -600)
+    # 2026-03-03 IST: 09:30 -> 09:50 (CE +1500)
+    rows = [
+        {"session_date": "2026-03-02", "entry_ts": "1772423400", "exit_ts": "1772424300", "opt_type": "CE",
+         "gross_pnl": "1060", "cost": "60", "net_pnl": "1000", "exit_reason": "target"},
+        {"session_date": "2026-03-02", "entry_ts": "1772426700", "exit_ts": "1772428500", "opt_type": "PE",
+         "gross_pnl": "-340", "cost": "60", "net_pnl": "-400", "exit_reason": "stop"},
+        {"session_date": "2026-03-02", "entry_ts": "1772436600", "exit_ts": "1772437200", "opt_type": "CE",
+         "gross_pnl": "-540", "cost": "60", "net_pnl": "-600", "exit_reason": "stop"},
+        {"session_date": "2026-03-03", "entry_ts": "1772510400", "exit_ts": "1772511600", "opt_type": "CE",
+         "gross_pnl": "1560", "cost": "60", "net_pnl": "1500", "exit_reason": "target"},
+    ]
+    out = run_analytics(rows, capital=50000.0, expected_sessions=["2026-03-02", "2026-03-03", "2026-03-04"])
+    assert out["trades"] == 4
+    assert out["wins"] == 2 and out["losses"] == 2
+    assert out["net_pnl"] == 1500.0
+    assert out["gross_pnl"] == 1740.0
+    assert out["total_cost"] == 240.0
+    assert out["expectancy"] == 375.0
+    assert out["profit_factor"] == 2.5
+    assert out["avg_win"] == 1250.0 and out["avg_loss"] == -500.0
+    assert out["median_win"] == 1250.0 and out["median_loss"] == -500.0
+    assert out["win_loss_ratio"] == 2.5
+    assert out["max_win_streak"] == 1 and out["max_loss_streak"] == 2
+    assert out["day_win_rate"] == 50.0
+    assert out["winning_days"] == 1 and out["losing_days"] == 0 and out["flat_days"] == 1
+    assert out["expected_sessions"] == ["2026-03-02", "2026-03-03", "2026-03-04"]
+    assert len(out["daily"]) == 2
+    assert out["daily"][0]["net_pnl"] == 0.0 and out["daily"][0]["trades"] == 3
+    assert out["breakdown"]["ce"]["trades"] == 3 and out["breakdown"]["ce"]["net_pnl"] == 1900.0
+    assert out["breakdown"]["pe"]["trades"] == 1 and out["breakdown"]["pe"]["profit_factor"] == 0.0
+    assert out["time_of_day"][0]["entry_label"] == "09:20"
+    assert out["max_closed_drawdown"]["rupees"] == 1000.0
+    assert out["max_closed_drawdown"]["pct"] == round(100.0 * 1000.0 / 51000.0, 4)
+
+
+def test_run_analytics_handles_empty_and_zero_loss_trades():
+    from research.service import run_analytics
+
+    empty = run_analytics([], capital=50000.0)
+    assert empty["trades"] == 0
+    assert empty["profit_factor"] is None
+    assert empty["expectancy"] is None
+    assert empty["daily"] == []
+    assert empty["time_of_day"] == []
+    assert empty["max_closed_drawdown"]["rupees"] == 0.0
+
+    wins_only = run_analytics(
+        [{"session_date": "2026-03-02", "entry_ts": "1772423400", "exit_ts": "1772424000", "opt_type": "CE", "net_pnl": "500"}],
+        capital=50000.0,
+    )
+    assert wins_only["profit_factor"] is None
+    assert wins_only["avg_loss"] is None
+    assert wins_only["win_loss_ratio"] is None

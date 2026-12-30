@@ -1438,3 +1438,194 @@ td button.contract-btn small {
     transform: none;
   }
 }
+
+/* Diagnostics Strip */
+.diag-strip {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  margin: 0 0 16px;
+}
+
+.diag-strip.bad {
+  background: var(--negative-bg);
+  border-color: var(--negative-border);
+}
+
+.diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diag-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.diag-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border-subtle);
+  display: grid;
+  gap: 6px;
+}
+
+.diag-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+/* Enriched KPI Strip Controls */
+.kpi-strip-rich .kpi-card {
+  gap: 5px;
+}
+
+.kpi-pair {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: clamp(16px, 1.45vw, 20px) !important;
+  flex-wrap: wrap;
+}
+
+.wl-bar {
+  display: flex;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.wl-win {
+  background: var(--positive);
+  border-radius: 999px;
+}
+
+.wl-loss {
+  background: var(--negative);
+  border-radius: 999px;
+}
+
+.day-sparkbars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 28px;
+}
+
+.day-sparkbars span {
+  width: 4px;
+  border-radius: 2px 2px 0 0;
+  min-height: 4px;
+}
+
+.day-sparkbars .pos-bar { background: var(--positive); }
+.day-sparkbars .neg-bar { background: var(--negative); }
+.day-sparkbars .flat-bar { background: var(--text-secondary); opacity: 0.45; }
+
+/* Daily Net P&L Calendar Heatmap */
+.cal-grid {
+  display: grid;
+  gap: 4px;
+  min-width: 520px;
+}
+
+.cal-row {
+  display: contents;
+}
+
+.cal-col-head {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+  text-align: right;
+  padding: 2px 8px 4px;
+}
+
+.cal-week-head {
+  color: var(--text-primary);
+  border-left: 1px solid var(--border-subtle);
+}
+
+.cal-week-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+  white-space: nowrap;
+}
+
+.cal-cell {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: grid;
+  gap: 1px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  min-height: 44px;
+  align-content: center;
+}
+
+.cal-cell strong {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.cal-cell > span {
+  font-size: 10px;
+  color: var(--text-secondary);
+  line-height: 1.1;
+}
+
+.cal-empty {
+  background: var(--bg-canvas);
+  border-style: dashed;
+  opacity: 0.55;
+  text-align: center;
+}
+
+.cal-week-total {
+  background: var(--bg-canvas);
+  border-left: 2px solid var(--border-subtle);
+}
+
+/* Breakdown & Side Badges */
+.metric-row-head {
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.badge.side-ce {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.badge.side-pe {
+  color: #93B7E8;
+  border-color: #364B68;
+  background: #17202E;
+}

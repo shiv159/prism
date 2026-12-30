@@ -1,4 +1,6 @@
-import { Chart, Sparkline, chartAxisLine, chartBase, chartPalette, chartSplitLine, chartText, chartTooltip } from './chart'
+import { Chart, chartAxisLine, chartBase, chartPalette, chartSplitLine, chartText, chartTooltip } from './chart'
+import { DailyCalendarHeatmap, RichKpiStrip, RunDiagnosticsStrip, SideBreakdownTable, TimeOfDayScatter, formatHoldSeconds } from './analytics'
+import type { DiagnosticItem, RunAnalytics } from './analytics'
 import { ParameterGrid, ValidationLab, ValidationSettings } from './validation'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactElement } from 'react'
@@ -291,20 +293,36 @@ function Candles({ bars, title, tape, signal }: { bars: Bar[], title: string, ta
   </section>
 }
 
-function Equity({ points, capital }: { points: Point[], capital?: number }) {
+function Equity({ points, capital, maxDd }: { points: Point[], capital?: number, maxDd?: RunAnalytics['max_closed_drawdown'] }) {
   const [unit, setUnit] = useState<'rupee' | 'pct'>('rupee')
   if (!points.length) return null
   const final = points[points.length - 1].net_pnl
   const usePct = unit === 'pct' && isFiniteNum(capital) && capital > 0
   const raw = [[1000 * (points[0].ts - 60), 0], ...points.map(point => [point.ts * 1000, point.net_pnl])]
   let peak = 0
+  let worstIdx = 0
+  let worstDd = 0
   const seriesData = raw.map(([ts, pnl]) => [ts, usePct ? 100 * pnl / capital! : pnl])
-  const drawdown = raw.map(([ts, pnl]) => {
+  const drawdown = raw.map(([ts, pnl], idx) => {
     peak = Math.max(peak, pnl)
     const dd = pnl - peak
-    return [ts, usePct ? 100 * dd / (capital! + peak) : dd]
+    const val = usePct ? 100 * dd / (capital! + peak) : dd
+    if (val < worstDd) {
+      worstDd = val
+      worstIdx = idx
+    }
+    return [ts, val]
   })
   const fmtVal = (v: number) => usePct ? `${pctFmt.format(v)}%` : rupee.format(v)
+  const troughTs = maxDd?.trough_ts ? maxDd.trough_ts * 1000 : (worstDd < 0 ? drawdown[worstIdx][0] : null)
+  const troughLabel = maxDd && maxDd.rupees > 0
+    ? `${isFiniteNum(maxDd.pct) ? `-${maxDd.pct.toFixed(2)}% · ` : ''}-${new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', notation: 'compact', maximumFractionDigits: 1 }).format(maxDd.rupees)}${maxDd.trough_ts ? ` · ${formatDateShort(maxDd.trough_ts)}` : ''}`
+    : worstDd < 0
+      ? `Max DD ${fmtVal(worstDd)} · ${formatDateShort(drawdown[worstIdx][0] / 1000)}`
+      : ''
+  const rangeSpan = Math.max(1, raw[raw.length - 1][0] - raw[0][0])
+  const troughFrac = troughTs !== null ? (troughTs - raw[0][0]) / rangeSpan : 0.5
+  const ddAlign = troughFrac > 0.72 ? 'right' as const : troughFrac < 0.28 ? 'left' as const : 'center' as const
   return <section className="chart" style={{ marginBottom: 0 }}>
     <div className="chart-head">
       <span>Cumulative closed-trade performance</span>
@@ -332,11 +350,18 @@ function Equity({ points, capital }: { points: Point[], capital?: number }) {
         itemStyle: { color: chartPalette.accent },
         lineStyle: { color: chartPalette.accent, width: 2 },
         areaStyle: { color: chartPalette.accentMuted },
+        markLine: {
+          silent: true,
+          symbol: 'none',
+          lineStyle: { color: chartPalette.border, type: 'dashed', width: 1 },
+          label: { show: false },
+          data: [{ yAxis: 0 }],
+        },
       }],
     }} />
-    <Chart title="Closed-trade underwater drawdown" group="run-equity" height={150} option={{
+    <Chart title="Closed-trade underwater drawdown" group="run-equity" height={168} option={{
       ...chartBase,
-      grid: { left: 72, right: 18, top: 14, bottom: 48 },
+      grid: { left: 72, right: 18, top: 28, bottom: 48 },
       xAxis: { type: 'time', axisLine: chartAxisLine, axisLabel: chartText },
       yAxis: { type: 'value', axisLine: chartAxisLine, splitLine: chartSplitLine, axisLabel: { ...chartText, formatter: (v: number) => usePct ? `${v}%` : intFmt.format(v) } },
       tooltip: { ...chartTooltip, trigger: 'axis', valueFormatter: (v) => isFiniteNum(v) ? fmtVal(v) : '—' },
@@ -350,6 +375,23 @@ function Equity({ points, capital }: { points: Point[], capital?: number }) {
         itemStyle: { color: chartPalette.negative },
         areaStyle: { color: chartPalette.negativeArea },
         lineStyle: { color: chartPalette.negative, width: 1.5 },
+        markLine: troughTs !== null && troughLabel ? {
+          silent: true,
+          symbol: ['none', 'none'],
+          animation: false,
+          lineStyle: { color: chartPalette.negativeText, type: 'dashed', width: 1.2 },
+          label: {
+            show: true,
+            position: 'end',
+            distance: 5,
+            align: ddAlign,
+            color: chartPalette.negativeText,
+            fontFamily: chartText.fontFamily,
+            fontSize: 10,
+            formatter: troughLabel,
+          },
+          data: [{ xAxis: troughTs }],
+        } : undefined,
       }],
     }} />
     <details><summary>Closed-trade values ({intFmt.format(points.length)})</summary><div className="scroll"><table><thead><tr><th>Exit (IST)</th><th className="num">Net P&amp;L</th><th className="num">Drawdown</th></tr></thead><tbody>
@@ -659,6 +701,7 @@ function App() {
   const [tape, setTape] = useState<Tape | null>(null)
   const [tradeIndex, setTradeIndex] = useState<number | null>(null)
   const [equity, setEquity] = useState<Point[]>([])
+  const [analytics, setAnalytics] = useState<RunAnalytics | null>(null)
   const [runSettings, setRunSettings] = useState<RunSettings | null>(null)
   const [selector, setSelector] = useState('')
   const [target, setTarget] = useState('100')
@@ -852,13 +895,16 @@ function App() {
 
   useEffect(() => {
     const controller = new AbortController()
-    setEquity([]); setRunSettings(null)
+    setEquity([]); setRunSettings(null); setAnalytics(null)
     if (run) {
       request<Point[]>(`/runs/${encodeURIComponent(run)}/closed-equity`, undefined, controller.signal)
         .then(points => { if (!controller.signal.aborted) setEquity(points) })
         .catch(e => { if (!controller.signal.aborted) setError(e.message) })
       request<{ settings?: RunSettings }>(`/runs/${encodeURIComponent(run)}`, undefined, controller.signal)
         .then(r => { if (!controller.signal.aborted && r.settings) setRunSettings(r.settings) })
+        .catch(() => { })
+      request<RunAnalytics>(`/runs/${encodeURIComponent(run)}/analytics`, undefined, controller.signal)
+        .then(data => { if (!controller.signal.aborted) setAnalytics(data) })
         .catch(() => { })
     }
     return () => controller.abort()
@@ -881,7 +927,7 @@ function App() {
   function selectJob(jobId: string) {
     setError('')
     if (jobId === active) { if (offset) page(0); else clearTrade(); return }
-    setActive(jobId); setOffset(0); setTrades([]); setTotal(0); setEquity([]); setRunSettings(null); clearTrade()
+    setActive(jobId); setOffset(0); setTrades([]); setTotal(0); setEquity([]); setAnalytics(null); setRunSettings(null); clearTrade()
   }
   function page(next: number) { setOffset(next); setTrades([]); clearTrade() }
   async function submit(label: string, route: string, body: unknown, showResults = true) {
@@ -1294,39 +1340,54 @@ function App() {
 
         {showJobPicker && recentJobs}
 
-        {view === 'Results & Export' && job && <>
-          {isFiniteNum(netPnl) && <dl className="kpi-strip">
-            <div className="kpi-card">
-              <dt>Net P&amp;L (after costs)</dt>
-              <div className="kpi-value-row">
-                <dd className={netPnl >= 0 ? 'pos' : 'neg'}>{rupee.format(netPnl)}</dd>
-                {sparklineValues.length >= 2 && <Sparkline values={sparklineValues} positive={netPnl >= 0} />}
-              </div>
-              <span className="kpi-sub">{isFiniteNum(effectiveCapital) && effectiveCapital > 0 ? `${pctFmt.format(100 * netPnl / effectiveCapital)}% on capital` : 'Closed-trade net'}</span>
-            </div>
-            <div className="kpi-card">
-              <dt>Max closed drawdown</dt>
-              <dd className={closedDrawdown > 0 ? 'neg' : ''}>{effectiveCapital && equity.length ? formatDrawdownPct(closedDrawdown) : '—'}</dd>
-              <span className="kpi-sub">{equity.length ? rupee.format(-closedDrawdownRupees) : 'After trade exits'}</span>
-            </div>
-            <div className="kpi-card">
-              <dt>Closed trades</dt>
-              <dd>{isFiniteNum(tradeCount) ? intFmt.format(tradeCount) : '—'}</dd>
-              <span className="kpi-sub">Win rate {isFiniteNum(performance?.win_rate) ? `${performance!.win_rate.toFixed(1)}%` : equity.length ? `${(100 * wins / equity.length).toFixed(1)}%` : '—'}</span>
-            </div>
-            <div className="kpi-card">
-              <dt>Starting capital</dt>
-              <dd>{fmtRupee(effectiveCapital)}</dd>
-              <span className="kpi-sub">
-                {effectiveSlippage !== undefined ? `Slippage ${plural(effectiveSlippage, 'tick', 'ticks')}` : 'Slippage n/a'}
-                {isFiniteNum(performance?.profit_factor) ? ` · PF ${performance!.profit_factor.toFixed(2)}` : ''}
-              </span>
-            </div>
-          </dl>}
+        {view === 'Results & Export' && job && (() => {
+          const diagnostics: DiagnosticItem[] = []
+          for (const [name, value] of evidence) {
+            for (const raw of value.decision_reasons) {
+              const code = raw.startsWith('insufficient_trades:') ? 'UNDERPOWERED'
+                : raw.toLowerCase().includes('holdout') ? 'HOLDOUT'
+                : raw.toLowerCase().includes('stress') ? 'STRESS'
+                : value.decision_status === 'INCONCLUSIVE' ? 'INCONCLUSIVE'
+                : statusTone(value.decision_status) === 'bad' ? 'REJECTED' : 'CHECK'
+              const label = evidence.length > 1 ? `${name}: ${humanReason(raw)}` : humanReason(raw)
+              diagnostics.push({ code, tone: statusTone(value.decision_status) === 'bad' ? 'bad' : 'warn', message: label })
+            }
+          }
+          if (hasGaps && readiness) {
+            const passed = readiness.candidate_windows.status === 'ready'
+              ? `Required windows passed (${intFmt.format(readiness.candidate_windows.ready ?? 0)}/${intFmt.format(readiness.candidate_windows.total ?? 0)})`
+              : ''
+            const slots = typeof readiness.missing_slots === 'number' && readiness.missing_slots > 0
+              ? `${plural(readiness.missing_slots, 'full-day option slot', 'full-day option slots')} incomplete`
+              : ''
+            const mins = readiness.raw_option_gaps && readiness.raw_option_gaps.series_with_minute_gaps > 0
+              ? `${plural(readiness.raw_option_gaps.total_missing_minutes ?? 0, 'missing minute bar', 'missing minute bars')} across ${intFmt.format(readiness.raw_option_gaps.series_with_minute_gaps)} series`
+              : ''
+            diagnostics.push({ code: 'DATA GAP', tone: 'warn', message: [passed, slots, mins].filter(Boolean).join(' · ') || 'Missing raw option bars detected.' })
+          }
+          for (const w of yamlComparison?.warnings ?? []) {
+            diagnostics.push({ code: 'WARNING', tone: 'warn', message: humanReason(w) })
+          }
+          const winRateFallback = isFiniteNum(performance?.win_rate) ? performance!.win_rate : (equity.length ? (100 * wins) / equity.length : null)
+          return <>
+          {isFiniteNum(netPnl) && <RichKpiStrip
+            netPnl={netPnl}
+            capital={effectiveCapital}
+            slippage={effectiveSlippage}
+            closedDrawdownPct={closedDrawdown}
+            closedDrawdownRupees={closedDrawdownRupees}
+            tradeCount={tradeCount}
+            winRateFallback={winRateFallback}
+            profitFactorFallback={isFiniteNum(performance?.profit_factor) ? performance!.profit_factor : null}
+            sparklineValues={sparklineValues}
+            analytics={analytics}
+          />}
+
+          <RunDiagnosticsStrip items={diagnostics} />
 
           <div className={equity.length ? 'analytics-grid' : ''}>
             {equity.length > 0 && <section className="panel">
-              <Equity points={equity} capital={effectiveCapital} />
+              <Equity points={equity} capital={effectiveCapital} maxDd={analytics?.max_closed_drawdown} />
             </section>}
             <section className="panel">
               <div className="panel-head">
@@ -1339,17 +1400,6 @@ function App() {
                 <strong>Research verdict · {humanStatus(value.decision_status)}{evidence.length > 1 ? ` · ${name}` : ''}</strong>
                 {value.decision_reasons.length > 0 && <p className="muted">{value.decision_reasons.map(humanReason).join(' · ')}</p>}
               </div>)}
-              {hasGaps && readiness && <p className="callout warn" role="note">
-                {readiness.candidate_windows.status === 'ready'
-                  ? `Required trading windows passed (${intFmt.format(readiness.candidate_windows.ready ?? 0)} of ${intFmt.format(readiness.candidate_windows.total ?? 0)}), `
-                  : ''}
-                {typeof readiness.missing_slots === 'number' && readiness.missing_slots > 0
-                  ? `${plural(readiness.missing_slots, 'full-day option slot', 'full-day option slots')} remain incomplete`
-                  : ''}
-                {readiness.raw_option_gaps && readiness.raw_option_gaps.series_with_minute_gaps > 0
-                  ? ` (${plural(readiness.raw_option_gaps.total_missing_minutes ?? 0, 'missing minute bar', 'missing minute bars')} across ${intFmt.format(readiness.raw_option_gaps.series_with_minute_gaps)} series)`
-                  : ''}. Earlier-entry or option-warmup strategies are not covered on those sessions.
-              </p>}
               <div className="actions">
                 {job.status === 'complete' && ['backtest', 'experiment'].includes(job.operation) &&
                   <button type="button" onClick={() => navigate('Validation Lab', job.id)}>Open Validation Lab</button>}
@@ -1402,6 +1452,19 @@ function App() {
             </section>
           </div>
 
+          {analytics && (analytics.daily.length > 0 || analytics.expected_sessions.length > 0) && <section className="panel">
+            <DailyCalendarHeatmap daily={analytics.daily} expectedSessions={analytics.expected_sessions} />
+          </section>}
+
+          {analytics && analytics.trades > 0 && <div className="grid" style={{ marginBottom: 16 }}>
+            <section className="panel" style={{ marginBottom: 0 }}>
+              <SideBreakdownTable breakdown={analytics.breakdown} />
+            </section>
+            <section className="panel" style={{ marginBottom: 0 }}>
+              <TimeOfDayScatter trades={analytics.time_of_day} />
+            </section>
+          </div>}
+
           {(expRanked || expExcluded || expFolds) && <section className="panel">
             {expRanked && <>
               <p className="muted">Drawdown uses balances after trades close. Profit factor divides total gains by total losses after charges.</p>
@@ -1426,10 +1489,10 @@ function App() {
               <span className="muted mono" style={{ fontSize: 12 }}>{intFmt.format(total)} closed {total === 1 ? 'trade' : 'trades'}</span>
             </div>
             <div className="scroll outcome-scroll"><table className="outcome-table"><thead><tr>
-              <th>Contract</th>{([['entry_ts', 'Time (IST)'], ['entry_price', 'Entry'], ['exit_price', 'Exit']] as const).map(([key, label]) =>
+              <th>Contract</th><th className="wide-column">Side</th>{([['entry_ts', 'Time (IST)'], ['entry_price', 'Entry'], ['exit_price', 'Exit']] as const).map(([key, label]) =>
                 <th key={key} className="num wide-column" aria-sort={tradeSort?.key === key ? (tradeSort.descending ? 'descending' : 'ascending') : 'none'}>
                   <button className="table-sort" type="button" onClick={() => { setTradeSort({ key, descending: tradeSort?.key === key && !tradeSort.descending }); setOffset(0); clearTrade() }}>{label}</button>
-                </th>)}<th className="wide-column">Reason</th><th className="num" aria-sort={tradeSort?.key === 'net_pnl' ? (tradeSort.descending ? 'descending' : 'ascending') : 'none'}>
+                </th>)}<th className="num wide-column">Held</th><th className="wide-column">Reason</th><th className="num" aria-sort={tradeSort?.key === 'net_pnl' ? (tradeSort.descending ? 'descending' : 'ascending') : 'none'}>
                 <button className="table-sort" type="button" onClick={() => { setTradeSort({ key: 'net_pnl', descending: tradeSort?.key !== 'net_pnl' || !tradeSort.descending }); setOffset(0); clearTrade() }}>Net P&amp;L</button>
               </th>
             </tr></thead><tbody>
@@ -1438,6 +1501,8 @@ function App() {
                   const isSelected = index === tradeIndex
                   const time = `${formatTs(t.entry_ts)}–${formatTs(t.exit_ts)}`
                   const tradeNet = Number(t.net_pnl)
+                  const side = tradeSide(t).toUpperCase()
+                  const held = formatHoldSeconds(t.entry_ts, t.exit_ts)
                   return <tr key={index} className={isSelected ? 'selected-trade' : undefined}>
                     <td>
                       <button type="button" id={`trade-${index}`} className="contract-btn" aria-pressed={isSelected}
@@ -1448,13 +1513,15 @@ function App() {
                         }}>{contractLabel(t)}<small>{formatDateShort(t.entry_ts)} · {formatTs(t.entry_ts)} IST</small></button>
                       <details className="compact-details">
                         <summary>Trade prices and exit</summary>
-                        <dl><dt>Session (IST)</dt><dd>{formatDateShort(t.entry_ts)} · {time}</dd><dt>Entry</dt><dd>{formatPrice(t.entry_price)}</dd>
+                        <dl><dt>Session (IST)</dt><dd>{formatDateShort(t.entry_ts)} · {time}</dd><dt>Held</dt><dd>{held}</dd><dt>Entry</dt><dd>{formatPrice(t.entry_price)}</dd>
                           <dt>Exit</dt><dd>{formatPrice(t.exit_price)}</dd><dt>Reason</dt><dd>{tradeReason(t)}</dd></dl>
                       </details>
                     </td>
+                    <td className="wide-column">{side ? <span className={`badge ${side === 'CE' || side === 'LONG' ? 'side-ce' : side === 'PE' || side === 'SHORT' ? 'side-pe' : ''}`}>{side}</span> : '—'}</td>
                     <td className="num wide-column">{time}</td>
                     <td className="num wide-column">{formatPrice(t.entry_price)}</td>
                     <td className="num wide-column">{formatPrice(t.exit_price)}</td>
+                    <td className="num mono wide-column">{held}</td>
                     <td className="wrap wide-column">{tradeReason(t)}</td>
                     <td className={`num ${Number.isFinite(tradeNet) ? (tradeNet >= 0 ? 'pos' : 'neg') : ''}`}>{Number.isFinite(tradeNet) ? rupee.format(tradeNet) : 'n/a'}</td>
                   </tr>
@@ -1494,7 +1561,7 @@ function App() {
           </section>}
 
           {job.result && <details><summary>Raw run evidence and metrics (JSON)</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
-        </>}
+        </>})()}
 
         {(view === 'Results & Export' || view === 'Strategy Comparison') && <section className="panel">
           <div className="panel-head">
