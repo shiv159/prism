@@ -481,7 +481,7 @@ def _load_rolling_summaries(
             WHERE UPPER(TRIM(underlying)) = ?
               AND ts >= ? AND ts < ?
               AND isfinite(open) AND isfinite(high) AND isfinite(low) AND isfinite(close)
-              AND low > 0 AND volume >= 0 AND isfinite(strike) AND strike > 0
+              AND low > 0 AND volume > 0 AND isfinite(strike) AND strike > 0
             GROUP BY 1, 2, 3, 4, 5
             ORDER BY 1, 2, 3, 4, 5
             """,

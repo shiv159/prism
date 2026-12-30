@@ -201,3 +201,54 @@ def test_build_evidence_missing_bhavcopy_marks_unverified(tmp_path: Path):
     assert summary["counts"]["UNVERIFIED"] == 1
     reg = load_expiry_registry(out / "expiry-registry.csv")
     assert reg[("2026-03-02", "NIFTY", "WEEK", 1)].verification_status == "UNVERIFIED"
+
+
+def test_build_evidence_ignores_zero_volume_carried_forward_bars(tmp_path: Path):
+    bhav = tmp_path / "bhav"
+    bhav.mkdir()
+    _write_bhav_zip(
+        bhav,
+        "2026-03-04",
+        [
+            {"XpryDt": "2026-03-30", "FininstrmActlXpryDt": "2026-03-30", "StrkPric": "24300.00", "OptnTp": "CE",
+             "OpnPric": "550.00", "HghPric": "769.20", "LwPric": "529.05", "ClsPric": "678.45", "LastPric": "679.00",
+             "OpnIntrst": "20000", "TtlTradgVol": "500", "NewBrdLotQty": "65"},
+            {"XpryDt": "2026-03-30", "FininstrmActlXpryDt": "2026-03-30", "StrkPric": "24250.00", "OptnTp": "CE",
+             "OpnPric": "602.25", "HghPric": "803.15", "LwPric": "596.25", "ClsPric": "735.60", "LastPric": "701.95",
+             "OpnIntrst": "14430", "TtlTradgVol": "594", "NewBrdLotQty": "65"},
+            {"XpryDt": "2026-03-24", "FininstrmActlXpryDt": "2026-03-24", "StrkPric": "24300.00", "OptnTp": "CE",
+             "OpnPric": "500.00", "HghPric": "700.00", "LwPric": "480.00", "ClsPric": "620.00", "LastPric": "620.00",
+             "OpnIntrst": "5000", "TtlTradgVol": "100", "NewBrdLotQty": "65"},
+            {"XpryDt": "2026-03-24", "FininstrmActlXpryDt": "2026-03-24", "StrkPric": "24250.00", "OptnTp": "CE",
+             "OpnPric": "530.00", "HghPric": "720.00", "LwPric": "510.00", "ClsPric": "640.00", "LastPric": "640.00",
+             "OpnIntrst": "5000", "TtlTradgVol": "100", "NewBrdLotQty": "65"},
+        ],
+    )
+    db_path = tmp_path / "m.duckdb"
+    _create_db(
+        db_path,
+        [
+            ("NIFTY", _ts("2026-03-04", 9, 15), "MONTH", 1, 24300, "CE", 550.0, 595.7, 529.1, 585.25, 37375, 17225),
+            # Zero-volume bar carried forward from 24300 CE (585.25 < 24250 CE LwPric 596.25).
+            ("NIFTY", _ts("2026-03-04", 9, 16), "MONTH", 1, 24250, "CE", 585.25, 585.25, 585.25, 585.25, 0, 17225),
+            ("NIFTY", _ts("2026-03-04", 9, 17), "MONTH", 1, 24250, "CE", 602.25, 611.1, 596.25, 611.1, 1170, 3835),
+            ("NIFTY", _ts("2026-03-04", 15, 29), "MONTH", 1, 24250, "CE", 700.0, 705.0, 699.0, 701.95, 650, 14430),
+            # Stale zero-volume closing bar with wrong price/OI must not corrupt close/OI check.
+            ("NIFTY", _ts("2026-03-04", 15, 29), "MONTH", 1, 24300, "CE", 585.25, 585.25, 585.25, 585.25, 0, 99999),
+        ],
+    )
+    out = tmp_path / "ev"
+    summary = build_evidence_from_bhavcopy(
+        db_path, [bhav], out, start="2026-03-04", end="2026-03-04", tick_size=0.05
+    )
+    assert summary["counts"]["VERIFIED"] == 1
+    assert summary["counts"]["UNVERIFIED"] == 0
+    reg = load_expiry_registry(out / "expiry-registry.csv")
+    rec = reg[("2026-03-04", "NIFTY", "MONTH", 1)]
+    assert rec.verification_status == "VERIFIED"
+    assert rec.verified_expiry == "2026-03-30"
+    assert "bounds=2/2" in rec.evidence_ref
+    assert "open_exact=1/1" in rec.evidence_ref
+    terms = load_contract_terms(out / "contract-terms.csv")
+    assert ("2026-03-04", "NIFTY", "2026-03-30", 24250.0, "CE") in terms
+    assert ("2026-03-04", "NIFTY", "2026-03-30", 24300.0, "CE") in terms
